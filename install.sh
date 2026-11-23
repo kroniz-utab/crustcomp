@@ -138,6 +138,27 @@ curl_https() {
     curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "$@"
 }
 
+resolve_github_token() {
+    if [ -n "${CRUSTCOMP_GITHUB_TOKEN:-}" ]; then
+        printf '%s' "${CRUSTCOMP_GITHUB_TOKEN}"
+    elif [ -n "${GITHUB_TOKEN:-}" ]; then
+        printf '%s' "${GITHUB_TOKEN}"
+    elif [ -n "${GH_TOKEN:-}" ]; then
+        printf '%s' "${GH_TOKEN}"
+    elif command -v gh >/dev/null 2>&1; then
+        gh auth token 2>/dev/null || true
+    fi
+}
+
+curl_github() {
+    token="$(resolve_github_token)"
+    if [ -n "${token}" ]; then
+        curl_https -H "Authorization: Bearer ${token}" "$@"
+    else
+        curl_https "$@"
+    fi
+}
+
 install_binary_atomic() {
     src_bin="$1"
     dest_bin="$2"
@@ -176,7 +197,7 @@ ensure_cargo() {
 try_install_release() {
     tag="${VERSION}"
     if [ -z "${tag}" ]; then
-        release_json="$(curl_https -H 'Accept: application/vnd.github+json' "${GITHUB_API_URL}/releases/latest" 2>/dev/null || true)"
+        release_json="$(curl_github -H 'Accept: application/vnd.github+json' "${GITHUB_API_URL}/releases/latest" 2>/dev/null || true)"
         if [ -n "${release_json}" ]; then
             tag="$(printf '%s\n' "${release_json}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
         fi
@@ -190,11 +211,11 @@ try_install_release() {
     archive_path="${WORK_DIR}/${asset}"
 
     log "checking prebuilt release ${tag} (${TARGET_TRIPLE})..."
-    if ! curl_https "${asset_url}" -o "${archive_path}" 2>/dev/null; then
+    if ! curl_github "${asset_url}" -o "${archive_path}" 2>/dev/null; then
         return 1
     fi
 
-    if curl_https "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null; then
+    if curl_github "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null; then
         if command -v sha256sum >/dev/null 2>&1; then
             (
                 cd "${WORK_DIR}"
@@ -223,20 +244,42 @@ build_from_source() {
         log "building crustcomp from local source ${src_root}..."
     else
         if [ -n "${VERSION}" ]; then
+            ref="${VERSION}"
             tarball_url="${GITHUB_URL}/archive/refs/tags/${VERSION}.tar.gz"
+            api_tarball_url="${GITHUB_API_URL}/tarball/refs/tags/${VERSION}"
             ref_label="tag ${VERSION}"
         else
+            ref="${BRANCH}"
             tarball_url="${GITHUB_URL}/archive/refs/heads/${BRANCH}.tar.gz"
+            api_tarball_url="${GITHUB_API_URL}/tarball/refs/heads/${BRANCH}"
             ref_label="branch ${BRANCH}"
         fi
         src_tar="${WORK_DIR}/crustcomp-src.tar.gz"
         src_extract="${WORK_DIR}/src"
         mkdir -p "${src_extract}"
         log "downloading source archive (${ref_label}) from ${GITHUB_URL}..."
-        curl_https "${tarball_url}" -o "${src_tar}"
-        tar -xzf "${src_tar}" -C "${src_extract}"
-        src_root="$(find "${src_extract}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-        [ -n "${src_root}" ] && [ -f "${src_root}/Cargo.toml" ] || die "extracted archive did not contain Cargo.toml"
+        token="$(resolve_github_token)"
+        downloaded=0
+        if [ -n "${token}" ] && curl_github -H 'Accept: application/vnd.github+json' "${api_tarball_url}" -o "${src_tar}" 2>/dev/null; then
+            downloaded=1
+        elif curl_https "${tarball_url}" -o "${src_tar}" 2>/dev/null; then
+            downloaded=1
+        fi
+
+        if [ "${downloaded}" -eq 1 ]; then
+            tar -xzf "${src_tar}" -C "${src_extract}"
+            src_root="$(find "${src_extract}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+        elif command -v git >/dev/null 2>&1; then
+            log "archive download unavailable (private repo?); cloning ${ref_label} via git..."
+            git_dir="${WORK_DIR}/repo"
+            if ! git clone --depth 1 --branch "${ref}" "${GITHUB_URL}.git" "${git_dir}" 2>/dev/null; then
+                git clone --depth 1 --branch "${ref}" "git@github.com:${REPO}.git" "${git_dir}"
+            fi
+            src_root="${git_dir}"
+        else
+            die "failed to download ${tarball_url} (if the repo is private, export GITHUB_TOKEN/GH_TOKEN or install gh/git)"
+        fi
+        [ -n "${src_root}" ] && [ -f "${src_root}/Cargo.toml" ] || die "source checkout did not contain Cargo.toml"
         log "building crustcomp (release)..."
     fi
 
