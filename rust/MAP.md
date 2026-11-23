@@ -19,7 +19,7 @@ Reference oracle (kept untouched): `/home/utabdev/seis-project/seiscomp`
 
 | Wave | Unit / Crate | Scope | Status | Notes |
 | ---: | :--- | :--- | :--- | :--- |
-| C1 | `crates/crust-config` | `$CRUSTCOMP_ROOT` (`~/.crustcomp`), 6-step TOML precedence, Station Bindings/Profiles, generic `tags`, `import seiscomp` | `open` | Ready for implementation on `development` |
+| C1 | `crates/crust-config` | `$CRUSTCOMP_ROOT` (`~/.crustcomp`), 6-step TOML precedence, Station Bindings/Profiles, generic `tags`, `import seiscomp` | `done` | `crust-config` + `crustcomp init` / `config show` implemented (`cargo test`: 7 passed); `import seiscomp` tracked in #3 |
 | C2 | `crates/crust-inventory` | Native StationXML / SC3ML / Dataless SEED parsing, pluggable `files`/`orchestrator`/`sql` source, atomic `inventory.rkyv` `mmap` cache | `open` | Depends on C1 |
 | C3 | `crates/crust-ipc` + `crates/crust-plugin-sdk` | Versioned UDS/SHM/TLS IPC primitives, `plugin.toml` manifest schema, live `reload`/`assign-stations` RPC, `Scope` filter hook | `open` | Depends on C1, C2 |
 | C4 | `bins/crustcomp` | CLI (`init`, `marketplace add/list/update/remove`, `plugin search/install/list/upgrade/remove/new`, `inventory sync`, `import seiscomp`), pre-install compatibility gate, `crustcompd` Supervisor, `systemd generate` | `open` | Depends on C1–C3 |

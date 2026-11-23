@@ -1,0 +1,15 @@
+[package]
+name = "crustcomp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { workspace = true }
+crust-config = { path = "../../crates/crust-config" }
+crust-inventory = { path = "../../crates/crust-inventory" }
+crust-marketplace = { path = "../../crates/crust-marketplace" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
