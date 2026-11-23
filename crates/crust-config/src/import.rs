@@ -108,30 +108,60 @@ pub fn import_seiscomp(
     if !seiscomp_root.is_dir() {
         return Err(ImportError::MissingSourceRoot(seiscomp_root.to_path_buf()));
     }
+    let canonical_root = fs::canonicalize(seiscomp_root).map_err(|source| ImportError::Io {
+        path: seiscomp_root.to_path_buf(),
+        source,
+    })?;
 
     init_root(crust_root)?;
     let mut report = ImportReport::default();
 
-    let sc_etc = seiscomp_root.join("etc");
-    if sc_etc.is_dir() {
-        import_etc_configs(&sc_etc, crust_root, &mut report)?;
-    }
+    let sc_etc = canonical_root.join("etc");
+    if check_non_symlink_dir(&sc_etc, &mut report.warnings)? {
+        import_etc_configs(&sc_etc, &canonical_root, crust_root, &mut report)?;
 
-    let sc_key = sc_etc.join("key");
-    if sc_key.is_dir() {
-        import_key_bindings(&sc_key, crust_root, &mut report)?;
-    }
+        let sc_key = sc_etc.join("key");
+        if check_non_symlink_dir(&sc_key, &mut report.warnings)? {
+            import_key_bindings(&sc_key, &canonical_root, crust_root, &mut report)?;
+        }
 
-    let sc_inventory = sc_etc.join("inventory");
-    if sc_inventory.is_dir() {
-        import_inventory(&sc_inventory, crust_root, &mut report)?;
+        let sc_inventory = sc_etc.join("inventory");
+        if check_non_symlink_dir(&sc_inventory, &mut report.warnings)? {
+            import_inventory(&sc_inventory, crust_root, &mut report)?;
+        }
     }
 
     Ok(report)
 }
 
+fn check_non_symlink_dir(
+    dir: &Path,
+    warnings: &mut Vec<ImportWarning>,
+) -> Result<bool, ImportError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                warnings.push(ImportWarning {
+                    source: dir.to_path_buf(),
+                    line: None,
+                    key: None,
+                    message: "skipped symlink directory during import".to_string(),
+                });
+                return Ok(false);
+            }
+            Ok(meta.file_type().is_dir())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ImportError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 fn import_etc_configs(
     sc_etc: &Path,
+    canonical_root: &Path,
     crust_root: &CrustRoot,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -147,7 +177,20 @@ fn import_etc_configs(
             source,
         })?;
         let path = entry.path();
-        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("cfg") {
+        let file_type = entry.file_type().map_err(|source| ImportError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if file_type.is_symlink() {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped symlink in etc/ during import".to_string(),
+            });
+            continue;
+        }
+        if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("cfg") {
             cfg_files.push(path);
         }
     }
@@ -157,7 +200,8 @@ fn import_etc_configs(
         let Some(stem) = cfg_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let parsed = parse_cfg_file(&cfg_path, &mut report.warnings)?;
+        let parsed =
+            parse_cfg_file_with_root(&cfg_path, Some(canonical_root), &mut report.warnings)?;
 
         if stem == "global" {
             let global_path = crust_root.global_config_path();
@@ -178,6 +222,7 @@ fn import_etc_configs(
 
 fn import_key_bindings(
     sc_key: &Path,
+    canonical_root: &Path,
     crust_root: &CrustRoot,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
@@ -195,9 +240,22 @@ fn import_key_bindings(
             source,
         })?;
         let path = entry.path();
-        if path.is_dir() {
+        let file_type = entry.file_type().map_err(|source| ImportError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if file_type.is_symlink() {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped symlink in etc/key/ during import".to_string(),
+            });
+            continue;
+        }
+        if file_type.is_dir() {
             module_dirs.push(path);
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             station_index_files.push(path);
         }
     }
@@ -233,7 +291,20 @@ fn import_key_bindings(
                 source,
             })?;
             let path = entry.path();
-            if path.is_file() {
+            let file_type = entry.file_type().map_err(|source| ImportError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if file_type.is_symlink() {
+                report.warnings.push(ImportWarning {
+                    source: path,
+                    line: None,
+                    key: None,
+                    message: format!("skipped symlink in etc/key/{module_name}/ during import"),
+                });
+                continue;
+            }
+            if file_type.is_file() {
                 mod_entries.push(path);
             }
         }
@@ -254,7 +325,8 @@ fn import_key_bindings(
                     continue;
                 }
                 let crust_profile = format!("{module_name}_{prof_name}");
-                let parsed = parse_cfg_file(&path, &mut report.warnings)?;
+                let parsed =
+                    parse_cfg_file_with_root(&path, Some(canonical_root), &mut report.warnings)?;
                 let wrapped = wrap_binding_table(module_name, parsed, &path, &mut report.warnings);
                 write_toml_table(&crust_root.profile_path(&crust_profile), &wrapped)?;
                 known_profiles.insert(crust_profile.clone());
@@ -355,7 +427,11 @@ fn import_key_bindings(
                         continue;
                     };
                     referenced_station_files.insert(lookup);
-                    let parsed = parse_cfg_file(mod_station_path, &mut report.warnings)?;
+                    let parsed = parse_cfg_file_with_root(
+                        mod_station_path,
+                        Some(canonical_root),
+                        &mut report.warnings,
+                    )?;
                     let wrapped =
                         wrap_binding_table(&module, parsed, mod_station_path, &mut report.warnings);
                     deep_merge(&mut station_table, wrapped);
@@ -431,16 +507,30 @@ fn copy_inventory_dir(
             path: current_src.to_path_buf(),
             source,
         })?;
-        entries.push(entry.path());
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| ImportError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        entries.push((path, file_type));
     }
-    entries.sort();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-    for path in entries {
-        if path.is_dir() {
+    for (path, file_type) in entries {
+        if file_type.is_symlink() {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped symlink in etc/inventory/".to_string(),
+            });
+            continue;
+        }
+        if file_type.is_dir() {
             copy_inventory_dir(base_src, &path, dst_root, report)?;
             continue;
         }
-        if !path.is_file() {
+        if !file_type.is_file() {
             continue;
         }
 
@@ -625,9 +715,35 @@ pub fn parse_cfg_file(
     path: &Path,
     warnings: &mut Vec<ImportWarning>,
 ) -> Result<toml::Table, ImportError> {
+    let canonical = fs::canonicalize(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let root = canonical.parent().map(Path::to_path_buf);
+    parse_cfg_file_with_root(path, root.as_deref(), warnings)
+}
+
+struct CfgParseCtx<'a> {
+    containment_root: Option<&'a Path>,
+    visited: &'a mut BTreeSet<PathBuf>,
+    symbols: &'a mut Vec<(String, toml::Value, usize)>,
+    warnings: &'a mut Vec<ImportWarning>,
+}
+
+fn parse_cfg_file_with_root(
+    path: &Path,
+    containment_root: Option<&Path>,
+    warnings: &mut Vec<ImportWarning>,
+) -> Result<toml::Table, ImportError> {
     let mut symbols: Vec<(String, toml::Value, usize)> = Vec::new();
     let mut visited = BTreeSet::new();
-    parse_cfg_recursive(path, &[], &mut visited, &mut symbols, warnings)?;
+    let mut ctx = CfgParseCtx {
+        containment_root,
+        visited: &mut visited,
+        symbols: &mut symbols,
+        warnings,
+    };
+    parse_cfg_recursive(path, &[], &mut ctx)?;
     Ok(symbols_to_toml_table(path, symbols, warnings))
 }
 
@@ -639,14 +755,21 @@ pub fn parse_cfg_str(
     let mut warnings = Vec::new();
     let mut symbols = Vec::new();
     let mut visited = BTreeSet::new();
-    parse_cfg_content(
-        content,
-        source_path,
-        &[],
-        &mut visited,
-        &mut symbols,
-        &mut warnings,
-    )?;
+    let containment_root = source_path.parent().map(|parent| {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    });
+    let mut ctx = CfgParseCtx {
+        containment_root: containment_root.as_deref(),
+        visited: &mut visited,
+        symbols: &mut symbols,
+        warnings: &mut warnings,
+    };
+    parse_cfg_content(content, source_path, &[], &mut ctx)?;
     let table = symbols_to_toml_table(source_path, symbols, &mut warnings);
     Ok((table, warnings))
 }
@@ -654,28 +777,40 @@ pub fn parse_cfg_str(
 fn parse_cfg_recursive(
     path: &Path,
     initial_ns: &[String],
-    visited: &mut BTreeSet<PathBuf>,
-    symbols: &mut Vec<(String, toml::Value, usize)>,
-    warnings: &mut Vec<ImportWarning>,
+    ctx: &mut CfgParseCtx<'_>,
 ) -> Result<(), ImportError> {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canonical) {
+    let canonical = fs::canonicalize(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if let Some(root) = ctx.containment_root
+        && !canonical.starts_with(root)
+    {
+        return Err(ImportError::CfgParse {
+            path: path.to_path_buf(),
+            line: 1,
+            message: format!(
+                "config path '{}' escapes root '{}'",
+                path.display(),
+                root.display()
+            ),
+        });
+    }
+    if !ctx.visited.insert(canonical) {
         return Ok(());
     }
     let content = fs::read_to_string(path).map_err(|source| ImportError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    parse_cfg_content(&content, path, initial_ns, visited, symbols, warnings)
+    parse_cfg_content(&content, path, initial_ns, ctx)
 }
 
 fn parse_cfg_content(
     content: &str,
     path: &Path,
     initial_ns: &[String],
-    visited: &mut BTreeSet<PathBuf>,
-    symbols: &mut Vec<(String, toml::Value, usize)>,
-    warnings: &mut Vec<ImportWarning>,
+    ctx: &mut CfgParseCtx<'_>,
 ) -> Result<(), ImportError> {
     let logical_lines = collect_logical_lines(content, path)?;
     let mut ns_stack: Vec<Vec<String>> = if initial_ns.is_empty() {
@@ -685,15 +820,7 @@ fn parse_cfg_content(
     };
 
     for (line_no, line) in logical_lines {
-        parse_logical_line(
-            &line,
-            line_no,
-            path,
-            &mut ns_stack,
-            visited,
-            symbols,
-            warnings,
-        )?;
+        parse_logical_line(&line, line_no, path, &mut ns_stack, ctx)?;
     }
 
     if !ns_stack.is_empty() && ns_stack.len() > usize::from(!initial_ns.is_empty()) {
@@ -818,9 +945,7 @@ fn parse_logical_line(
     line_no: usize,
     path: &Path,
     ns_stack: &mut Vec<Vec<String>>,
-    visited: &mut BTreeSet<PathBuf>,
-    symbols: &mut Vec<(String, toml::Value, usize)>,
-    warnings: &mut Vec<ImportWarning>,
+    ctx: &mut CfgParseCtx<'_>,
 ) -> Result<(), ImportError> {
     let bytes = line.as_bytes();
     let mut pos = 0usize;
@@ -862,17 +987,9 @@ fn parse_logical_line(
         if lhs == "include" && !starts_with_op(&line[pos..]) {
             let (raw_rval, next_pos) = read_rvalue_slice(line, pos, !ns_stack.is_empty());
             pos = next_pos;
-            let parsed = parse_rvalue(raw_rval.trim(), path, line_no)?;
+            let parsed = parse_rvalue(raw_rval, path, line_no)?;
             if let Some(first) = parsed.items.first() {
-                handle_include(
-                    &first.text,
-                    path,
-                    line_no,
-                    ns_stack,
-                    visited,
-                    symbols,
-                    warnings,
-                )?;
+                handle_include(&first.text, path, line_no, ns_stack, ctx)?;
             }
             continue;
         }
@@ -880,7 +997,7 @@ fn parse_logical_line(
         if lhs == "del" && !starts_with_op(&line[pos..]) {
             let (raw_rval, next_pos) = read_rvalue_slice(line, pos, !ns_stack.is_empty());
             pos = next_pos;
-            let parsed = parse_rvalue(raw_rval.trim(), path, line_no)?;
+            let parsed = parse_rvalue(raw_rval, path, line_no)?;
             let prefix = flatten_ns_prefix(ns_stack);
             for item in parsed.items {
                 let target = if prefix.is_empty() {
@@ -888,7 +1005,7 @@ fn parse_logical_line(
                 } else {
                     format!("{prefix}.{}", item.text)
                 };
-                symbols.retain(|(k, _, _)| k != &target);
+                ctx.symbols.retain(|(k, _, _)| k != &target);
             }
             continue;
         }
@@ -923,9 +1040,8 @@ fn parse_logical_line(
                 format!("{prefix}.{lhs}")
             };
 
-            let trimmed_rval = raw_rval.trim();
-            if trimmed_rval.is_empty() {
-                warnings.push(ImportWarning {
+            if raw_rval.trim().is_empty() {
+                ctx.warnings.push(ImportWarning {
                     source: path.to_path_buf(),
                     line: Some(line_no),
                     key: Some(full_key),
@@ -934,10 +1050,10 @@ fn parse_logical_line(
                 continue;
             }
 
-            let parsed = parse_rvalue(trimmed_rval, path, line_no)?;
+            let parsed = parse_rvalue(raw_rval, path, line_no)?;
             let value = parsed.into_toml_value();
-            collect_legacy_warnings(path, line_no, &full_key, &value, warnings);
-            upsert_symbol(symbols, full_key, value, line_no);
+            collect_legacy_warnings(path, line_no, &full_key, &value, ctx.warnings);
+            upsert_symbol(ctx.symbols, full_key, value, line_no);
             continue;
         }
 
@@ -1045,9 +1161,7 @@ fn handle_include(
     current_path: &Path,
     line_no: usize,
     ns_stack: &[Vec<String>],
-    visited: &mut BTreeSet<PathBuf>,
-    symbols: &mut Vec<(String, toml::Value, usize)>,
-    warnings: &mut Vec<ImportWarning>,
+    ctx: &mut CfgParseCtx<'_>,
 ) -> Result<(), ImportError> {
     let resolved = if Path::new(target).is_absolute() {
         PathBuf::from(target)
@@ -1057,8 +1171,54 @@ fn handle_include(
         PathBuf::from(target)
     };
 
-    if !resolved.is_file() {
-        warnings.push(ImportWarning {
+    let canonical = match fs::canonicalize(&resolved) {
+        Ok(canon) => canon,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(root) = ctx.containment_root
+                && is_nonexistent_path_outside_root(&resolved, root)?
+            {
+                return Err(ImportError::CfgParse {
+                    path: current_path.to_path_buf(),
+                    line: line_no,
+                    message: format!(
+                        "include path '{}' escapes root '{}'",
+                        resolved.display(),
+                        root.display()
+                    ),
+                });
+            }
+            ctx.warnings.push(ImportWarning {
+                source: current_path.to_path_buf(),
+                line: Some(line_no),
+                key: None,
+                message: format!("included file '{}' not found; skipped", resolved.display()),
+            });
+            return Ok(());
+        }
+        Err(source) => {
+            return Err(ImportError::Io {
+                path: resolved,
+                source,
+            });
+        }
+    };
+
+    if let Some(root) = ctx.containment_root
+        && !canonical.starts_with(root)
+    {
+        return Err(ImportError::CfgParse {
+            path: current_path.to_path_buf(),
+            line: line_no,
+            message: format!(
+                "include path '{}' escapes root '{}'",
+                resolved.display(),
+                root.display()
+            ),
+        });
+    }
+
+    if !canonical.is_file() {
+        ctx.warnings.push(ImportWarning {
             source: current_path.to_path_buf(),
             line: Some(line_no),
             key: None,
@@ -1068,7 +1228,63 @@ fn handle_include(
     }
 
     let inherited_ns: Vec<String> = ns_stack.iter().flat_map(|g| g.iter().cloned()).collect();
-    parse_cfg_recursive(&resolved, &inherited_ns, visited, symbols, warnings)
+    parse_cfg_recursive(&canonical, &inherited_ns, ctx)
+}
+
+fn is_nonexistent_path_outside_root(resolved: &Path, root: &Path) -> Result<bool, ImportError> {
+    if let Ok(meta) = fs::symlink_metadata(resolved)
+        && meta.file_type().is_symlink()
+        && let Ok(link_target) = fs::read_link(resolved)
+    {
+        let target_path = if link_target.is_absolute() {
+            link_target
+        } else if let Some(parent) = resolved.parent() {
+            parent.join(link_target)
+        } else {
+            link_target
+        };
+        return ancestor_escapes_root(&target_path, root);
+    }
+
+    ancestor_escapes_root(resolved, root)
+}
+
+fn ancestor_escapes_root(path: &Path, root: &Path) -> Result<bool, ImportError> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::canonicalize(ancestor) {
+            Ok(canonical_anc) => {
+                if !canonical_anc.starts_with(root) {
+                    return Ok(true);
+                }
+                if let Ok(rel) = path.strip_prefix(ancestor) {
+                    return Ok(rel.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    }));
+                }
+                return Ok(false);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(ImportError::Io {
+                    path: ancestor.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+
+    Ok(path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)))
 }
 
 fn upsert_symbol(
@@ -1110,6 +1326,7 @@ impl ParsedRValue {
 fn parse_rvalue(raw: &str, path: &Path, line_no: usize) -> Result<ParsedRValue, ImportError> {
     let mut items = Vec::new();
     let mut current = String::new();
+    let mut pending_ws = String::new();
     let mut current_quoted_or_escaped = false;
     let mut in_quotes = false;
     let mut is_list = false;
@@ -1140,6 +1357,10 @@ fn parse_rvalue(raw: &str, path: &Path, line_no: usize) -> Result<ParsedRValue, 
 
         match ch {
             '\\' => {
+                if !pending_ws.is_empty() {
+                    current.push_str(&pending_ws);
+                    pending_ws.clear();
+                }
                 current_quoted_or_escaped = true;
                 has_content = true;
                 match chars.next() {
@@ -1156,6 +1377,10 @@ fn parse_rvalue(raw: &str, path: &Path, line_no: usize) -> Result<ParsedRValue, 
                 }
             }
             '"' => {
+                if !pending_ws.is_empty() {
+                    current.push_str(&pending_ws);
+                    pending_ws.clear();
+                }
                 in_quotes = true;
                 current_quoted_or_escaped = true;
                 has_content = true;
@@ -1168,6 +1393,7 @@ fn parse_rvalue(raw: &str, path: &Path, line_no: usize) -> Result<ParsedRValue, 
                         message: "empty element before ',' in list".to_string(),
                     });
                 }
+                pending_ws.clear();
                 items.push(RValueItem {
                     text: std::mem::take(&mut current),
                     quoted_or_escaped: current_quoted_or_escaped,
@@ -1176,8 +1402,16 @@ fn parse_rvalue(raw: &str, path: &Path, line_no: usize) -> Result<ParsedRValue, 
                 has_content = false;
                 is_list = true;
             }
-            c if c.is_ascii_whitespace() => {}
+            c if c.is_ascii_whitespace() => {
+                if has_content {
+                    pending_ws.push(c);
+                }
+            }
             other => {
+                if !pending_ws.is_empty() {
+                    current.push_str(&pending_ws);
+                    pending_ws.clear();
+                }
                 current.push(other);
                 has_content = true;
             }
@@ -1200,6 +1434,7 @@ fn parse_rvalue(raw: &str, path: &Path, line_no: usize) -> Result<ParsedRValue, 
         });
     }
 
+    pending_ws.clear();
     if has_content {
         items.push(RValueItem {
             text: current,
@@ -1637,5 +1872,147 @@ del b
         assert_eq!(tbl["detecStream"], toml::Value::String("BH".to_string()));
         assert_eq!(tbl["detecLocid"], toml::Value::String("00".to_string()));
         assert_eq!(tbl["trigOn"], toml::Value::Integer(3));
+    }
+
+    #[test]
+    fn preserves_internal_spaces_in_unquoted_rvalues_and_comma_lists() {
+        let raw = r#"
+org =   German Research Centre   
+multi_space = alpha   beta
+list =   first item  ,  second  item , "  quoted  "  ,  true  
+"#;
+        let (tbl, warnings) = parse_cfg_str(raw, Path::new("spaces.cfg")).expect("parse_cfg_str");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        assert_eq!(
+            tbl["org"],
+            toml::Value::String("German Research Centre".to_string())
+        );
+        assert_eq!(
+            tbl["multi_space"],
+            toml::Value::String("alpha   beta".to_string())
+        );
+        assert_eq!(
+            tbl["list"],
+            toml::Value::Array(vec![
+                toml::Value::String("first item".to_string()),
+                toml::Value::String("second  item".to_string()),
+                toml::Value::String("  quoted  ".to_string()),
+                toml::Value::Boolean(true),
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_tree_includes_and_skips_symlinks_during_import() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().expect("tempdir");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let outside_cfg = outside.join("secret.cfg");
+        fs::write(&outside_cfg, "secret = leaked\n").expect("write outside cfg");
+        let outside_xml = outside.join("secret.xml");
+        fs::write(&outside_xml, "<secret/>").expect("write outside xml");
+        let outside_inv_dir = outside.join("inv_dir");
+        fs::create_dir_all(&outside_inv_dir).expect("mkdir outside inv_dir");
+        fs::write(outside_inv_dir.join("nested.xml"), "<nested/>").expect("write nested xml");
+
+        // 1. Reject relative traversal `..` include escaping seiscomp_root
+        let sc_rel = temp.path().join("sc_rel");
+        fs::create_dir_all(sc_rel.join("etc")).expect("mkdir etc");
+        fs::write(
+            sc_rel.join("etc/global.cfg"),
+            "include ../../outside/secret.cfg\n",
+        )
+        .expect("write global.cfg");
+        let crust_rel = CrustRoot::from_path(temp.path().join("crust_rel")).expect("crust root");
+        let err = import_seiscomp(&sc_rel, &crust_rel).expect_err("reject relative escape");
+        assert!(matches!(err, ImportError::CfgParse { .. }));
+
+        // 2. Reject nonexistent relative traversal `..` include escaping seiscomp_root
+        let sc_missing_escape = temp.path().join("sc_missing_escape");
+        fs::create_dir_all(sc_missing_escape.join("etc")).expect("mkdir etc");
+        fs::write(
+            sc_missing_escape.join("etc/global.cfg"),
+            "include ../../outside/does_not_exist.cfg\n",
+        )
+        .expect("write global.cfg");
+        let crust_missing =
+            CrustRoot::from_path(temp.path().join("crust_missing")).expect("crust root");
+        let err = import_seiscomp(&sc_missing_escape, &crust_missing)
+            .expect_err("reject nonexistent relative escape");
+        assert!(matches!(err, ImportError::CfgParse { .. }));
+
+        // 3. Reject absolute include outside seiscomp_root
+        let sc_abs = temp.path().join("sc_abs");
+        fs::create_dir_all(sc_abs.join("etc")).expect("mkdir etc");
+        fs::write(
+            sc_abs.join("etc/global.cfg"),
+            format!("include \"{}\"\n", outside_cfg.display()),
+        )
+        .expect("write global.cfg");
+        let crust_abs = CrustRoot::from_path(temp.path().join("crust_abs")).expect("crust root");
+        let err = import_seiscomp(&sc_abs, &crust_abs).expect_err("reject absolute escape");
+        assert!(matches!(err, ImportError::CfgParse { .. }));
+
+        // 4. Reject symlink include pointing outside seiscomp_root
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let sc_sym_inc = temp.path().join("sc_sym_inc");
+            fs::create_dir_all(sc_sym_inc.join("etc/includes")).expect("mkdir includes");
+            symlink(&outside_cfg, sc_sym_inc.join("etc/includes/escape.cfg"))
+                .expect("symlink escape.cfg");
+            fs::write(
+                sc_sym_inc.join("etc/global.cfg"),
+                "include includes/escape.cfg\n",
+            )
+            .expect("write global.cfg");
+            let crust_sym_inc =
+                CrustRoot::from_path(temp.path().join("crust_sym_inc")).expect("crust root");
+            let err =
+                import_seiscomp(&sc_sym_inc, &crust_sym_inc).expect_err("reject symlink escape");
+            assert!(matches!(err, ImportError::CfgParse { .. }));
+
+            // 5. Skip symlinks in etc/, etc/key/, and etc/inventory/ without traversal
+            let sc_links = temp.path().join("sc_links");
+            fs::create_dir_all(sc_links.join("etc/key/global")).expect("mkdir key/global");
+            fs::create_dir_all(sc_links.join("etc/inventory")).expect("mkdir inventory");
+            fs::write(sc_links.join("etc/global.cfg"), "agencyID = GFZ\n")
+                .expect("write global.cfg");
+            fs::write(sc_links.join("etc/inventory/valid.xml"), "<valid/>")
+                .expect("write valid.xml");
+
+            symlink(&outside_cfg, sc_links.join("etc/evil.cfg")).expect("symlink evil.cfg");
+            symlink(&outside_inv_dir, sc_links.join("etc/key/evil_mod")).expect("symlink evil_mod");
+            symlink(&outside_cfg, sc_links.join("etc/key/global/profile_evil"))
+                .expect("symlink profile_evil");
+            symlink(&outside_xml, sc_links.join("etc/inventory/evil.xml"))
+                .expect("symlink evil.xml");
+            symlink(&outside_inv_dir, sc_links.join("etc/inventory/evil_dir"))
+                .expect("symlink evil_dir");
+
+            let crust_links =
+                CrustRoot::from_path(temp.path().join("crust_links")).expect("crust root");
+            let report = import_seiscomp(&sc_links, &crust_links).expect("import with symlinks");
+            assert!(report.plugin_configs.is_empty());
+            assert!(report.profiles.is_empty());
+            assert_eq!(report.inventory_files, vec![PathBuf::from("valid.xml")]);
+            assert!(!crust_links.inventory_dir().join("evil.xml").exists());
+            assert!(
+                !crust_links
+                    .inventory_dir()
+                    .join("evil_dir/nested.xml")
+                    .exists()
+            );
+            assert!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|w| w.message.contains("skipped symlink"))
+            );
+        }
     }
 }

@@ -436,3 +436,89 @@ fn import_seiscomp_handles_missing_source_and_partial_tree_with_warnings() {
         String::from_utf8_lossy(&show_partial.stderr)
     );
 }
+
+#[test]
+fn import_seiscomp_preserves_internal_spaces_and_blocks_escapes_and_symlinks() {
+    let temp = TempDir::new().expect("tempdir");
+    let outside = temp.path().join("outside");
+    write_file(&outside.join("secret.cfg"), b"leaked = true\n");
+    write_file(&outside.join("secret.xml"), b"<secret/>\n");
+
+    // 1. Unquoted internal spaces + symlink in inventory skipped
+    let sc_root = temp.path().join("seiscomp");
+    write_file(
+        &sc_root.join("etc/global.cfg"),
+        b"organization =   German Research Centre  \nlabels = first item , second  item\n",
+    );
+    write_file(&sc_root.join("etc/inventory/in_tree.xml"), b"<ok/>\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            outside.join("secret.xml"),
+            sc_root.join("etc/inventory/escape.xml"),
+        )
+        .expect("symlink escape.xml");
+    }
+
+    let crust_root = temp.path().join("crust");
+    let ok_out = Command::new(crustcomp_bin())
+        .args([
+            "import",
+            "seiscomp",
+            sc_root.to_str().expect("utf8"),
+            "--root",
+            crust_root.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run import seiscomp");
+    assert!(
+        ok_out.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(crust_root.join("etc/inventory/in_tree.xml").is_file());
+    assert!(!crust_root.join("etc/inventory/escape.xml").exists());
+
+    let show = Command::new(crustcomp_bin())
+        .args([
+            "config",
+            "show",
+            "scautopick",
+            "--root",
+            crust_root.to_str().expect("utf8"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("config show");
+    assert!(show.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&show.stdout).expect("json");
+    assert_eq!(json["organization"], "German Research Centre");
+    assert_eq!(
+        json["labels"],
+        serde_json::json!(["first item", "second  item"])
+    );
+
+    // 2. Out-of-tree include rejected
+    let sc_escape = temp.path().join("seiscomp_escape");
+    write_file(
+        &sc_escape.join("etc/global.cfg"),
+        b"include ../../outside/secret.cfg\n",
+    );
+    let crust_escape = temp.path().join("crust_escape");
+    let fail_out = Command::new(crustcomp_bin())
+        .args([
+            "import",
+            "seiscomp",
+            sc_escape.to_str().expect("utf8"),
+            "--root",
+            crust_escape.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run import with out-of-tree include");
+    assert!(
+        !fail_out.status.success(),
+        "expected out-of-tree include to fail"
+    );
+}
