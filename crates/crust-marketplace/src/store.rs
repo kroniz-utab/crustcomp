@@ -220,14 +220,14 @@ pub fn install_target(
         return install_bundle(root, bundle_name, mkt_name, force);
     }
 
-    if let Some((plugin_name, mkt_name)) = try_parse_at_target(target)? {
-        let summary = install_from_marketplace(root, plugin_name, mkt_name, false, force)?;
-        return Ok(vec![summary]);
-    }
-
     let tarball_path = Path::new(target);
     if target.ends_with(".tar.zst") || tarball_path.is_file() {
         let summary = install_from_local_tarball(root, tarball_path, false, force)?;
+        return Ok(vec![summary]);
+    }
+
+    if let Some((plugin_name, mkt_name)) = try_parse_at_target(target)? {
+        let summary = install_from_marketplace(root, plugin_name, mkt_name, false, force)?;
         return Ok(vec![summary]);
     }
 
@@ -240,13 +240,13 @@ pub fn upgrade_target(
     target: &str,
     force: bool,
 ) -> Result<InstalledPluginSummary, MarketplaceError> {
-    if let Some((plugin_name, mkt_name)) = try_parse_at_target(target)? {
-        return install_from_marketplace(root, plugin_name, mkt_name, true, force);
-    }
-
     let tarball_path = Path::new(target);
     if target.ends_with(".tar.zst") || tarball_path.is_file() {
         return install_from_local_tarball(root, tarball_path, true, force);
+    }
+
+    if let Some((plugin_name, mkt_name)) = try_parse_at_target(target)? {
+        return install_from_marketplace(root, plugin_name, mkt_name, true, force);
     }
 
     Err(MarketplaceError::InvalidTarget(target.to_string()))
@@ -501,8 +501,12 @@ fn install_bundle(
                 marketplace: mkt_name.to_string(),
             })?;
 
+    let mut seen_members = BTreeSet::new();
     let mut entries = Vec::with_capacity(members.len());
     for member in members {
+        if !seen_members.insert(member.as_str()) {
+            continue;
+        }
         let entry = catalog
             .find_plugin(member)
             .ok_or_else(|| MarketplaceError::PluginNotFoundInMarketplace {
@@ -517,10 +521,13 @@ fn install_bundle(
     let installed = load_installed_registry(root)?;
     let installed_names: BTreeSet<String> =
         installed.plugins.iter().map(|p| p.name.clone()).collect();
-    let mut planned_names = BTreeSet::new();
+    // Pre-populate all bundle member names before staging so manifest-only
+    // dependencies within the bundle resolve regardless of staging order.
+    let planned_names: BTreeSet<String> = ordered.iter().map(|e| e.name.clone()).collect();
 
     // Stage and gate ALL bundle members before activating any of them.
     let mut staged_all = Vec::with_capacity(ordered.len());
+    let mut staged_names = BTreeSet::new();
     for entry in &ordered {
         let is_installed =
             installed_names.contains(&entry.name) || root.plugins_dir().join(&entry.name).exists();
@@ -536,15 +543,16 @@ fn install_bundle(
             &planned_names,
             force,
         )?;
-        planned_names.insert(entry.name.clone());
+        if !staged_names.insert(staged.record.name.clone()) {
+            return Err(MarketplaceError::ActivationFailed {
+                plugin: staged.record.name,
+                reason: "duplicate plugin name in bundle".to_string(),
+            });
+        }
         staged_all.push((staged, is_installed));
     }
 
-    let mut summaries = Vec::with_capacity(staged_all.len());
-    for (staged, is_installed) in staged_all {
-        summaries.push(activate_staged_plugin(root, staged, is_installed, None)?);
-    }
-    Ok(summaries)
+    activate_staged_batch(root, staged_all, None)
 }
 
 /// Topologically order bundle entries so dependencies appear before dependents.
@@ -606,6 +614,27 @@ fn order_bundle_entries(
 }
 
 type ActivationHook<'a> = Option<&'a dyn Fn(&Path) -> Result<(), MarketplaceError>>;
+type BatchActivationHook<'a> = Option<&'a dyn Fn(&str, &Path) -> Result<(), MarketplaceError>>;
+
+struct ActivatedPluginRollback {
+    target_dir: PathBuf,
+    backup_dir: Option<PathBuf>,
+}
+
+impl ActivatedPluginRollback {
+    fn rollback(self) {
+        let _ = fs::remove_dir_all(&self.target_dir);
+        if let Some(backup) = self.backup_dir {
+            let _ = fs::rename(backup, &self.target_dir);
+        }
+    }
+
+    fn commit(self) {
+        if let Some(backup) = self.backup_dir {
+            let _ = fs::remove_dir_all(backup);
+        }
+    }
+}
 
 /// Atomically swap a staged Plugin into `$CRUSTCOMP_ROOT/plugins/<name>/` and update `installed.toml`,
 /// rolling back cleanly if activation or registry persistence fails.
@@ -615,78 +644,114 @@ fn activate_staged_plugin(
     replace_existing: bool,
     post_swap_hook: ActivationHook<'_>,
 ) -> Result<InstalledPluginSummary, MarketplaceError> {
-    let plugin_name = staged.record.name.clone();
-    let plugins_dir = root.plugins_dir();
-    let target_dir = plugins_dir.join(&plugin_name);
-    let previous_registry = load_installed_registry(root)?;
-
-    let backup_dir = if target_dir.exists() {
-        if !replace_existing {
-            return Err(MarketplaceError::PluginAlreadyInstalled(plugin_name));
+    let hook_adapter = |_: &str, path: &Path| -> Result<(), MarketplaceError> {
+        if let Some(hook) = post_swap_hook {
+            hook(path)?;
         }
-        let backup_tmp = tempfile::Builder::new()
-            .prefix(&format!(".backup-{plugin_name}-"))
-            .tempdir_in(&plugins_dir)
-            .map_err(|source| MarketplaceError::Io {
-                path: plugins_dir.clone(),
-                source,
-            })?;
-        let backup_path = backup_tmp.keep();
-        // Remove the empty placeholder dir so rename() can atomically move target_dir here.
-        fs::remove_dir(&backup_path).map_err(|source| MarketplaceError::Io {
-            path: backup_path.clone(),
-            source,
-        })?;
-        fs::rename(&target_dir, &backup_path).map_err(|source| MarketplaceError::Io {
-            path: target_dir.clone(),
-            source,
-        })?;
-        Some(backup_path)
-    } else {
-        None
+        Ok(())
     };
+    let hook_ref: BatchActivationHook<'_> = post_swap_hook.map(|_| &hook_adapter as _);
+    let mut summaries = activate_staged_batch(root, vec![(staged, replace_existing)], hook_ref)?;
+    Ok(summaries.remove(0))
+}
 
-    let staged_path = staged.staged_dir.keep();
-    if let Err(err) = fs::rename(&staged_path, &target_dir) {
-        let _ = fs::remove_dir_all(&staged_path);
-        if let Some(ref backup) = backup_dir {
-            let _ = fs::rename(backup, &target_dir);
-        }
-        return Err(MarketplaceError::Io {
-            path: target_dir,
-            source: err,
-        });
+/// Atomically activate a batch of staged Plugins, rolling back all previously activated
+/// Plugins in the batch and restoring `installed.toml` if any activation or persistence step fails.
+fn activate_staged_batch(
+    root: &CrustRoot,
+    staged_plugins: Vec<(StagedPlugin, bool)>,
+    post_swap_hook: BatchActivationHook<'_>,
+) -> Result<Vec<InstalledPluginSummary>, MarketplaceError> {
+    if staged_plugins.is_empty() {
+        return Ok(Vec::new());
     }
 
-    let activation_res: Result<(), MarketplaceError> = (|| {
-        verify_activated_plugin_dir(&target_dir, &staged.record)?;
-        if let Some(hook) = post_swap_hook {
-            hook(&target_dir)?;
+    let plugins_dir = root.plugins_dir();
+    let previous_registry = load_installed_registry(root)?;
+    let mut updated_reg = previous_registry.clone();
+    let mut rollbacks: Vec<ActivatedPluginRollback> = Vec::with_capacity(staged_plugins.len());
+    let mut summaries: Vec<InstalledPluginSummary> = Vec::with_capacity(staged_plugins.len());
+
+    let batch_res: Result<(), MarketplaceError> = (|| {
+        for (staged, replace_existing) in staged_plugins {
+            let plugin_name = staged.record.name.clone();
+            let target_dir = plugins_dir.join(&plugin_name);
+
+            let backup_dir = if target_dir.exists() {
+                if !replace_existing {
+                    return Err(MarketplaceError::PluginAlreadyInstalled(plugin_name));
+                }
+                let backup_tmp = tempfile::Builder::new()
+                    .prefix(&format!(".backup-{plugin_name}-"))
+                    .tempdir_in(&plugins_dir)
+                    .map_err(|source| MarketplaceError::Io {
+                        path: plugins_dir.clone(),
+                        source,
+                    })?;
+                let backup_path = backup_tmp.keep();
+                // Remove the empty placeholder dir so rename() can atomically move target_dir here.
+                fs::remove_dir(&backup_path).map_err(|source| MarketplaceError::Io {
+                    path: backup_path.clone(),
+                    source,
+                })?;
+                fs::rename(&target_dir, &backup_path).map_err(|source| MarketplaceError::Io {
+                    path: target_dir.clone(),
+                    source,
+                })?;
+                Some(backup_path)
+            } else {
+                None
+            };
+
+            let staged_path = staged.staged_dir.keep();
+            if let Err(err) = fs::rename(&staged_path, &target_dir) {
+                let _ = fs::remove_dir_all(&staged_path);
+                if let Some(backup) = backup_dir {
+                    let _ = fs::rename(backup, &target_dir);
+                }
+                return Err(MarketplaceError::Io {
+                    path: target_dir,
+                    source: err,
+                });
+            }
+
+            // Register rollback immediately after swap so verification, hook, or later
+            // member failures roll back this plugin alongside earlier members.
+            rollbacks.push(ActivatedPluginRollback {
+                target_dir: target_dir.clone(),
+                backup_dir,
+            });
+
+            verify_activated_plugin_dir(&target_dir, &staged.record)?;
+            if let Some(hook) = post_swap_hook {
+                hook(&plugin_name, &target_dir)?;
+            }
+
+            updated_reg.plugins.retain(|p| p.name != plugin_name);
+            updated_reg.plugins.push(staged.record.clone());
+            summaries.push(InstalledPluginSummary {
+                record: staged.record,
+                upgraded: replace_existing,
+            });
         }
-        let mut updated_reg = previous_registry.clone();
-        updated_reg.plugins.retain(|p| p.name != plugin_name);
-        updated_reg.plugins.push(staged.record.clone());
+
         save_installed_registry(root, &updated_reg)?;
         Ok(())
     })();
 
-    if let Err(err) = activation_res {
-        let _ = fs::remove_dir_all(&target_dir);
-        if let Some(ref backup) = backup_dir {
-            let _ = fs::rename(backup, &target_dir);
+    if let Err(err) = batch_res {
+        while let Some(entry) = rollbacks.pop() {
+            entry.rollback();
         }
         let _ = save_installed_registry(root, &previous_registry);
         return Err(err);
     }
 
-    if let Some(backup) = backup_dir {
-        let _ = fs::remove_dir_all(backup);
+    for entry in rollbacks {
+        entry.commit();
     }
 
-    Ok(InstalledPluginSummary {
-        record: staged.record,
-        upgraded: replace_existing,
-    })
+    Ok(summaries)
 }
 
 fn verify_activated_plugin_dir(
@@ -835,5 +900,166 @@ mod tests {
         ];
         let err = order_bundle_entries(&entries).expect_err("expected cycle error");
         assert!(matches!(err, MarketplaceError::DependencyCycle(_)));
+    }
+
+    #[test]
+    fn bundle_deduplicates_members_and_resolves_manifest_only_dependencies() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(temp.path().join("root")).expect("root");
+        crust_config::init_root(&root).expect("init root");
+
+        let mkt_dir = temp.path().join("mkt");
+        fs::create_dir_all(mkt_dir.join("archives")).expect("archives");
+
+        let seed_manifest = sample_manifest("seedcrust", "0.1.0");
+        let seed_bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest: &seed_manifest,
+            defaults_toml: None,
+            binary_bytes: b"seed-bin",
+        })
+        .expect("seed arc");
+        fs::write(mkt_dir.join("archives/seed.tar.zst"), &seed_bytes).expect("write seed");
+
+        // Manifest declares dependency on seedcrust, while catalog entry omits it.
+        let mut arc_manifest = sample_manifest("crustarc", "0.1.0");
+        arc_manifest.dependencies = vec!["seedcrust".to_string()];
+        let arc_bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest: &arc_manifest,
+            defaults_toml: None,
+            binary_bytes: b"arc-bin",
+        })
+        .expect("arc arc");
+        fs::write(mkt_dir.join("archives/arc.tar.zst"), &arc_bytes).expect("write arc");
+
+        let mut arc_catalog_entry = CatalogPluginEntry::from_manifest(
+            &arc_manifest,
+            "archives/arc.tar.zst".to_string(),
+            sha256_hex(&arc_bytes),
+            None,
+        );
+        arc_catalog_entry.dependencies.clear();
+
+        let mut bundles = BTreeMap::new();
+        bundles.insert(
+            "acq".to_string(),
+            vec![
+                "crustarc".to_string(),
+                "seedcrust".to_string(),
+                "crustarc".to_string(),
+            ],
+        );
+
+        let catalog = MarketplaceCatalog {
+            marketplace: crate::manifest::MarketplaceMeta {
+                name: "local".to_string(),
+                description: None,
+                public_key: None,
+            },
+            plugins: vec![
+                arc_catalog_entry,
+                CatalogPluginEntry::from_manifest(
+                    &seed_manifest,
+                    "archives/seed.tar.zst".to_string(),
+                    sha256_hex(&seed_bytes),
+                    None,
+                ),
+            ],
+            bundles,
+        };
+        fs::write(
+            mkt_dir.join("marketplace.toml"),
+            catalog.to_toml_string().expect("toml"),
+        )
+        .expect("write catalog");
+
+        add_marketplace(&root, "local", mkt_dir.to_str().expect("utf8")).expect("add mkt");
+        let installed = install_target(&root, "acq@local", true, false).expect("install bundle");
+        assert_eq!(installed.len(), 2);
+        assert!(root.plugins_dir().join("seedcrust/plugin.toml").is_file());
+        assert!(root.plugins_dir().join("crustarc/plugin.toml").is_file());
+    }
+
+    #[test]
+    fn bundle_activation_rolls_back_earlier_members_on_later_failure() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(temp.path().join("root")).expect("root");
+        crust_config::init_root(&root).expect("init root");
+
+        // Pre-install seedcrust v0.1.0 so we test both restoring an upgraded earlier member
+        // and removing a freshly installed earlier member.
+        let seed_v1 = sample_manifest("seedcrust", "0.1.0");
+        let seed_v1_bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest: &seed_v1,
+            defaults_toml: None,
+            binary_bytes: b"seed-v1",
+        })
+        .expect("seed v1");
+        let v1_path = temp.path().join("seed-v1.tar.zst");
+        fs::write(&v1_path, &seed_v1_bytes).expect("write v1");
+        install_target(&root, v1_path.to_str().expect("utf8"), false, false).expect("install v1");
+
+        let stage_plugin = |manifest: &PluginManifest, bin: &[u8]| -> StagedPlugin {
+            let bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+                manifest,
+                defaults_toml: None,
+                binary_bytes: bin,
+            })
+            .expect("build arc");
+            let staged_dir = tempfile::Builder::new()
+                .prefix(".staging-test-")
+                .tempdir_in(root.plugins_dir())
+                .expect("staged dir");
+            extract_plugin_archive(&bytes, staged_dir.path()).expect("extract");
+            let record = InstalledPluginRecord {
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                marketplace: None,
+                source_archive: "test.tar.zst".to_string(),
+                sha256: sha256_hex(&bytes),
+                entrypoint: manifest.entrypoint.clone(),
+                crustcomp_api: manifest.crustcomp_api.clone(),
+                ipc_proto: manifest.ipc_proto.clone(),
+                os: manifest.os.clone(),
+                arch: manifest.arch.clone(),
+                dependencies: manifest.dependencies.clone(),
+                provides: manifest.provides.clone(),
+                consumes: manifest.consumes.clone(),
+            };
+            StagedPlugin { staged_dir, record }
+        };
+
+        let seed_v2 = stage_plugin(&sample_manifest("seedcrust", "0.2.0"), b"seed-v2");
+        let fresh_mid = stage_plugin(&sample_manifest("midplugin", "0.1.0"), b"mid-v1");
+        let failing_last = stage_plugin(&sample_manifest("crustarc", "0.1.0"), b"arc-v1");
+
+        let hook = |name: &str, _dir: &Path| -> Result<(), MarketplaceError> {
+            if name == "crustarc" {
+                return Err(MarketplaceError::ActivationFailed {
+                    plugin: name.to_string(),
+                    reason: "simulated mid-bundle failure".to_string(),
+                });
+            }
+            Ok(())
+        };
+
+        let err = activate_staged_batch(
+            &root,
+            vec![(seed_v2, true), (fresh_mid, false), (failing_last, false)],
+            Some(&hook),
+        )
+        .expect_err("expected mid-bundle rollback");
+        assert!(matches!(err, MarketplaceError::ActivationFailed { .. }));
+
+        // Earlier upgraded plugin must be restored to v0.1.0; fresh earlier & failed plugins removed.
+        assert_eq!(
+            fs::read(root.plugins_dir().join("seedcrust/seedcrust")).expect("read seed v1"),
+            b"seed-v1"
+        );
+        assert!(!root.plugins_dir().join("midplugin").exists());
+        assert!(!root.plugins_dir().join("crustarc").exists());
+        let reg = load_installed_registry(&root).expect("load installed");
+        assert_eq!(reg.plugins.len(), 1);
+        assert_eq!(reg.plugins[0].name, "seedcrust");
+        assert_eq!(reg.plugins[0].version, "0.1.0");
     }
 }

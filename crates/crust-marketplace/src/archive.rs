@@ -1,12 +1,20 @@
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::error::MarketplaceError;
 use crate::manifest::{PluginManifest, validate_identifier, validate_relative_path};
+
+/// Maximum total extracted file bytes permitted from a single `.tar.zst` Plugin archive (256 MiB).
+pub const MAX_ARCHIVE_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum number of tar entries permitted in a single `.tar.zst` Plugin archive.
+pub const MAX_ARCHIVE_ENTRIES: usize = 4096;
 
 /// Inputs for building a `.tar.zst` Plugin archive.
 pub struct PluginArchiveInput<'a> {
@@ -145,28 +153,125 @@ fn append_tar_file<W: Write>(
         })
 }
 
+struct BoundedReader<R> {
+    inner: R,
+    bytes_read: u64,
+    max_bytes: u64,
+    limit_exceeded: Rc<Cell<bool>>,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, max_bytes: u64, limit_exceeded: Rc<Cell<bool>>) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            max_bytes,
+            limit_exceeded,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.bytes_read >= self.max_bytes {
+            let mut probe = [0_u8; 1];
+            let n = self.inner.read(&mut probe)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.limit_exceeded.set(true);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed archive stream exceeds limit of {} bytes",
+                    self.max_bytes
+                ),
+            ));
+        }
+        let remaining = (self.max_bytes - self.bytes_read) as usize;
+        let to_read = buf.len().min(remaining);
+        let n = self.inner.read(&mut buf[..to_read])?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
 /// Safely extract a `.tar.zst` Plugin archive into `dest_dir`, validating `plugin.toml` and `entrypoint`.
 pub fn extract_plugin_archive(
     archive_bytes: &[u8],
     dest_dir: &Path,
+) -> Result<PluginManifest, MarketplaceError> {
+    extract_plugin_archive_with_limits(
+        archive_bytes,
+        dest_dir,
+        MAX_ARCHIVE_EXTRACTED_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+/// Safely extract a `.tar.zst` Plugin archive into `dest_dir` with explicit byte and entry limits.
+pub fn extract_plugin_archive_with_limits(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+    max_extracted_bytes: u64,
+    max_entries: usize,
 ) -> Result<PluginManifest, MarketplaceError> {
     let decoder = zstd::stream::read::Decoder::new(Cursor::new(archive_bytes)).map_err(|err| {
         MarketplaceError::InvalidArchive {
             reason: format!("invalid zstd stream: {err}"),
         }
     })?;
-    let mut archive = tar::Archive::new(decoder);
+    // Bound the decompressed tar stream itself (extracted payload + generous per-entry header/padding budget)
+    // so non-file entries or trailing garbage cannot exhaust RAM/CPU during zstd streaming.
+    let max_stream_bytes = max_extracted_bytes
+        .saturating_add((max_entries as u64).saturating_mul(4096))
+        .saturating_add(64 * 1024);
+    let stream_limit_exceeded = Rc::new(Cell::new(false));
+    let bounded = BoundedReader::new(decoder, max_stream_bytes, Rc::clone(&stream_limit_exceeded));
+    let mut archive = tar::Archive::new(bounded);
 
-    let entries = archive
-        .entries()
-        .map_err(|err| MarketplaceError::InvalidArchive {
-            reason: format!("failed to read tar entries: {err}"),
-        })?;
+    let entries = archive.entries().map_err(|err| {
+        if stream_limit_exceeded.get() {
+            MarketplaceError::InvalidArchive {
+                reason: format!(
+                    "archive exceeds maximum decompressed size limit ({max_extracted_bytes} bytes)"
+                ),
+            }
+        } else {
+            MarketplaceError::InvalidArchive {
+                reason: format!("failed to read tar entries: {err}"),
+            }
+        }
+    })?;
+
+    let mut total_extracted_bytes: u64 = 0;
+    let mut entry_count: usize = 0;
+    let mut copy_buf = [0_u8; 64 * 1024];
 
     for entry_res in entries {
-        let mut entry = entry_res.map_err(|err| MarketplaceError::InvalidArchive {
-            reason: format!("corrupt tar entry: {err}"),
+        let mut entry = entry_res.map_err(|err| {
+            if stream_limit_exceeded.get() {
+                MarketplaceError::InvalidArchive {
+                    reason: format!(
+                        "archive exceeds maximum decompressed size limit ({max_extracted_bytes} bytes)"
+                    ),
+                }
+            } else {
+                MarketplaceError::InvalidArchive {
+                    reason: format!("corrupt tar entry: {err}"),
+                }
+            }
         })?;
+
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(MarketplaceError::InvalidArchive {
+                reason: format!("archive exceeds maximum entry count ({max_entries})"),
+            });
+        }
 
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
@@ -192,6 +297,15 @@ pub fn extract_plugin_archive(
                 source,
             })?;
         } else if entry_type.is_file() {
+            if let Ok(declared_size) = entry.header().size()
+                && total_extracted_bytes.saturating_add(declared_size) > max_extracted_bytes
+            {
+                return Err(MarketplaceError::InvalidArchive {
+                    reason: format!(
+                        "archive exceeds maximum extracted size limit ({max_extracted_bytes} bytes)"
+                    ),
+                });
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|source| MarketplaceError::Io {
                     path: parent.to_path_buf(),
@@ -207,10 +321,42 @@ pub fn extract_plugin_archive(
                     path: out_path.clone(),
                     source,
                 })?;
-            io::copy(&mut entry, &mut file).map_err(|source| MarketplaceError::Io {
-                path: out_path.clone(),
-                source,
-            })?;
+            loop {
+                let n = entry.read(&mut copy_buf).map_err(|err| {
+                    if stream_limit_exceeded.get() {
+                        MarketplaceError::InvalidArchive {
+                            reason: format!(
+                                "archive exceeds maximum decompressed size limit ({max_extracted_bytes} bytes)"
+                            ),
+                        }
+                    } else {
+                        MarketplaceError::InvalidArchive {
+                            reason: format!("corrupt tar entry payload: {err}"),
+                        }
+                    }
+                })?;
+                if n == 0 {
+                    break;
+                }
+                total_extracted_bytes =
+                    total_extracted_bytes.checked_add(n as u64).ok_or_else(|| {
+                        MarketplaceError::InvalidArchive {
+                            reason: "archive extracted size overflow".to_string(),
+                        }
+                    })?;
+                if total_extracted_bytes > max_extracted_bytes {
+                    return Err(MarketplaceError::InvalidArchive {
+                        reason: format!(
+                            "archive exceeds maximum extracted size limit ({max_extracted_bytes} bytes)"
+                        ),
+                    });
+                }
+                file.write_all(&copy_buf[..n])
+                    .map_err(|source| MarketplaceError::Io {
+                        path: out_path.clone(),
+                        source,
+                    })?;
+            }
             file.flush().map_err(|source| MarketplaceError::Io {
                 path: out_path.clone(),
                 source,
@@ -414,6 +560,78 @@ mod tests {
         let zst_bytes = zstd::stream::encode_all(Cursor::new(tar_buf), 3).expect("zstd");
         let dest = TempDir::new().expect("tempdir");
         let err = extract_plugin_archive(&zst_bytes, dest.path()).expect_err("reject symlink");
+        assert!(matches!(err, MarketplaceError::InvalidArchive { .. }));
+    }
+
+    #[test]
+    fn extract_rejects_oversized_decompressed_stream() {
+        let manifest = PluginManifest {
+            name: "bomb".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            entrypoint: "bomb".to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+
+        // 1. Streaming limit via extract_plugin_archive_with_limits on a compressed zero payload
+        let big_payload = vec![0_u8; 256 * 1024];
+        let zst_bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest: &manifest,
+            defaults_toml: None,
+            binary_bytes: &big_payload,
+        })
+        .expect("build zst");
+
+        let dest = TempDir::new().expect("tempdir");
+        let err = extract_plugin_archive_with_limits(&zst_bytes, dest.path(), 64 * 1024, 32)
+            .expect_err("reject oversized extracted payload");
+        assert!(matches!(err, MarketplaceError::InvalidArchive { .. }));
+
+        // 2. Default extract_plugin_archive rejects a header declaring > MAX_ARCHIVE_EXTRACTED_BYTES
+        let mut tar_buf = Vec::new();
+        {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(MAX_ARCHIVE_EXTRACTED_BYTES + 1);
+            header.set_mode(0o644);
+            header.set_path("huge.bin").expect("path");
+            header.set_cksum();
+            tar_buf.extend_from_slice(header.as_bytes());
+            tar_buf.extend_from_slice(&[0_u8; 1024]);
+        }
+        let forged_zst = zstd::stream::encode_all(Cursor::new(tar_buf), 3).expect("zstd");
+        let dest2 = TempDir::new().expect("tempdir");
+        let err =
+            extract_plugin_archive(&forged_zst, dest2.path()).expect_err("reject over-limit size");
+        assert!(matches!(err, MarketplaceError::InvalidArchive { .. }));
+    }
+
+    #[test]
+    fn extract_rejects_excessive_entry_count() {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for i in 0..8 {
+                append_tar_file(
+                    &mut builder,
+                    Path::new(&format!("file-{i}.txt")),
+                    b"x",
+                    0o644,
+                )
+                .expect("append file");
+            }
+            builder.finish().expect("finish tar");
+        }
+        let zst_bytes = zstd::stream::encode_all(Cursor::new(tar_buf), 3).expect("zstd");
+        let dest = TempDir::new().expect("tempdir");
+        let err = extract_plugin_archive_with_limits(&zst_bytes, dest.path(), 1024 * 1024, 5)
+            .expect_err("reject too many entries");
         assert!(matches!(err, MarketplaceError::InvalidArchive { .. }));
     }
 }
