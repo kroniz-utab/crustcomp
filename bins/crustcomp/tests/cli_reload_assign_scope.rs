@@ -166,6 +166,23 @@ fn cli_reload_and_inventory_sync_update_running_plugin_without_restarting_pid() 
     assert_eq!(initial["inventory_mapped"], true);
     assert_eq!(initial["inventory_stations"], 1);
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let run_dir_mode = fs::metadata(root.join("var/run"))
+            .expect("var/run metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = fs::metadata(root.join("var/run/alpha.sock"))
+            .expect("alpha.sock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(run_dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
+    }
+
     // Leave a stale socket in var/run/ to ensure reload/sync ignore stopped/stale sockets gracefully
     fs::write(root.join("var/run/stale-ghost.sock"), b"stale").expect("write stale sock");
 

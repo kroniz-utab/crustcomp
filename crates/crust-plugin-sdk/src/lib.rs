@@ -7,6 +7,7 @@ pub mod scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -305,8 +306,16 @@ impl PluginContext {
 
     /// Resolve `Station Binding` `tags` for a specific [`StationId`] on demand.
     pub fn station_tags(&self, station: &StationId) -> Result<Vec<String>, PluginSdkError> {
-        if let Some(cached) = self.station_tags.get(&station.to_string()) {
+        let key = station.to_string();
+        if let Some(cached) = self.station_tags.get(&key) {
             return Ok(cached.clone());
+        }
+        if self
+            .unique_stations
+            .binary_search_by(|u| u.id.as_str().cmp(key.as_str()))
+            .is_ok()
+        {
+            return Ok(self.config.tags().to_vec());
         }
         let resolved = resolve_config(
             &self.root,
@@ -343,8 +352,8 @@ fn collect_unique_stations(inventory: Option<&MmapInventory>) -> Vec<UniqueStati
         return Vec::new();
     };
     let mut unique = BTreeMap::new();
-    for sta in inv.stations() {
-        let raw_id = format!("{}.{}", sta.network, sta.code);
+    for (network, code) in inv.station_codes() {
+        let raw_id = format!("{network}.{code}");
         if unique.contains_key(&raw_id) {
             continue;
         }
@@ -383,21 +392,25 @@ fn open_optional_inventory(root: &CrustRoot) -> Result<Option<MmapInventory>, Pl
     }
 }
 
+enum ScopeBackend {
+    Builtin(Vec<ScopeRule>),
+    Custom(Box<dyn ScopeProvider>),
+}
+
 /// Out-of-process Plugin runtime binding `var/run/<plugin>.sock` and handling control RPCs & signals.
 pub struct PluginRuntime {
     ctx: PluginContext,
     hooks: Box<dyn PluginHooks>,
-    scope_provider: Box<dyn ScopeProvider>,
-    use_builtin_scope_filter: bool,
+    scope_backend: ScopeBackend,
     socket_path: PathBuf,
     listener: Option<UnixListener>,
     started_at: Instant,
     assigned_stations: Option<BTreeSet<String>>,
     fencing_generation: u64,
     scope_rules: Vec<String>,
-    parsed_scope_rules: Vec<ScopeRule>,
     cached_visible_stations: Vec<String>,
     shutdown: AtomicBool,
+    cleaned_up: bool,
 }
 
 impl PluginRuntime {
@@ -415,17 +428,16 @@ impl PluginRuntime {
         let mut runtime = Self {
             ctx,
             hooks,
-            scope_provider: Box::new(ScopeFilter),
-            use_builtin_scope_filter: true,
+            scope_backend: ScopeBackend::Builtin(Vec::new()),
             socket_path,
             listener: None,
             started_at: Instant::now(),
             assigned_stations: None,
             fencing_generation: 0,
             scope_rules: Vec::new(),
-            parsed_scope_rules: Vec::new(),
             cached_visible_stations: Vec::new(),
             shutdown: AtomicBool::new(false),
+            cleaned_up: false,
         };
         runtime.recompute_visible_stations();
         Ok(runtime)
@@ -439,8 +451,7 @@ impl PluginRuntime {
 
     /// Replace the active [`ScopeProvider`] implementation.
     pub fn set_scope_provider(&mut self, provider: Box<dyn ScopeProvider>) {
-        self.scope_provider = provider;
-        self.use_builtin_scope_filter = false;
+        self.scope_backend = ScopeBackend::Custom(provider);
         self.recompute_visible_stations();
     }
 
@@ -497,10 +508,9 @@ impl PluginRuntime {
                 station,
                 tags,
             };
-            let scope_ok = if self.use_builtin_scope_filter {
-                ScopeFilter::matches_parsed(&self.parsed_scope_rules, &scoped)
-            } else {
-                self.scope_provider.allows(&self.scope_rules, &scoped)
+            let scope_ok = match &self.scope_backend {
+                ScopeBackend::Builtin(parsed) => ScopeFilter::matches_parsed(parsed, &scoped),
+                ScopeBackend::Custom(provider) => provider.allows(&self.scope_rules, &scoped),
             };
             if scope_ok
                 && self
@@ -518,8 +528,11 @@ impl PluginRuntime {
         if self.listener.is_some() {
             return Ok(());
         }
-        if let Some(parent) = self.socket_path.parent() {
+        if let Some(parent) = self.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
         match fs::remove_file(&self.socket_path) {
             Ok(()) => {}
@@ -527,6 +540,7 @@ impl PluginRuntime {
             Err(err) => return Err(PluginSdkError::Io(err)),
         }
         let listener = UnixListener::bind(&self.socket_path)?;
+        fs::set_permissions(&self.socket_path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         self.listener = Some(listener);
         log_structured(
@@ -736,21 +750,26 @@ impl PluginRuntime {
                 }
             }
             ControlRequest::SetScope { rules } => {
-                let parsed_rules = if self.use_builtin_scope_filter {
-                    match ScopeFilter::parse_rules(&rules) {
-                        Ok(parsed) => parsed,
+                let parsed_builtin = match &self.scope_backend {
+                    ScopeBackend::Builtin(_) => match ScopeFilter::parse_rules(&rules) {
+                        Ok(parsed) => Some(parsed),
                         Err(msg) => return self.build_response(false, "scope_failed", Some(msg)),
+                    },
+                    ScopeBackend::Custom(provider) => {
+                        if let Err(msg) = provider.validate_rules(&rules) {
+                            return self.build_response(false, "scope_failed", Some(msg));
+                        }
+                        None
                     }
-                } else {
-                    if let Err(msg) = self.scope_provider.validate_rules(&rules) {
-                        return self.build_response(false, "scope_failed", Some(msg));
-                    }
-                    Vec::new()
                 };
                 match self.hooks.on_scope_filter(&rules) {
                     Ok(()) => {
                         self.scope_rules = rules;
-                        self.parsed_scope_rules = parsed_rules;
+                        if let (ScopeBackend::Builtin(slot), Some(parsed)) =
+                            (&mut self.scope_backend, parsed_builtin)
+                        {
+                            *slot = parsed;
+                        }
                         self.recompute_visible_stations();
                         self.build_response(true, "scoped", None)
                     }
@@ -806,6 +825,10 @@ impl PluginRuntime {
     }
 
     fn cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
         self.hooks.on_shutdown();
         if self.listener.take().is_some() {
             let _ = fs::remove_file(&self.socket_path);
@@ -946,5 +969,145 @@ mod tests {
         while runtime.step_once().expect("step") {}
         client.join().expect("client join");
         assert!(!root.var_run_dir().join("demo.sock").exists());
+    }
+
+    #[test]
+    fn on_shutdown_runs_once_across_shutdown_and_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingShutdownHooks {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl PluginHooks for CountingShutdownHooks {
+            fn on_shutdown(&mut self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(dir.path()).expect("root");
+        init_root(&root).expect("init root");
+
+        // 1) Normal RPC ControlRequest::Shutdown exit + Drop
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ctx = PluginContext::load_with_root(root.clone(), "once-rpc").expect("load ctx");
+        let sock_path = ctx.socket_path();
+        let mut runtime = PluginRuntime::with_hooks(
+            ctx,
+            Box::new(CountingShutdownHooks {
+                calls: Arc::clone(&calls),
+            }),
+        )
+        .expect("runtime");
+        runtime.bind().expect("bind");
+
+        let client = thread::spawn(move || {
+            let shut = send_control_request(&sock_path, "cli", &ControlRequest::Shutdown)
+                .expect("shutdown");
+            assert!(shut.ok);
+        });
+
+        while runtime.step_once().expect("step") {}
+        client.join().expect("client");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(runtime);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2) Signal/request_shutdown exit + Drop
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let ctx2 = PluginContext::load_with_root(root, "once-sig").expect("load ctx2");
+        let mut runtime2 = PluginRuntime::with_hooks(
+            ctx2,
+            Box::new(CountingShutdownHooks {
+                calls: Arc::clone(&calls2),
+            }),
+        )
+        .expect("runtime2");
+        runtime2.bind().expect("bind2");
+        runtime2.request_shutdown();
+        assert!(!runtime2.step_once().expect("step2"));
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
+        drop(runtime2);
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bind_sets_restricted_permissions_on_var_run_and_socket() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(dir.path()).expect("root");
+        init_root(&root).expect("init root");
+        fs::set_permissions(root.var_run_dir(), fs::Permissions::from_mode(0o755))
+            .expect("set initial permissive var/run mode");
+
+        let ctx = PluginContext::load_with_root(root.clone(), "perms").expect("load ctx");
+        let sock_path = ctx.socket_path();
+        let mut runtime = PluginRuntime::new(ctx).expect("runtime");
+        runtime.bind().expect("bind");
+
+        let dir_mode = fs::metadata(root.var_run_dir())
+            .expect("var/run metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = fs::metadata(&sock_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
+    }
+
+    #[test]
+    fn station_tags_skips_disk_fallback_for_unbound_stations_in_inventory() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(dir.path()).expect("root");
+        init_root(&root).expect("init root");
+        fs::write(root.plugin_override_path("demo"), "tags = [\"base-tag\"]\n")
+            .expect("write plugin config");
+
+        let stationxml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Source>TEST</Source>
+  <Created>2026-01-01T00:00:00Z</Created>
+  <Network code="IU">
+    <Station code="COLA">
+      <Latitude>64.87</Latitude>
+      <Longitude>-147.86</Longitude>
+      <Elevation>84.0</Elevation>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+        fs::write(root.inventory_dir().join("cola.xml"), stationxml).expect("write xml");
+        sync_inventory(&root).expect("sync inventory");
+
+        let ctx = PluginContext::load_with_root(root.clone(), "demo").expect("load ctx");
+
+        // Write binding files AFTER context load to detect any unexpected disk fallback.
+        let cola = StationId::parse("IU.COLA").expect("IU.COLA");
+        let ale = StationId::parse("II.ALE").expect("II.ALE");
+        fs::write(
+            root.station_binding_path(&cola),
+            "tags = [\"late-disk-tag\"]\n",
+        )
+        .expect("write late IU_COLA");
+        fs::write(
+            root.station_binding_path(&ale),
+            "tags = [\"unmapped-disk-tag\"]\n",
+        )
+        .expect("write II_ALE");
+
+        // Present in loaded inventory without a binding at load time -> returns base tags directly.
+        assert_eq!(
+            ctx.station_tags(&cola).expect("cola tags"),
+            vec!["base-tag".to_string()]
+        );
+        // Not in loaded inventory -> still falls back to on-demand resolve_config.
+        assert_eq!(
+            ctx.station_tags(&ale).expect("ale tags"),
+            vec!["unmapped-disk-tag".to_string()]
+        );
     }
 }

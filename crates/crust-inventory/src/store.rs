@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crust_config::CrustRoot;
+use crust_config::{ConfigError, CrustRoot, write_file_atomic};
 use memmap2::{Mmap, MmapOptions};
 use rkyv::rancor::Error as RkyvError;
 use serde::Serialize;
-use tempfile::NamedTempFile;
 
 use crate::config::{InventoryConfig, InventorySourceConfig};
 use crate::error::InventoryError;
@@ -104,6 +103,15 @@ impl MmapInventory {
     /// Path to the mapped cache file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Iterate over `(network, station)` code pairs without allocating channel views.
+    pub fn station_codes(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.archived()
+            .networks
+            .iter()
+            .flat_map(|net| net.stations.iter())
+            .map(|sta| (sta.network.as_str(), sta.code.as_str()))
     }
 
     fn archived(&self) -> &ArchivedInventorySnapshot {
@@ -413,33 +421,13 @@ pub fn sync_inventory(root: &CrustRoot) -> Result<SyncReport, InventoryError> {
     let encoded = rkyv::to_bytes::<RkyvError>(&snapshot)
         .map_err(|err| InventoryError::Serialize(err.to_string()))?;
 
-    let cache_dir = root.var_cache_dir();
-    fs::create_dir_all(&cache_dir).map_err(|source| InventoryError::Io {
-        path: cache_dir.clone(),
-        source,
-    })?;
-
-    let final_path = cache_dir.join(CACHE_FILE_NAME);
-    let mut tmp = NamedTempFile::new_in(&cache_dir).map_err(|source| InventoryError::Io {
-        path: cache_dir.clone(),
-        source,
-    })?;
-    let tmp_path = tmp.path().to_path_buf();
-
-    tmp.write_all(&encoded)
-        .map_err(|source| InventoryError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|source| InventoryError::Io {
-            path: tmp_path,
-            source,
-        })?;
-    tmp.persist(&final_path).map_err(|err| InventoryError::Io {
-        path: final_path.clone(),
-        source: err.error,
+    let final_path = root.var_cache_dir().join(CACHE_FILE_NAME);
+    write_file_atomic(&final_path, &encoded).map_err(|err| match err {
+        ConfigError::Io { path, source } => InventoryError::Io { path, source },
+        other => InventoryError::Io {
+            path: final_path.clone(),
+            source: std::io::Error::other(other.to_string()),
+        },
     })?;
 
     Ok(SyncReport {
@@ -695,6 +683,8 @@ mod tests {
         assert_eq!(mmap_reader.channel_count(), direct_reader.channel_count());
         assert_eq!(mmap_reader.networks(), direct_reader.networks());
         assert_eq!(mmap_reader.stations(), direct_reader.stations());
+        let station_codes: Vec<(&str, &str)> = mmap_reader.station_codes().collect();
+        assert_eq!(station_codes, vec![("IU", "COLA")]);
         assert_eq!(
             mmap_reader.find_station("IU", "COLA"),
             direct_reader.find_station("IU", "COLA")
