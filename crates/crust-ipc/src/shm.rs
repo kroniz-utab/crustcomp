@@ -1,9 +1,10 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::mem::align_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use memmap2::{Mmap, MmapMut, MmapOptions};
+use tempfile::NamedTempFile;
 
 use crate::error::IpcError;
 use crate::protocol::Frame;
@@ -39,9 +40,47 @@ pub enum ReadOutcome {
     },
 }
 
-fn slot_stride_for(slot_data_capacity: u32) -> usize {
-    let raw = SLOT_HEADER_SIZE + slot_data_capacity as usize;
-    (raw + 7) & !7
+fn slot_stride_for(slot_data_capacity: u32, path: &Path) -> Result<usize, IpcError> {
+    let cap = usize::try_from(slot_data_capacity).map_err(|_| IpcError::CorruptShm {
+        path: path.to_path_buf(),
+        reason: "slot_data_capacity overflows usize".to_string(),
+    })?;
+    let raw = SLOT_HEADER_SIZE
+        .checked_add(cap)
+        .and_then(|v| v.checked_add(7))
+        .ok_or_else(|| IpcError::CorruptShm {
+            path: path.to_path_buf(),
+            reason: "slot stride calculation overflowed".to_string(),
+        })?;
+    Ok(raw & !7)
+}
+
+fn expected_shm_len(slot_count: u32, slot_stride: usize, path: &Path) -> Result<usize, IpcError> {
+    let count = usize::try_from(slot_count).map_err(|_| IpcError::CorruptShm {
+        path: path.to_path_buf(),
+        reason: "slot_count overflows usize".to_string(),
+    })?;
+    let slots_bytes = count
+        .checked_mul(slot_stride)
+        .ok_or_else(|| IpcError::CorruptShm {
+            path: path.to_path_buf(),
+            reason: "SHM slot table size overflowed".to_string(),
+        })?;
+    HEADER_SIZE
+        .checked_add(slots_bytes)
+        .ok_or_else(|| IpcError::CorruptShm {
+            path: path.to_path_buf(),
+            reason: "SHM total size overflowed".to_string(),
+        })
+}
+
+fn slot_offset(idx: usize, slot_stride: usize, path: &Path) -> Result<usize, IpcError> {
+    idx.checked_mul(slot_stride)
+        .and_then(|off| HEADER_SIZE.checked_add(off))
+        .ok_or_else(|| IpcError::CorruptShm {
+            path: path.to_path_buf(),
+            reason: "SHM slot offset overflowed".to_string(),
+        })
 }
 
 fn committed_tag(seq: u64) -> u64 {
@@ -57,23 +96,30 @@ fn atomic_u64_ref<'a>(
     offset: usize,
     path: &Path,
 ) -> Result<&'a AtomicU64, IpcError> {
-    if offset + std::mem::size_of::<AtomicU64>() > bytes.len() {
+    let end = offset
+        .checked_add(std::mem::size_of::<AtomicU64>())
+        .ok_or_else(|| IpcError::CorruptShm {
+            path: path.to_path_buf(),
+            reason: "atomic offset overflowed".to_string(),
+        })?;
+    if end > bytes.len() {
         return Err(IpcError::CorruptShm {
             path: path.to_path_buf(),
             reason: "atomic offset out of bounds".to_string(),
         });
     }
-    let ptr = bytes.as_ptr();
-    let addr = (ptr as usize) + offset;
-    if !addr.is_multiple_of(align_of::<AtomicU64>()) {
+    // SAFETY: `offset` is bounds-checked within `bytes`, so `bytes.as_ptr().add(offset)`
+    // stays within the mapped allocation.
+    let ptr = unsafe { bytes.as_ptr().add(offset) };
+    if !(ptr as usize).is_multiple_of(align_of::<AtomicU64>()) {
         return Err(IpcError::CorruptShm {
             path: path.to_path_buf(),
             reason: "unaligned AtomicU64 offset in mmap".to_string(),
         });
     }
-    // SAFETY: `addr` is bounds-checked within `bytes`, properly 8-byte aligned,
+    // SAFETY: `ptr` is bounds-checked within `bytes`, properly 8-byte aligned,
     // and valid for the lifetime `'a` of the immutable mmap borrow.
-    Ok(unsafe { &*(addr as *const AtomicU64) })
+    Ok(unsafe { &*(ptr as *const AtomicU64) })
 }
 
 /// Single-writer `mmap`-backed circular ringbuffer under `var/run/`.
@@ -103,29 +149,35 @@ impl ShmRingWriter {
                 reason: "slot_count must be >= 2 and slot_data_capacity > 0".to_string(),
             });
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
 
-        let slot_stride = slot_stride_for(slot_data_capacity);
-        let total_size = HEADER_SIZE + (slot_count as usize) * slot_stride;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        file.set_len(total_size as u64)?;
+        let slot_stride = slot_stride_for(slot_data_capacity, &path)?;
+        let total_size = expected_shm_len(slot_count, slot_stride, &path)?;
+        let total_size_u64 = u64::try_from(total_size).map_err(|_| IpcError::CorruptShm {
+            path: path.clone(),
+            reason: "SHM total size overflows u64".to_string(),
+        })?;
 
-        // SAFETY: `file` was just resized to `total_size` and is exclusively initialized here
-        // before any readers open it.
-        let mut mmap = unsafe { MmapOptions::new().len(total_size).map_mut(&file)? };
+        // Initialize and sync a fresh temp file in the target directory, then atomically
+        // rename it over `path` so active readers keep their existing inode without SIGBUS.
+        let tmp = NamedTempFile::new_in(parent)?;
+        tmp.as_file().set_len(total_size_u64)?;
+
+        // SAFETY: `tmp` was just resized to `total_size` and is exclusively initialized here
+        // before being atomically persisted to `path`.
+        let mut mmap = unsafe { MmapOptions::new().len(total_size).map_mut(tmp.as_file())? };
         mmap.fill(0);
         mmap[0..4].copy_from_slice(&SHM_MAGIC);
         mmap[4..8].copy_from_slice(&SHM_VERSION.to_le_bytes());
         mmap[8..12].copy_from_slice(&slot_count.to_le_bytes());
         mmap[12..16].copy_from_slice(&slot_data_capacity.to_le_bytes());
         mmap.flush()?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path).map_err(|err| err.error)?;
 
         Ok(Self {
             path,
@@ -149,7 +201,7 @@ impl ShmRingWriter {
 
         let seq = self.next_seq;
         let idx = (seq % u64::from(self.slot_count)) as usize;
-        let slot_off = HEADER_SIZE + idx * self.slot_stride;
+        let slot_off = slot_offset(idx, self.slot_stride, &self.path)?;
 
         // 1. Mark slot as in-progress with odd generation tag
         atomic_u64_ref(&self.mmap, slot_off, &self.path)?
@@ -162,8 +214,21 @@ impl ShmRingWriter {
         self.mmap[slot_off + 10] = frame.flags;
         self.mmap[slot_off + 11] = 0;
         self.mmap[slot_off + 12..slot_off + 16].copy_from_slice(&payload_len.to_le_bytes());
-        let data_start = slot_off + SLOT_HEADER_SIZE;
-        self.mmap[data_start..data_start + frame.payload.len()].copy_from_slice(&frame.payload);
+        let data_start =
+            slot_off
+                .checked_add(SLOT_HEADER_SIZE)
+                .ok_or_else(|| IpcError::CorruptShm {
+                    path: self.path.clone(),
+                    reason: "SHM payload start offset overflowed".to_string(),
+                })?;
+        let data_end =
+            data_start
+                .checked_add(frame.payload.len())
+                .ok_or_else(|| IpcError::CorruptShm {
+                    path: self.path.clone(),
+                    reason: "SHM payload end offset overflowed".to_string(),
+                })?;
+        self.mmap[data_start..data_end].copy_from_slice(&frame.payload);
 
         // 3. Publish slot commit tag and advance global write sequence
         atomic_u64_ref(&self.mmap, slot_off, &self.path)?
@@ -226,8 +291,8 @@ impl ShmRingReader {
                 reason: "invalid slot geometry".to_string(),
             });
         }
-        let slot_stride = slot_stride_for(slot_data_capacity);
-        let expected_len = HEADER_SIZE + (slot_count as usize) * slot_stride;
+        let slot_stride = slot_stride_for(slot_data_capacity, &path)?;
+        let expected_len = expected_shm_len(slot_count, slot_stride, &path)?;
         if mmap.len() < expected_len {
             return Err(IpcError::CorruptShm {
                 path,
@@ -251,6 +316,34 @@ impl ShmRingReader {
         })
     }
 
+    fn recover_overrun(head_atomic: &AtomicU64, cap: u64, next_seq: &mut u64) -> ReadOutcome {
+        let seq = *next_seq;
+        let new_head = head_atomic.load(Ordering::Acquire);
+        let new_next = new_head.saturating_sub(cap).max(seq.saturating_add(1));
+        let missed = new_next.saturating_sub(seq);
+        *next_seq = new_next;
+        ReadOutcome::OverrunGap { missed }
+    }
+
+    fn recover_or_corrupt(
+        head_atomic: &AtomicU64,
+        slot_seq_atomic: &AtomicU64,
+        expected: u64,
+        cap: u64,
+        next_seq: &mut u64,
+        path: &Path,
+        reason: String,
+    ) -> Result<ReadOutcome, IpcError> {
+        fence(Ordering::Acquire);
+        if slot_seq_atomic.load(Ordering::Acquire) != expected {
+            return Ok(Self::recover_overrun(head_atomic, cap, next_seq));
+        }
+        Err(IpcError::CorruptShm {
+            path: path.to_path_buf(),
+            reason,
+        })
+    }
+
     /// Attempt to read the next frame without blocking or acquiring locks.
     pub fn try_read(&mut self) -> Result<ReadOutcome, IpcError> {
         let head_atomic = atomic_u64_ref(&self.mmap, HEADER_WRITE_SEQ_OFFSET, &self.path)?;
@@ -269,16 +362,13 @@ impl ShmRingReader {
 
         let seq = self.next_seq;
         let idx = (seq % cap) as usize;
-        let slot_off = HEADER_SIZE + idx * self.slot_stride;
+        let slot_off = slot_offset(idx, self.slot_stride, &self.path)?;
         let slot_seq_atomic = atomic_u64_ref(&self.mmap, slot_off, &self.path)?;
 
         let expected = committed_tag(seq);
         let pre_tag = slot_seq_atomic.load(Ordering::Acquire);
         if pre_tag != expected {
-            let new_head = head_atomic.load(Ordering::Acquire);
-            let missed = new_head.saturating_sub(self.next_seq);
-            self.next_seq = new_head;
-            return Ok(ReadOutcome::OverrunGap { missed });
+            return Ok(Self::recover_overrun(head_atomic, cap, &mut self.next_seq));
         }
 
         let topic_id = u16::from_le_bytes([self.mmap[slot_off + 8], self.mmap[slot_off + 9]]);
@@ -291,30 +381,50 @@ impl ShmRingReader {
         ]) as usize;
 
         if payload_len > self.slot_data_capacity as usize {
-            fence(Ordering::Acquire);
-            let post_tag = slot_seq_atomic.load(Ordering::Acquire);
-            if post_tag != expected {
-                let new_head = head_atomic.load(Ordering::Acquire);
-                let missed = new_head.saturating_sub(self.next_seq);
-                self.next_seq = new_head;
-                return Ok(ReadOutcome::OverrunGap { missed });
-            }
-            return Err(IpcError::CorruptShm {
-                path: self.path.clone(),
-                reason: format!("slot payload length {payload_len} exceeds capacity"),
-            });
+            return Self::recover_or_corrupt(
+                head_atomic,
+                slot_seq_atomic,
+                expected,
+                cap,
+                &mut self.next_seq,
+                &self.path,
+                format!("slot payload length {payload_len} exceeds capacity"),
+            );
         }
 
-        let data_start = slot_off + SLOT_HEADER_SIZE;
-        let payload = self.mmap[data_start..data_start + payload_len].to_vec();
+        let Some(data_start) = slot_off.checked_add(SLOT_HEADER_SIZE) else {
+            return Err(IpcError::CorruptShm {
+                path: self.path.clone(),
+                reason: "slot payload start offset overflowed".to_string(),
+            });
+        };
+        let Some(data_end) = data_start.checked_add(payload_len) else {
+            return Self::recover_or_corrupt(
+                head_atomic,
+                slot_seq_atomic,
+                expected,
+                cap,
+                &mut self.next_seq,
+                &self.path,
+                "slot payload end offset overflowed".to_string(),
+            );
+        };
+        let Some(payload_slice) = self.mmap.get(data_start..data_end) else {
+            return Self::recover_or_corrupt(
+                head_atomic,
+                slot_seq_atomic,
+                expected,
+                cap,
+                &mut self.next_seq,
+                &self.path,
+                "slot payload range out of bounds".to_string(),
+            );
+        };
+        let payload = payload_slice.to_vec();
 
         fence(Ordering::Acquire);
-        let post_tag = slot_seq_atomic.load(Ordering::Acquire);
-        if post_tag != expected {
-            let new_head = head_atomic.load(Ordering::Acquire);
-            let missed = new_head.saturating_sub(self.next_seq);
-            self.next_seq = new_head;
-            return Ok(ReadOutcome::OverrunGap { missed });
+        if slot_seq_atomic.load(Ordering::Acquire) != expected {
+            return Ok(Self::recover_overrun(head_atomic, cap, &mut self.next_seq));
         }
 
         self.next_seq = seq + 1;
@@ -328,5 +438,55 @@ impl ShmRingReader {
     /// Next sequence number this reader expects to consume.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{FLAG_NONE, TOPIC_WAVEFORM};
+    use tempfile::TempDir;
+
+    #[test]
+    fn single_slot_contention_recovers_oldest_valid_slot_instead_of_discarding_buffer() {
+        let dir = TempDir::new().expect("tempdir");
+        let shm_path = dir.path().join("race.shm");
+
+        let mut writer = ShmRingWriter::create(&shm_path, 8, 64).expect("create");
+        for i in 0..8u32 {
+            writer
+                .write_frame(&Frame {
+                    topic_id: TOPIC_WAVEFORM,
+                    flags: FLAG_NONE,
+                    payload: format!("pkt-{i}").into_bytes(),
+                })
+                .expect("write");
+        }
+
+        let mut reader = ShmRingReader::open(&shm_path).expect("open");
+        assert_eq!(reader.next_seq(), 0);
+
+        // Simulate writer beginning to overwrite slot 0 (seq = 8) while head is still 8:
+        // slots 1..8 remain intact and must not be discarded.
+        let slot0_off = slot_offset(0, writer.slot_stride, &shm_path).expect("slot 0 offset");
+        atomic_u64_ref(&writer.mmap, slot0_off, &shm_path)
+            .expect("slot 0 atomic")
+            .store(writing_tag(8), Ordering::Release);
+
+        assert_eq!(
+            reader.try_read().expect("overrun gap"),
+            ReadOutcome::OverrunGap { missed: 1 }
+        );
+        assert_eq!(reader.next_seq(), 1);
+
+        for i in 1..8u32 {
+            match reader.try_read().expect("read surviving slot") {
+                ReadOutcome::Frame(frame) => {
+                    assert_eq!(frame.payload, format!("pkt-{i}").as_bytes());
+                }
+                other => panic!("expected pkt-{i}, got {other:?}"),
+            }
+        }
+        assert_eq!(reader.try_read().expect("caught up"), ReadOutcome::Empty);
     }
 }
