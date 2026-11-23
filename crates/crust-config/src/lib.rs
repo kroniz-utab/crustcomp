@@ -9,4 +9,4 @@ mod root;
 pub use error::ConfigError;
 pub use merge::CliOverride;
 pub use resolve::{ResolveRequest, ResolvedConfig, resolve_config};
-pub use root::{CrustRoot, InitReport, StationId, init_root};
+pub use root::{CrustRoot, InitReport, StationId, init_root, write_file_atomic};
