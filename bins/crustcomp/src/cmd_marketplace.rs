@@ -63,6 +63,50 @@ pub enum PluginCommands {
     },
     /// List currently installed Plugins
     List,
+    /// Assign seismic stations to a running Plugin at a strict monotonic fencing generation
+    AssignStations {
+        /// Target running Plugin name
+        plugin: String,
+        /// Strict monotonic fencing generation (> current generation)
+        #[arg(long)]
+        generation: u64,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Station identifiers in NET.STA format
+        stations: Vec<String>,
+    },
+    /// Unassign seismic stations from a running Plugin at a strict monotonic fencing generation
+    UnassignStations {
+        /// Target running Plugin name
+        plugin: String,
+        /// Strict monotonic fencing generation (> current generation)
+        #[arg(long)]
+        generation: u64,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Station identifiers in NET.STA format to remove
+        stations: Vec<String>,
+    },
+    /// Set active Scope visibility rules on a running Plugin (empty clears rules)
+    SetScope {
+        /// Target running Plugin name
+        plugin: String,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Scope filter rules (tag:<tag>, net:<NET>, station:<NET.STA>, or NET.STA wildcard)
+        rules: Vec<String>,
+    },
+    /// Query visible stations computed by a running Plugin
+    VisibleStations {
+        /// Target running Plugin name
+        plugin: String,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Execute a `crustcomp marketplace` subcommand against `$CRUSTCOMP_ROOT`.
@@ -169,6 +213,36 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                     println!("{} {} ({})", plugin.name, plugin.version, origin);
                 }
             }
+        }
+        PluginCommands::AssignStations {
+            plugin,
+            generation,
+            json,
+            stations,
+        } => {
+            crate::cmd_supervisor::run_plugin_assign_stations(
+                root, &plugin, generation, stations, json,
+            )?;
+        }
+        PluginCommands::UnassignStations {
+            plugin,
+            generation,
+            json,
+            stations,
+        } => {
+            crate::cmd_supervisor::run_plugin_unassign_stations(
+                root, &plugin, generation, stations, json,
+            )?;
+        }
+        PluginCommands::SetScope {
+            plugin,
+            json,
+            rules,
+        } => {
+            crate::cmd_supervisor::run_plugin_set_scope(root, &plugin, rules, json)?;
+        }
+        PluginCommands::VisibleStations { plugin, json } => {
+            crate::cmd_supervisor::run_plugin_visible_stations(root, &plugin, json)?;
         }
     }
     Ok(())

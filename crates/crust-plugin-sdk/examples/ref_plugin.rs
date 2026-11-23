@@ -3,7 +3,33 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use crust_plugin_sdk::{PluginContext, PluginRuntime, log_structured};
+use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, log_structured};
+
+struct RefPluginHooks;
+
+impl PluginHooks for RefPluginHooks {
+    fn on_reload(&mut self, ctx: &PluginContext) -> Result<(), String> {
+        if let Some(reload_log) = ctx
+            .config()
+            .as_value()
+            .get("reload_log")
+            .and_then(|v| v.as_str())
+            && let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(reload_log)
+        {
+            let tag = ctx
+                .config()
+                .as_value()
+                .get("reload_tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let _ = writeln!(file, "{}:{}:{tag}", ctx.plugin_name(), std::process::id());
+        }
+        Ok(())
+    }
+}
 
 fn infer_plugin_name() -> Option<String> {
     if let Ok(name) = std::env::var("CRUSTCOMP_PLUGIN_NAME")
@@ -53,7 +79,8 @@ fn run() -> Result<(), String> {
         let _ = writeln!(file, "{plugin_name}");
     }
 
-    let mut runtime = PluginRuntime::new(ctx).map_err(|e| e.to_string())?;
+    let mut runtime =
+        PluginRuntime::with_hooks(ctx, Box::new(RefPluginHooks)).map_err(|e| e.to_string())?;
     runtime.run().map_err(|e| e.to_string())?;
     Ok(())
 }

@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crust_config::CrustRoot;
+use crust_config::{CrustRoot, StationId};
 use crust_ipc::{
-    FLAG_ERROR, FLAG_JSON, Frame, Handshake, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP, accept_uds,
-    connect_uds,
+    FLAG_ERROR, FLAG_JSON, Frame, Handshake, IpcError, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
+    accept_uds, connect_uds,
 };
 use crust_marketplace::{
     InstalledPluginRecord, InstalledRegistry, load_installed_registry, validate_identifier,
 };
-use crust_plugin_sdk::{ControlRequest, send_control_request};
+use crust_plugin_sdk::{ControlRequest, ControlResponse, PluginSdkError, send_control_request};
 use serde::{Deserialize, Serialize};
 
 const INITIAL_BACKOFF_MS: u64 = 100;
@@ -110,6 +110,18 @@ pub struct PluginRuntimeStatus {
     pub inventory_mapped: bool,
     /// Station count reported by the Plugin's mapped `inventory.rkyv`.
     pub inventory_stations: usize,
+    /// Active Orchestrator fencing generation.
+    #[serde(default)]
+    pub fencing_generation: u64,
+    /// Currently assigned stations (`NET.STA`).
+    #[serde(default)]
+    pub assigned_stations: Vec<String>,
+    /// Active `Scope` visibility filter rules.
+    #[serde(default)]
+    pub scope_rules: Vec<String>,
+    /// Visible stations computed by the Plugin.
+    #[serde(default)]
+    pub visible_stations: Vec<String>,
 }
 
 fn enabled_path(root: &CrustRoot) -> PathBuf {
@@ -303,6 +315,297 @@ pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
 
     println!("Stopped plugins: {}", plugins.join(", "));
     Ok(())
+}
+
+/// `crustcomp reload [--json] [plugins...]`
+pub fn run_reload(root: &CrustRoot, json: bool, plugins: Vec<String>) -> Result<(), String> {
+    let mut responses = Vec::new();
+    if plugins.is_empty() {
+        let targets = discover_live_plugins(root);
+        for name in targets {
+            let resp = send_plugin_control(root, &name, &ControlRequest::Reload)?;
+            responses.push(resp);
+        }
+        refresh_daemon_status(root);
+        if json {
+            let rendered = serde_json::to_string_pretty(&serde_json::json!({
+                "reloaded": responses,
+            }))
+            .map_err(|e| format!("failed to serialize reload JSON: {e}"))?;
+            println!("{rendered}");
+            return Ok(());
+        }
+        if responses.is_empty() {
+            println!("No running plugins to reload.");
+            return Ok(());
+        }
+        for resp in &responses {
+            println!(
+                "Reloaded plugin '{}' (pid={}, stations={})",
+                resp.plugin, resp.pid, resp.inventory.stations
+            );
+        }
+        return Ok(());
+    }
+
+    for name in &plugins {
+        let resp = send_plugin_control(root, name, &ControlRequest::Reload)?;
+        responses.push(resp);
+    }
+    refresh_daemon_status(root);
+
+    if json {
+        let rendered = serde_json::to_string_pretty(&serde_json::json!({
+            "reloaded": responses,
+        }))
+        .map_err(|e| format!("failed to serialize reload JSON: {e}"))?;
+        println!("{rendered}");
+    } else {
+        for resp in &responses {
+            println!(
+                "Reloaded plugin '{}' (pid={}, stations={})",
+                resp.plugin, resp.pid, resp.inventory.stations
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Notify all currently live Plugin sockets (`var/run/<plugin>.sock`) to reload `inventory.rkyv`.
+///
+/// Stopped or stale sockets that cannot be reached are ignored gracefully.
+pub fn notify_live_plugins_reload(root: &CrustRoot) -> Vec<String> {
+    let mut reloaded = Vec::new();
+    for (name, sock_path) in scan_plugin_sockets(root) {
+        match send_control_request(&sock_path, "crustcomp-cli", &ControlRequest::Reload) {
+            Ok(resp) if resp.ok => reloaded.push(name),
+            Ok(resp) => {
+                eprintln!(
+                    "warning: plugin '{name}' failed live reload after inventory sync: {}",
+                    resp.message.unwrap_or(resp.status)
+                );
+            }
+            Err(err) if is_unreachable_socket_error(&err) => {
+                // Ignore stopped/stale socket files gracefully.
+            }
+            Err(err) => {
+                eprintln!("warning: failed to notify plugin '{name}' on inventory sync: {err}");
+            }
+        }
+    }
+    if !reloaded.is_empty() {
+        refresh_daemon_status(root);
+    }
+    reloaded
+}
+
+/// `crustcomp plugin assign-stations <plugin> --generation <N> [stations...]`
+pub fn run_plugin_assign_stations(
+    root: &CrustRoot,
+    plugin: &str,
+    generation: u64,
+    stations: Vec<String>,
+    json: bool,
+) -> Result<(), String> {
+    let canonical = parse_station_args(&stations)?;
+    let resp = send_plugin_control(
+        root,
+        plugin,
+        &ControlRequest::AssignStations {
+            generation,
+            stations: canonical,
+        },
+    )?;
+    render_control_response(&resp, json, || {
+        println!(
+            "Assigned {} station(s) to '{}' at generation {}",
+            resp.assigned_stations.len(),
+            resp.plugin,
+            resp.fencing_generation
+        );
+    })
+}
+
+/// `crustcomp plugin unassign-stations <plugin> --generation <N> [stations...]`
+pub fn run_plugin_unassign_stations(
+    root: &CrustRoot,
+    plugin: &str,
+    generation: u64,
+    stations: Vec<String>,
+    json: bool,
+) -> Result<(), String> {
+    let canonical = parse_station_args(&stations)?;
+    let resp = send_plugin_control(
+        root,
+        plugin,
+        &ControlRequest::UnassignStations {
+            generation,
+            stations: canonical,
+        },
+    )?;
+    render_control_response(&resp, json, || {
+        println!(
+            "Updated assignments for '{}' at generation {} ({} remaining)",
+            resp.plugin,
+            resp.fencing_generation,
+            resp.assigned_stations.len()
+        );
+    })
+}
+
+/// `crustcomp plugin set-scope <plugin> [rules...]`
+pub fn run_plugin_set_scope(
+    root: &CrustRoot,
+    plugin: &str,
+    rules: Vec<String>,
+    json: bool,
+) -> Result<(), String> {
+    let resp = send_plugin_control(root, plugin, &ControlRequest::SetScope { rules })?;
+    render_control_response(&resp, json, || {
+        println!(
+            "Updated scope on '{}' ({} rule(s), {} visible station(s))",
+            resp.plugin,
+            resp.scope_rules.len(),
+            resp.visible_stations.len()
+        );
+    })
+}
+
+/// `crustcomp plugin visible-stations <plugin>`
+pub fn run_plugin_visible_stations(
+    root: &CrustRoot,
+    plugin: &str,
+    json: bool,
+) -> Result<(), String> {
+    let resp = send_plugin_control(root, plugin, &ControlRequest::VisibleStations)?;
+    render_control_response(&resp, json, || {
+        if resp.visible_stations.is_empty() {
+            println!("No visible stations for '{}'.", resp.plugin);
+        } else {
+            for sta in &resp.visible_stations {
+                println!("{sta}");
+            }
+        }
+    })
+}
+
+fn parse_station_args(stations: &[String]) -> Result<Vec<String>, String> {
+    stations
+        .iter()
+        .map(|s| {
+            StationId::parse(s)
+                .map(|id| id.to_string())
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+fn send_plugin_control(
+    root: &CrustRoot,
+    plugin: &str,
+    request: &ControlRequest,
+) -> Result<ControlResponse, String> {
+    validate_identifier("plugin", plugin).map_err(|e| e.to_string())?;
+    let sock_path = root.var_run_dir().join(format!("{plugin}.sock"));
+    if !sock_path.exists() {
+        return Err(format!(
+            "plugin '{plugin}' is not running (missing {})",
+            sock_path.display()
+        ));
+    }
+    let resp = send_control_request(&sock_path, "crustcomp-cli", request).map_err(|e| {
+        format!(
+            "failed to send control request to plugin '{plugin}' at {}: {e}",
+            sock_path.display()
+        )
+    })?;
+    if !resp.ok {
+        let detail = resp.message.unwrap_or_else(|| resp.status.clone());
+        return Err(format!("{}: {detail}", resp.status));
+    }
+    Ok(resp)
+}
+
+fn render_control_response(
+    resp: &ControlResponse,
+    json: bool,
+    plain: impl FnOnce(),
+) -> Result<(), String> {
+    if json {
+        let rendered = serde_json::to_string_pretty(resp)
+            .map_err(|e| format!("failed to serialize control response JSON: {e}"))?;
+        println!("{rendered}");
+    } else {
+        plain();
+    }
+    Ok(())
+}
+
+fn scan_plugin_sockets(root: &CrustRoot) -> Vec<(String, PathBuf)> {
+    let run_dir = root.var_run_dir();
+    let Ok(entries) = fs::read_dir(&run_dir) else {
+        return Vec::new();
+    };
+    let mut sockets = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem == "crustcompd" {
+            continue;
+        }
+        sockets.push((stem.to_string(), path));
+    }
+    sockets.sort_by(|a, b| a.0.cmp(&b.0));
+    sockets
+}
+
+fn discover_live_plugins(root: &CrustRoot) -> Vec<String> {
+    let mut live = BTreeSet::new();
+    let daemon_sock = daemon_sock_path(root);
+    if daemon_sock.exists()
+        && let Ok(resp) = send_daemon_request(&daemon_sock, &DaemonRequest::Status)
+        && let Some(status) = resp.status
+    {
+        for p in status.plugins {
+            if p.state == "running" {
+                live.insert(p.name);
+            }
+        }
+    }
+    for (name, sock_path) in scan_plugin_sockets(root) {
+        if !live.contains(&name)
+            && send_control_request(&sock_path, "crustcomp-cli", &ControlRequest::Ping)
+                .is_ok_and(|r| r.ok)
+        {
+            live.insert(name);
+        }
+    }
+    live.into_iter().collect()
+}
+
+fn refresh_daemon_status(root: &CrustRoot) {
+    let daemon_sock = daemon_sock_path(root);
+    if daemon_sock.exists() {
+        let _ = send_daemon_request(&daemon_sock, &DaemonRequest::Status);
+    }
+}
+
+fn is_unreachable_socket_error(err: &PluginSdkError) -> bool {
+    match err {
+        PluginSdkError::Ipc(IpcError::Io(io_err)) | PluginSdkError::Io(io_err) => matches!(
+            io_err.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+        ),
+        _ => false,
+    }
 }
 
 /// `crustcomp status [--json]`
@@ -567,6 +870,10 @@ struct ManagedPlugin {
     healthy: bool,
     inventory_mapped: bool,
     inventory_stations: usize,
+    fencing_generation: u64,
+    assigned_stations: Vec<String>,
+    scope_rules: Vec<String>,
+    visible_stations: Vec<String>,
 }
 
 impl ManagedPlugin {
@@ -582,6 +889,10 @@ impl ManagedPlugin {
             healthy: false,
             inventory_mapped: false,
             inventory_stations: 0,
+            fencing_generation: 0,
+            assigned_stations: Vec::new(),
+            scope_rules: Vec::new(),
+            visible_stations: Vec::new(),
         }
     }
 
@@ -601,6 +912,10 @@ impl ManagedPlugin {
             healthy: self.healthy,
             inventory_mapped: self.inventory_mapped,
             inventory_stations: self.inventory_stations,
+            fencing_generation: self.fencing_generation,
+            assigned_stations: self.assigned_stations.clone(),
+            scope_rules: self.scope_rules.clone(),
+            visible_stations: self.visible_stations.clone(),
         }
     }
 }
@@ -796,6 +1111,10 @@ impl Supervisor {
                 managed.healthy = resp.ok;
                 managed.inventory_mapped = resp.inventory.mapped;
                 managed.inventory_stations = resp.inventory.stations;
+                managed.fencing_generation = resp.fencing_generation;
+                managed.assigned_stations = resp.assigned_stations;
+                managed.scope_rules = resp.scope_rules;
+                managed.visible_stations = resp.visible_stations;
                 resp.ok
             }
             Err(_) => {

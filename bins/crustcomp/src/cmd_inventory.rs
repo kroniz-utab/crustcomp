@@ -51,6 +51,10 @@ pub fn run(root: &CrustRoot, command: InventoryCommands) -> Result<(), String> {
                 report.bytes_written,
                 report.cache_path.display()
             );
+            let reloaded = crate::cmd_supervisor::notify_live_plugins_reload(root);
+            if !reloaded.is_empty() {
+                println!("Reloaded running plugin(s): {}", reloaded.join(", "));
+            }
             Ok(())
         }
         InventoryCommands::List {
