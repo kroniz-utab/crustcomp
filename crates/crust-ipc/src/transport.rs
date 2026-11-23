@@ -1,7 +1,9 @@
-use std::io::{BufReader, Read, Write};
+use std::fs;
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,8 +117,8 @@ pub(crate) fn verify_uds_peer_cred_for_euid(
 ) -> Result<(), IpcError> {
     let mut cred = libc::ucred {
         pid: 0,
-        uid: 0,
-        gid: 0,
+        uid: libc::uid_t::MAX,
+        gid: libc::gid_t::MAX,
     };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: `stream` is an open Unix stream socket, `cred` points to a valid
@@ -155,6 +157,26 @@ fn verify_uds_peer_cred(stream: &UnixStream) -> Result<(), IpcError> {
     // SAFETY: `geteuid()` has no failure mode and is safe to call from any thread.
     let local_euid = unsafe { libc::geteuid() };
     verify_uds_peer_cred_for_euid(stream, local_euid)
+}
+
+/// Bind a non-blocking Unix Domain Socket listener, tightening the parent directory
+/// to `0o700`, removing any stale socket file, and setting the socket mode to `0o600`.
+pub fn bind_uds_listener(path: &Path) -> Result<UnixListener, IpcError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(IpcError::Io(err)),
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
 /// Connect to a Unix Domain Socket and complete the versioned IPC handshake

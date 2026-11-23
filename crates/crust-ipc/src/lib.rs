@@ -16,7 +16,7 @@ pub use protocol::{
 pub use shm::{ReadOutcome, ShmRingReader, ShmRingWriter, parse_shm_uri};
 pub use transport::{
     DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_UDS_HANDSHAKE_TIMEOUT, FrameConn, accept_tls,
-    accept_tls_with_timeout, accept_uds, accept_uds_with_timeout, connect_tls,
+    accept_tls_with_timeout, accept_uds, accept_uds_with_timeout, bind_uds_listener, connect_tls,
     connect_tls_with_timeout, connect_uds, connect_uds_with_timeout, tls_client_config_from_ca_pem,
     tls_client_config_mtls, tls_server_config_from_pem, tls_server_config_mtls,
 };

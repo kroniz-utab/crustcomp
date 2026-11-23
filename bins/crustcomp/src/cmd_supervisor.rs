@@ -805,7 +805,6 @@ fn ensure_var_run_dir(root: &CrustRoot) -> Result<(), String> {
 /// Internal `crustcomp __daemon` entrypoint.
 pub fn run_daemon(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     install_daemon_signal_handlers()?;
-    ensure_var_run_dir(root)?;
     fs::create_dir_all(root.var_log_dir()).map_err(|e| format!("failed to create var/log: {e}"))?;
 
     let mut supervisor = Supervisor::new(root.clone())?;
@@ -1176,34 +1175,8 @@ impl Supervisor {
         if self.listener.is_some() {
             return Ok(());
         }
-        ensure_var_run_dir(&self.root)?;
-        match fs::remove_file(&self.sock_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(format!(
-                    "failed to remove stale {}: {err}",
-                    self.sock_path.display()
-                ));
-            }
-        }
-        let listener = UnixListener::bind(&self.sock_path)
+        let listener = crust_ipc::bind_uds_listener(&self.sock_path)
             .map_err(|e| format!("failed to bind {}: {e}", self.sock_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.sock_path, fs::Permissions::from_mode(0o600)).map_err(
-                |e| {
-                    format!(
-                        "failed to set permissions on {}: {e}",
-                        self.sock_path.display()
-                    )
-                },
-            )?;
-        }
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("failed to configure nonblocking socket: {e}"))?;
         self.listener = Some(listener);
         Ok(())
     }

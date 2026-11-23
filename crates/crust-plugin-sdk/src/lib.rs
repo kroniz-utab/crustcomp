@@ -7,6 +7,7 @@ pub mod scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -528,20 +529,7 @@ impl PluginRuntime {
         if self.listener.is_some() {
             return Ok(());
         }
-        if let Some(parent) = self.socket_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
-        match fs::remove_file(&self.socket_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(PluginSdkError::Io(err)),
-        }
-        let listener = UnixListener::bind(&self.socket_path)?;
-        fs::set_permissions(&self.socket_path, fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
+        let listener = crust_ipc::bind_uds_listener(&self.socket_path)?;
         self.listener = Some(listener);
         log_structured(
             "INFO",

@@ -14,6 +14,9 @@ use crate::manifest::{
 /// Maximum HTTP response payload accepted by `fetch_http_bytes` (256 MiB).
 const MAX_HTTP_DOWNLOAD_BYTES: u64 = MAX_ARCHIVE_EXTRACTED_BYTES;
 
+/// Maximum HTTP catalog (`marketplace.toml`) payload accepted by `sync_marketplace_catalog` (16 MiB).
+const MAX_CATALOG_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Classify a Marketplace `<source>` string into directory, HTTP(S), or Git transport.
 pub fn classify_source(raw: &str) -> Result<MarketplaceKind, MarketplaceError> {
     let trimmed = raw.trim();
@@ -113,7 +116,7 @@ pub fn sync_marketplace_catalog(
         }
         MarketplaceKind::Http => {
             let url = format!("{}/marketplace.toml", source.trim_end_matches('/'));
-            let bytes = fetch_http_bytes(&url)?;
+            let bytes = fetch_http_bytes_with_limit(&url, MAX_CATALOG_DOWNLOAD_BYTES)?;
             let raw = String::from_utf8(bytes).map_err(|err| MarketplaceError::FetchFailed {
                 origin: url.clone(),
                 reason: format!("marketplace.toml is not valid UTF-8: {err}"),
