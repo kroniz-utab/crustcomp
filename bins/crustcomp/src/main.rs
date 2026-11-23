@@ -1,9 +1,13 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod cmd_agent_pack;
 mod cmd_import;
 mod cmd_inventory;
 mod cmd_marketplace;
+mod cmd_mcp;
+mod cmd_scaffold;
 mod cmd_supervisor;
+mod cmd_systemd;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -98,6 +102,18 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         lines: usize,
     },
+    /// Generate systemd unit files for crustcompd
+    Systemd {
+        #[command(subcommand)]
+        command: cmd_systemd::SystemdCommands,
+    },
+    /// Inspect or export the bundled AI agent Plugin authoring skill pack
+    AgentPack {
+        #[command(subcommand)]
+        command: cmd_agent_pack::AgentPackCommands,
+    },
+    /// Run the stdio JSON-RPC 2.0 MCP server for Plugin contract inspection & scaffolding
+    Mcp,
     /// Internal detached crustcompd entrypoint
     #[command(name = "__daemon", hide = true)]
     Daemon {
@@ -136,6 +152,7 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Init => {
             let report = init_root(&root).map_err(|e| e.to_string())?;
+            cmd_agent_pack::ensure_default_agent_pack(&root)?;
             if report.global_config_created {
                 println!(
                     "Initialized CrustComP root at {} (created etc/global.toml)",
@@ -196,6 +213,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Reload { json, plugins } => cmd_supervisor::run_reload(&root, json, plugins)?,
         Commands::Status { json } => cmd_supervisor::run_status(&root, json)?,
         Commands::Logs { plugin, lines } => cmd_supervisor::run_logs(&root, &plugin, lines)?,
+        Commands::Systemd { command } => cmd_systemd::run(&root, command)?,
+        Commands::AgentPack { command } => cmd_agent_pack::run(&root, command)?,
+        Commands::Mcp => cmd_mcp::run()?,
         Commands::Daemon { plugins } => cmd_supervisor::run_daemon(&root, plugins)?,
     }
 

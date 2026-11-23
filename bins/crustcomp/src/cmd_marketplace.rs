@@ -1,9 +1,13 @@
+use std::path::PathBuf;
+
 use clap::Subcommand;
 use crust_config::CrustRoot;
 use crust_marketplace::{
     add_marketplace, install_target, list_installed_plugins, list_marketplaces, remove_marketplace,
     remove_plugin, search_plugins, update_marketplaces, upgrade_target,
 };
+
+use crate::cmd_scaffold::{ScaffoldOptions, pack_plugin, scaffold_project};
 
 /// `crustcomp marketplace` subcommands for registering and syncing Plugin catalogs.
 #[derive(Debug, Subcommand)]
@@ -63,6 +67,31 @@ pub enum PluginCommands {
     },
     /// List currently installed Plugins
     List,
+    /// Scaffold a new standalone Plugin or multi-plugin Marketplace repository
+    New {
+        /// Plugin (or Marketplace) name
+        name: String,
+        /// Generate a multi-plugin Marketplace repository layout (marketplace.toml + [bundles] + workspace)
+        #[arg(long)]
+        marketplace: bool,
+        /// Target output directory (defaults to ./<name>)
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Optional local path override to crates/crust-plugin-sdk
+        #[arg(long, value_name = "PATH")]
+        sdk_path: Option<PathBuf>,
+    },
+    /// Package a compiled Plugin directory (plugin.toml + binary) into a .tar.zst archive
+    Pack {
+        /// Path to the Plugin source directory containing plugin.toml
+        plugin_dir: PathBuf,
+        /// Optional path to the compiled Plugin binary (auto-detected under target/ when omitted)
+        #[arg(long, value_name = "PATH")]
+        bin: Option<PathBuf>,
+        /// Output archive file path (defaults to <plugin_dir>/<name>-<version>.tar.zst)
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Assign seismic stations to a running Plugin at a strict monotonic fencing generation
     AssignStations {
         /// Target running Plugin name
@@ -213,6 +242,39 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                     println!("{} {} ({})", plugin.name, plugin.version, origin);
                 }
             }
+        }
+        PluginCommands::New {
+            name,
+            marketplace,
+            out,
+            sdk_path,
+        } => {
+            let report = scaffold_project(&ScaffoldOptions {
+                name,
+                marketplace,
+                out_dir: out,
+                sdk_path,
+            })?;
+            println!(
+                "Scaffolded {} ({} file(s))",
+                report.root_dir.display(),
+                report.files_created.len()
+            );
+        }
+        PluginCommands::Pack {
+            plugin_dir,
+            bin,
+            out,
+        } => {
+            let report = pack_plugin(&plugin_dir, bin.as_deref(), out.as_deref())?;
+            println!(
+                "Packed {} v{} ({} bytes, sha256={}) -> {}",
+                report.plugin_name,
+                report.version,
+                report.size_bytes,
+                report.sha256,
+                report.archive_path.display()
+            );
         }
         PluginCommands::AssignStations {
             plugin,
