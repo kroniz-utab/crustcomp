@@ -228,9 +228,22 @@ fn inventory_sync_and_list_support_stationxml_sc3ml_and_dataless_seed_with_parit
     );
 
     let cache_file = root.join("var/cache/inventory.rkyv");
-    let tmp_file = root.join("var/cache/inventory.rkyv.tmp");
     assert!(cache_file.is_file(), "var/cache/inventory.rkyv missing");
-    assert!(!tmp_file.exists(), "temp file must be atomically renamed");
+    let cache_entries: Vec<String> = fs::read_dir(root.join("var/cache"))
+        .expect("read var/cache")
+        .map(|entry| {
+            entry
+                .expect("cache dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        cache_entries,
+        vec!["inventory.rkyv".to_string()],
+        "temp file must be atomically persisted with no leftovers in var/cache"
+    );
 
     // List via default rkyv mmap mode
     let rkyv_out = Command::new(crustcomp_bin())
@@ -385,5 +398,150 @@ fn inventory_sync_rejects_corrupt_files_without_clobbering_existing_cache() {
     assert_eq!(
         cache_before, cache_after,
         "failed sync must preserve previous valid cache"
+    );
+}
+
+#[test]
+fn inventory_sync_handles_subdirs_entities_epochs_and_concurrent_syncs() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path();
+
+    assert!(
+        Command::new(crustcomp_bin())
+            .args(["init", "--root"])
+            .arg(root)
+            .status()
+            .expect("init")
+            .success()
+    );
+
+    // Subdirectory StationXML with XML entities + multi-epoch station
+    let subdir_stationxml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Network code="IU" startDate="1988-01-01T00:00:00Z">
+    <Description>  IRIS &amp; USGS &apos;Network&apos;  </Description>
+    <Station code="ANMO" startDate="1989-08-29T00:00:00Z" endDate="2008-06-30T20:00:00Z">
+      <Latitude>34.945</Latitude>
+      <Longitude>-106.457</Longitude>
+      <Elevation>1820.0</Elevation>
+      <Site><Name>Historical Albuquerque</Name></Site>
+      <Channel code="BHZ" locationCode="00" startDate="1989-08-29T00:00:00Z">
+        <SampleRate>10.0</SampleRate>
+      </Channel>
+    </Station>
+    <Station code="ANMO" startDate="2008-06-30T20:00:00Z">
+      <Latitude>34.94591</Latitude>
+      <Longitude>-106.4572</Longitude>
+      <Elevation>1820.0</Elevation>
+      <Site><Name>M&#252;nchen &amp; O&apos;Connor Active</Name></Site>
+      <Channel code="BHZ" locationCode="00" startDate="2008-06-30T20:00:00Z">
+        <SampleRate>20.0</SampleRate>
+        <Sensor><Description>STS-1 &amp; Q330</Description></Sensor>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+
+    // Nested subdirectory SC3ML with entities + dot-directory decoy that must be skipped
+    let subdir_sc3ml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<seiscomp xmlns="http://geofon.gfz-potsdam.de/ns/seiscomp3-schema/0.12" version="0.12">
+  <Inventory>
+    <sensor publicID="Sensor/STS-2">
+      <description>  Streckeisen &amp; Partners &apos;STS-2&apos;  </description>
+      <unit>M/S</unit>
+    </sensor>
+    <network publicID="Network/GE" code="GE">
+      <station publicID="Station/GE/MUC" code="MUC">
+        <start>2020-01-01T00:00:00Z</start>
+        <description>  M&#252;nchen &amp; Bayern  </description>
+        <latitude>48.1351</latitude>
+        <longitude>11.5820</longitude>
+        <elevation>519.0</elevation>
+        <sensorLocation publicID="SensorLocation/GE/MUC/00" code="00">
+          <stream code="HHZ" sensor="Sensor/STS-2">
+            <sampleRateNumerator>100</sampleRateNumerator>
+            <sampleRateDenominator>1</sampleRateDenominator>
+            <gain>5.0e8</gain>
+          </stream>
+        </sensorLocation>
+      </station>
+    </network>
+  </Inventory>
+</seiscomp>"#;
+
+    write_file(
+        &root.join("etc/inventory/imported/fdsn/iu_anmo.xml"),
+        subdir_stationxml.as_bytes(),
+    );
+    write_file(
+        &root.join("etc/inventory/imported/sc3ml/ge_muc.sc3ml"),
+        subdir_sc3ml.as_bytes(),
+    );
+    write_file(&root.join("etc/inventory/.hidden/broken.xml"), b"<broken>");
+
+    // Run concurrent CLI sync processes
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        children.push(
+            Command::new(crustcomp_bin())
+                .args(["inventory", "sync", "--root"])
+                .arg(root)
+                .spawn()
+                .expect("spawn concurrent sync"),
+        );
+    }
+    for mut child in children {
+        let status = child.wait().expect("wait for sync");
+        assert!(status.success(), "concurrent inventory sync failed");
+    }
+
+    let cache_entries: Vec<String> = fs::read_dir(root.join("var/cache"))
+        .expect("read var/cache")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cache_entries, vec!["inventory.rkyv".to_string()]);
+
+    // Query active epoch via --station IU.ANMO in both rkyv and direct modes
+    for extra_args in [vec![], vec!["--read-mode", "direct"]] {
+        let mut args = vec!["inventory", "list", "--station", "IU.ANMO", "--json"];
+        args.extend(extra_args);
+        args.push("--root");
+        let out = Command::new(crustcomp_bin())
+            .args(&args)
+            .arg(root)
+            .output()
+            .expect("list IU.ANMO");
+        assert!(out.status.success());
+        let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        let stations = json["stations"].as_array().unwrap();
+        assert_eq!(stations.len(), 1);
+        assert_eq!(stations[0]["site_name"], "München & O'Connor Active");
+        assert_eq!(stations[0]["channels"][0]["sample_rate"], 20.0);
+        assert_eq!(
+            stations[0]["channels"][0]["sensor_description"],
+            "STS-1 & Q330"
+        );
+    }
+
+    // Verify SC3ML entity decoding
+    let ge_out = Command::new(crustcomp_bin())
+        .args([
+            "inventory",
+            "list",
+            "--station",
+            "GE.MUC",
+            "--json",
+            "--root",
+        ])
+        .arg(root)
+        .output()
+        .expect("list GE.MUC");
+    assert!(ge_out.status.success());
+    let ge_json: Value = serde_json::from_slice(&ge_out.stdout).expect("valid JSON");
+    let ge_sta = &ge_json["stations"].as_array().unwrap()[0];
+    assert_eq!(ge_sta["site_name"], "München & Bayern");
+    assert_eq!(
+        ge_sta["channels"][0]["sensor_description"],
+        "Streckeisen & Partners 'STS-2'"
     );
 }

@@ -6,7 +6,7 @@ use quick_xml::events::Event;
 
 use crate::error::InventoryError;
 use crate::model::{Channel, InventorySnapshot, Network, Station};
-use crate::parsers::xml_util::{attr_value, parse_f64, required_attr};
+use crate::parsers::xml_util::{attr_value, decode_general_ref, parse_f64, required_attr};
 
 const FORMAT: &str = "SC3ML";
 
@@ -83,8 +83,8 @@ struct NetworkBuilder {
 }
 
 pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, InventoryError> {
+    // Preserve whitespace across Text/GeneralRef boundaries; trim only on element close.
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut stack: Vec<String> = Vec::new();
     let mut text_buf = String::new();
@@ -221,6 +221,9 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
             }
             Ok(Event::CData(e)) => {
                 text_buf.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                decode_general_ref(&e, FORMAT, path, &mut text_buf)?;
             }
             Ok(Event::End(e)) => {
                 let local = e.local_name();

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -6,6 +7,7 @@ use crust_config::CrustRoot;
 use memmap2::{Mmap, MmapOptions};
 use rkyv::rancor::Error as RkyvError;
 use serde::Serialize;
+use tempfile::NamedTempFile;
 
 use crate::config::{InventoryConfig, InventorySourceConfig};
 use crate::error::InventoryError;
@@ -17,7 +19,6 @@ use crate::model::{
 use crate::parsers::parse_inventory_file;
 
 const CACHE_FILE_NAME: &str = "inventory.rkyv";
-const CACHE_TMP_NAME: &str = "inventory.rkyv.tmp";
 
 /// Read interface shared across zero-copy `rkyv` mmap caches (`MmapInventory`) and direct parsers (`DirectInventory`).
 pub trait InventoryReader {
@@ -66,8 +67,8 @@ impl MmapInventory {
             path: path.clone(),
             source,
         })?;
-        // SAFETY: `sync_inventory` writes to `inventory.rkyv.tmp`, syncs, and atomically
-        // replaces `inventory.rkyv` via `rename()`, never mutating an active cache file in place.
+        // SAFETY: `sync_inventory` writes to a unique temporary file in `var/cache/`, syncs,
+        // and atomically replaces `inventory.rkyv` via `persist()`, never mutating an active cache file in place.
         let mmap =
             unsafe { MmapOptions::new().map(&file) }.map_err(|source| InventoryError::Io {
                 path: path.clone(),
@@ -159,16 +160,14 @@ impl InventoryReader for MmapInventory {
     }
 
     fn find_station(&self, network: &str, station: &str) -> Option<StationView<'_>> {
-        self.archived()
+        let matches = self
+            .archived()
             .networks
             .iter()
-            .find(|net| net.code.as_str() == network)
-            .and_then(|net| {
-                net.stations
-                    .iter()
-                    .find(|sta| sta.code.as_str() == station)
-                    .map(archived_station_view)
-            })
+            .filter(|net| net.code.as_str() == network)
+            .flat_map(|net| net.stations.iter())
+            .filter(|sta| sta.code.as_str() == station);
+        find_preferred_station(matches, archived_station_view)
     }
 
     fn channels_for_station(&self, network: &str, station: &str) -> Vec<ChannelView<'_>> {
@@ -176,6 +175,15 @@ impl InventoryReader for MmapInventory {
             .map(|sta| sta.channels)
             .unwrap_or_default()
     }
+}
+
+fn find_preferred_station<'a, T>(
+    items: impl Iterator<Item = T>,
+    to_view: impl Fn(T) -> StationView<'a>,
+) -> Option<StationView<'a>> {
+    items
+        .map(to_view)
+        .max_by(|a, b| (a.end.is_none(), a.start, a.end).cmp(&(b.end.is_none(), b.start, b.end)))
 }
 
 fn archived_network_view(net: &ArchivedNetwork) -> NetworkView<'_> {
@@ -298,16 +306,14 @@ impl InventoryReader for DirectInventory {
     }
 
     fn find_station(&self, network: &str, station: &str) -> Option<StationView<'_>> {
-        self.snapshot
+        let matches = self
+            .snapshot
             .networks
             .iter()
-            .find(|net| net.code == network)
-            .and_then(|net| {
-                net.stations
-                    .iter()
-                    .find(|sta| sta.code == station)
-                    .map(owned_station_view)
-            })
+            .filter(|net| net.code == network)
+            .flat_map(|net| net.stations.iter())
+            .filter(|sta| sta.code == station);
+        find_preferred_station(matches, owned_station_view)
     }
 
     fn channels_for_station(&self, network: &str, station: &str) -> Vec<ChannelView<'_>> {
@@ -379,8 +385,8 @@ pub struct SyncReport {
 
 /// Validate all files in `$CRUSTCOMP_ROOT/etc/inventory/` and atomically compile `var/cache/inventory.rkyv`.
 ///
-/// Writes to `var/cache/inventory.rkyv.tmp`, syncs to disk, and atomically renames over
-/// `var/cache/inventory.rkyv` so any validation failure preserves the previous valid cache.
+/// Writes to a unique temporary file in `var/cache/`, syncs to disk, and atomically persists
+/// over `var/cache/inventory.rkyv` so any validation failure preserves the previous valid cache.
 pub fn sync_inventory(root: &CrustRoot) -> Result<SyncReport, InventoryError> {
     let config = InventoryConfig::load_from_root(root)?;
     if config.source != InventorySourceConfig::Files {
@@ -413,34 +419,28 @@ pub fn sync_inventory(root: &CrustRoot) -> Result<SyncReport, InventoryError> {
         source,
     })?;
 
-    let tmp_path = cache_dir.join(CACHE_TMP_NAME);
     let final_path = cache_dir.join(CACHE_FILE_NAME);
+    let mut tmp = NamedTempFile::new_in(&cache_dir).map_err(|source| InventoryError::Io {
+        path: cache_dir.clone(),
+        source,
+    })?;
+    let tmp_path = tmp.path().to_path_buf();
 
-    let write_result = (|| -> Result<(), InventoryError> {
-        let mut file = File::create(&tmp_path).map_err(|source| InventoryError::Io {
+    tmp.write_all(&encoded)
+        .map_err(|source| InventoryError::Io {
             path: tmp_path.clone(),
             source,
         })?;
-        file.write_all(&encoded)
-            .map_err(|source| InventoryError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.sync_all().map_err(|source| InventoryError::Io {
-            path: tmp_path.clone(),
+    tmp.as_file()
+        .sync_all()
+        .map_err(|source| InventoryError::Io {
+            path: tmp_path,
             source,
         })?;
-        fs::rename(&tmp_path, &final_path).map_err(|source| InventoryError::Io {
-            path: final_path.clone(),
-            source,
-        })?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    tmp.persist(&final_path).map_err(|err| InventoryError::Io {
+        path: final_path.clone(),
+        source: err.error,
+    })?;
 
     Ok(SyncReport {
         files_parsed,
@@ -456,8 +456,8 @@ fn compile_snapshot_from_dir(
     dir: &Path,
     source_label: &str,
 ) -> Result<(InventorySnapshot, usize), InventoryError> {
-    let entries = match fs::read_dir(dir) {
-        Ok(rd) => rd,
+    let canonical_root = match fs::canonicalize(dir) {
+        Ok(path) => path,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Ok((InventorySnapshot::empty(source_label), 0));
         }
@@ -469,25 +469,10 @@ fn compile_snapshot_from_dir(
         }
     };
 
+    let mut visited_dirs = HashSet::from([canonical_root]);
+    let mut visited_files = HashSet::new();
     let mut files = Vec::new();
-    for entry_res in entries {
-        let entry = entry_res.map_err(|source| InventoryError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        if file_name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let file_type = entry.file_type().map_err(|source| InventoryError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if file_type.is_file() {
-            files.push(path);
-        }
-    }
+    collect_inventory_files(dir, &mut visited_dirs, &mut visited_files, &mut files)?;
     files.sort();
 
     let mut combined = InventorySnapshot::empty(source_label);
@@ -498,6 +483,80 @@ fn compile_snapshot_from_dir(
     combined.normalize();
 
     Ok((combined, files.len()))
+}
+
+fn collect_inventory_files(
+    dir: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    visited_files: &mut HashSet<PathBuf>,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), InventoryError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|source| InventoryError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| InventoryError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let file_name = entry.file_name();
+        if file_name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| InventoryError::Io {
+            path: path.clone(),
+            source,
+        })?;
+
+        if file_type.is_dir() {
+            let canonical = fs::canonicalize(&path).map_err(|source| InventoryError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if visited_dirs.insert(canonical) {
+                collect_inventory_files(&path, visited_dirs, visited_files, files)?;
+            }
+        } else if file_type.is_file() {
+            let canonical = fs::canonicalize(&path).map_err(|source| InventoryError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if visited_files.insert(canonical) {
+                files.push(path);
+            }
+        } else if file_type.is_symlink() {
+            let canonical = match fs::canonicalize(&path) {
+                Ok(canon) => canon,
+                // Skip symlink loops (ELOOP) and dangling symlinks; surface permission errors.
+                Err(err) if err.kind() != ErrorKind::PermissionDenied => continue,
+                Err(source) => {
+                    return Err(InventoryError::Io {
+                        path: path.clone(),
+                        source,
+                    });
+                }
+            };
+            let meta = fs::metadata(&canonical).map_err(|source| InventoryError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if meta.is_dir() {
+                if visited_dirs.insert(canonical) {
+                    collect_inventory_files(&path, visited_dirs, visited_files, files)?;
+                }
+            } else if meta.is_file() && visited_files.insert(canonical) {
+                files.push(path);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -684,5 +743,246 @@ mod tests {
             assert_eq!(cfg.source, expected);
             assert_eq!(cfg.read_mode, ReadMode::Sql);
         }
+    }
+
+    #[test]
+    fn recursive_inventory_discovery_skips_dot_entries_and_symlink_loops() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(temp.path()).expect("root");
+        crust_config::init_root(&root).expect("init");
+
+        let inv_dir = root.inventory_dir();
+        let nested_a = inv_dir.join("vendor/fdsn");
+        let nested_b = inv_dir.join("vendor/sc3ml/deep");
+        fs::create_dir_all(&nested_a).expect("create nested_a");
+        fs::create_dir_all(&nested_b).expect("create nested_b");
+
+        // Dot-file and dot-directory decoys with invalid XML must be skipped
+        fs::write(inv_dir.join(".hidden.xml"), b"<broken>").expect("write dotfile");
+        let dot_dir = inv_dir.join(".git");
+        fs::create_dir_all(&dot_dir).expect("create dot_dir");
+        fs::write(dot_dir.join("ignored.xml"), b"<broken>").expect("write dotdir file");
+
+        let stationxml = r#"<?xml version="1.0"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Network code="IU"><Station code="ANMO">
+    <Latitude>34.9</Latitude><Longitude>-106.4</Longitude><Elevation>1820.0</Elevation>
+    <Site><Name>Albuquerque</Name></Site>
+  </Station></Network>
+</FDSNStationXML>"#;
+        let sc3ml = r#"<?xml version="1.0"?>
+<seiscomp xmlns="http://geofon.gfz-potsdam.de/ns/seiscomp3-schema/0.12" version="0.12">
+  <Inventory>
+    <network publicID="Net/GE" code="GE">
+      <station publicID="Sta/GE/APE" code="APE">
+        <description>Apiranthos</description>
+        <latitude>37.0</latitude><longitude>25.5</longitude><elevation>620.0</elevation>
+      </station>
+    </network>
+  </Inventory>
+</seiscomp>"#;
+        fs::write(nested_a.join("anmo.xml"), stationxml).expect("write stationxml");
+        fs::write(nested_b.join("ape.sc3ml"), sc3ml).expect("write sc3ml");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&inv_dir, inv_dir.join("vendor/loop_back"))
+                .expect("create dir symlink loop");
+            std::os::unix::fs::symlink(inv_dir.join("self_loop"), inv_dir.join("self_loop"))
+                .expect("create self symlink loop");
+        }
+
+        let report = sync_inventory(&root).expect("sync recursive");
+        assert_eq!(report.files_parsed, 2);
+        assert_eq!(report.stations, 2);
+
+        let mmap_reader = MmapInventory::open_root(&root).expect("open mmap");
+        let direct_reader = DirectInventory::load_root(&root).expect("load direct");
+        assert_eq!(mmap_reader.stations(), direct_reader.stations());
+        assert!(mmap_reader.find_station("IU", "ANMO").is_some());
+        assert!(mmap_reader.find_station("GE", "APE").is_some());
+    }
+
+    #[test]
+    fn xml_entity_decoding_and_whitespace_preservation_in_stationxml_and_sc3ml() {
+        let stationxml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Network code="IU">
+    <Description>  IRIS &amp; USGS &apos;26  </Description>
+    <Station code="MUC1">
+      <Latitude>48.1</Latitude><Longitude>11.5</Longitude><Elevation>519.0</Elevation>
+      <Site><Name>  M&#252;nchen &amp; O&apos;Connor &lt;Lab&gt; &quot;A&quot; &#xFC;  </Name></Site>
+      <Channel code="BHZ" locationCode="00">
+        <Sensor><Description>  STS-2 &amp; Q330  </Description></Sensor>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+        let sxml_snap = parse_inventory_bytes(Some(Path::new("sxml.xml")), stationxml.as_bytes())
+            .expect("parse StationXML with entities");
+        let net = &sxml_snap.networks[0];
+        assert_eq!(net.description.as_deref(), Some("IRIS & USGS '26"));
+        let sta = &net.stations[0];
+        assert_eq!(sta.site_name, "München & O'Connor <Lab> \"A\" ü");
+        assert_eq!(sta.channels[0].sensor_description, "STS-2 & Q330");
+
+        let sc3ml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<seiscomp xmlns="http://geofon.gfz-potsdam.de/ns/seiscomp3-schema/0.12" version="0.12">
+  <Inventory>
+    <sensor publicID="Sensor/1">
+      <description>  Streckeisen &amp; Partners &apos;STS-2&apos;  </description>
+      <unit>M/S</unit>
+    </sensor>
+    <network publicID="Net/GE" code="GE">
+      <description>  GEOFON &amp; Partners  </description>
+      <station publicID="Sta/GE/MUC" code="MUC">
+        <description>  M&#252;nchen &amp; O&apos;Connor &#xFC;  </description>
+        <latitude>48.1</latitude><longitude>11.5</longitude><elevation>519.0</elevation>
+        <sensorLocation publicID="Loc/00" code="00">
+          <stream code="HHZ" sensor="Sensor/1">
+            <sampleRate>100</sampleRate>
+          </stream>
+        </sensorLocation>
+      </station>
+    </network>
+  </Inventory>
+</seiscomp>"#;
+        let sc3ml_snap = parse_inventory_bytes(Some(Path::new("sc3.sc3ml")), sc3ml.as_bytes())
+            .expect("parse SC3ML with entities");
+        let sc_net = &sc3ml_snap.networks[0];
+        assert_eq!(sc_net.description.as_deref(), Some("GEOFON & Partners"));
+        let sc_sta = &sc_net.stations[0];
+        assert_eq!(sc_sta.site_name, "München & O'Connor ü");
+        assert_eq!(
+            sc_sta.channels[0].sensor_description,
+            "Streckeisen & Partners 'STS-2'"
+        );
+
+        let unknown_entity = r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="IU"><Description>&bogus;</Description></Network>
+</FDSNStationXML>"#;
+        assert!(matches!(
+            parse_inventory_bytes(Some(Path::new("bad.xml")), unknown_entity.as_bytes()),
+            Err(InventoryError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn find_station_prefers_active_or_latest_start_epoch() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(temp.path()).expect("root");
+        crust_config::init_root(&root).expect("init");
+
+        let xml = r#"<?xml version="1.0"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Network code="IU">
+    <Station code="ANMO" startDate="1989-08-29T00:00:00Z" endDate="2008-06-30T20:00:00Z">
+      <Latitude>34.9</Latitude><Longitude>-106.4</Longitude><Elevation>1820.0</Elevation>
+      <Site><Name>ANMO Historical</Name></Site>
+      <Channel code="BHZ" locationCode="00" startDate="1989-08-29T00:00:00Z">
+        <SampleRate>10.0</SampleRate>
+      </Channel>
+    </Station>
+    <Station code="ANMO" startDate="2008-06-30T20:00:00Z">
+      <Latitude>34.95</Latitude><Longitude>-106.45</Longitude><Elevation>1820.0</Elevation>
+      <Site><Name>ANMO Active</Name></Site>
+      <Channel code="BHZ" locationCode="00" startDate="2008-06-30T20:00:00Z">
+        <SampleRate>20.0</SampleRate>
+      </Channel>
+    </Station>
+    <Station code="ANMO" startDate="2020-01-01T00:00:00Z" endDate="2021-01-01T00:00:00Z">
+      <Latitude>34.96</Latitude><Longitude>-106.46</Longitude><Elevation>1820.0</Elevation>
+      <Site><Name>ANMO Closed Later Start</Name></Site>
+    </Station>
+    <Station code="HIST" startDate="1990-01-01T00:00:00Z" endDate="2000-01-01T00:00:00Z">
+      <Latitude>10.0</Latitude><Longitude>20.0</Longitude><Elevation>100.0</Elevation>
+      <Site><Name>HIST Oldest</Name></Site>
+    </Station>
+    <Station code="HIST" startDate="2005-01-01T00:00:00Z" endDate="2015-01-01T00:00:00Z">
+      <Latitude>10.0</Latitude><Longitude>20.0</Longitude><Elevation>100.0</Elevation>
+      <Site><Name>HIST Latest Closed</Name></Site>
+    </Station>
+    <Station code="OPEN2" startDate="2000-01-01T00:00:00Z">
+      <Latitude>11.0</Latitude><Longitude>21.0</Longitude><Elevation>110.0</Elevation>
+      <Site><Name>OPEN2 Earlier</Name></Site>
+    </Station>
+    <Station code="OPEN2" startDate="2022-01-01T00:00:00Z">
+      <Latitude>11.0</Latitude><Longitude>21.0</Longitude><Elevation>110.0</Elevation>
+      <Site><Name>OPEN2 Latest</Name></Site>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+        fs::write(root.inventory_dir().join("epochs.xml"), xml).expect("write epochs xml");
+        sync_inventory(&root).expect("sync");
+
+        let mmap_reader = MmapInventory::open_root(&root).expect("open mmap");
+        let direct_reader = DirectInventory::load_root(&root).expect("load direct");
+
+        for reader in [&mmap_reader as &dyn InventoryReader, &direct_reader] {
+            let anmo = reader.find_station("IU", "ANMO").expect("find ANMO");
+            assert_eq!(anmo.site_name, "ANMO Active");
+            assert_eq!(anmo.end, None);
+            let anmo_chans = reader.channels_for_station("IU", "ANMO");
+            assert_eq!(anmo_chans.len(), 1);
+            assert_eq!(anmo_chans[0].sample_rate, 20.0);
+
+            let hist = reader.find_station("IU", "HIST").expect("find HIST");
+            assert_eq!(hist.site_name, "HIST Latest Closed");
+
+            let open2 = reader.find_station("IU", "OPEN2").expect("find OPEN2");
+            assert_eq!(open2.site_name, "OPEN2 Latest");
+        }
+    }
+
+    #[test]
+    fn concurrent_sync_and_mmap_readers_are_race_free() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let temp = TempDir::new().expect("tempdir");
+        let root = Arc::new(CrustRoot::from_path(temp.path()).expect("root"));
+        crust_config::init_root(&root).expect("init");
+
+        let xml = r#"<?xml version="1.0"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Network code="IU"><Station code="COLA">
+    <Latitude>64.8736</Latitude><Longitude>-147.8616</Longitude><Elevation>84.0</Elevation>
+    <Site><Name>College Outpost, Alaska</Name></Site>
+    <Channel code="BHZ" locationCode="10"><SampleRate>40.0</SampleRate></Channel>
+  </Station></Network>
+</FDSNStationXML>"#;
+        fs::write(root.inventory_dir().join("iu_cola.xml"), xml).expect("write xml");
+        sync_inventory(&root).expect("initial sync");
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let r = Arc::clone(&root);
+            handles.push(thread::spawn(move || {
+                for _ in 0..10 {
+                    let report = sync_inventory(&r).expect("concurrent sync");
+                    assert_eq!(report.stations, 1);
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let r = Arc::clone(&root);
+            handles.push(thread::spawn(move || {
+                for _ in 0..15 {
+                    let reader = MmapInventory::open_root(&r).expect("concurrent mmap open");
+                    assert_eq!(reader.station_count(), 1);
+                    assert!(reader.find_station("IU", "COLA").is_some());
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let cache_entries: Vec<String> = fs::read_dir(root.var_cache_dir())
+            .expect("read var/cache")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cache_entries, vec![CACHE_FILE_NAME.to_string()]);
     }
 }
