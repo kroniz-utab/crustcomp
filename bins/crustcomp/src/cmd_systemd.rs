@@ -24,7 +24,7 @@ pub fn run(root: &CrustRoot, command: SystemdCommands) -> Result<(), String> {
         SystemdCommands::Generate { out, user } => {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("failed to resolve current crustcomp executable: {e}"))?;
-            let unit = render_systemd_unit(root, &exe, user);
+            let unit = render_systemd_unit(root, &exe, user)?;
 
             match out {
                 Some(dir) => {
@@ -45,19 +45,23 @@ pub fn run(root: &CrustRoot, command: SystemdCommands) -> Result<(), String> {
 }
 
 /// Render a systemd unit file for `crustcompd` configured with `CRUSTCOMP_ROOT`.
-pub fn render_systemd_unit(root: &CrustRoot, crustcomp_bin: &Path, user: bool) -> String {
+pub fn render_systemd_unit(
+    root: &CrustRoot,
+    crustcomp_bin: &Path,
+    user: bool,
+) -> Result<String, String> {
     let env_assignment = quote_systemd_arg(
         &format!("CRUSTCOMP_ROOT={}", root.path().to_string_lossy()),
         true,
-    );
-    let bin_str = quote_systemd_arg(&crustcomp_bin.to_string_lossy(), false);
+    )?;
+    let bin_str = quote_systemd_arg(&crustcomp_bin.to_string_lossy(), false)?;
     let wanted_by = if user {
         "default.target"
     } else {
         "multi-user.target"
     };
 
-    format!(
+    Ok(format!(
         "\
 [Unit]
 Description=CrustComP Supervisor Daemon (crustcompd)
@@ -66,6 +70,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+UMask=0077
 Environment={env_assignment}
 ExecStart={bin_str} start --foreground
 ExecReload={bin_str} reload
@@ -76,19 +81,22 @@ RestartSec=2
 [Install]
 WantedBy={wanted_by}
 "
-    )
+    ))
 }
 
-fn quote_systemd_arg(raw: &str, force_quote: bool) -> String {
+fn quote_systemd_arg(raw: &str, force_quote: bool) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("systemd unit argument contains forbidden control characters".to_string());
+    }
     let spec_escaped = raw.replace('%', "%%");
     if force_quote
         || spec_escaped.chars().any(char::is_whitespace)
         || spec_escaped.contains(['"', '\'', '\\'])
     {
         let quoted = spec_escaped.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{quoted}\"")
+        Ok(format!("\"{quoted}\""))
     } else {
-        spec_escaped
+        Ok(spec_escaped)
     }
 }
 
@@ -100,8 +108,12 @@ mod tests {
     fn render_systemd_unit_quotes_env_and_escapes_percent_and_exec_paths() {
         let root = CrustRoot::from_path("/var/lib/my crust%root").expect("root");
         let bin = Path::new("/opt/my tools/100%bin/crustcomp");
-        let unit = render_systemd_unit(&root, bin, false);
+        let unit = render_systemd_unit(&root, bin, false).expect("render unit");
 
+        assert!(
+            unit.contains("UMask=0077"),
+            "missing UMask=0077 in unit:\n{unit}"
+        );
         assert!(
             unit.contains("Environment=\"CRUSTCOMP_ROOT=/var/lib/my crust%%root\""),
             "unexpected unit:\n{unit}"
@@ -124,8 +136,9 @@ mod tests {
     fn render_systemd_unit_escapes_percent_without_spaces() {
         let root = CrustRoot::from_path("/var/lib/100%root").expect("root");
         let bin = Path::new("/usr/local/100%bin/crustcomp");
-        let unit = render_systemd_unit(&root, bin, true);
+        let unit = render_systemd_unit(&root, bin, true).expect("render unit");
 
+        assert!(unit.contains("UMask=0077"));
         assert!(
             unit.contains("Environment=\"CRUSTCOMP_ROOT=/var/lib/100%%root\""),
             "unexpected unit:\n{unit}"
@@ -135,5 +148,27 @@ mod tests {
             "unexpected unit:\n{unit}"
         );
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn render_systemd_unit_rejects_control_characters() {
+        let valid_bin = Path::new("/usr/local/bin/crustcomp");
+        let valid_root = CrustRoot::from_path("/var/lib/crustcomp").expect("root");
+
+        for bad in [
+            "/var/lib/bad\nExecStartPre=/bin/evil",
+            "/var/lib/bad\rExecStartPre=/bin/evil",
+            "/var/lib/bad\0null",
+        ] {
+            let bad_root = CrustRoot::from_path(bad).expect("root");
+            assert!(
+                render_systemd_unit(&bad_root, valid_bin, false).is_err(),
+                "must reject control chars in root: {bad:?}"
+            );
+            assert!(
+                render_systemd_unit(&valid_root, Path::new(bad), false).is_err(),
+                "must reject control chars in binary path: {bad:?}"
+            );
+        }
     }
 }

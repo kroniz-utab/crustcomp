@@ -214,6 +214,26 @@ fn supervisor_dependency_order_status_inventory_logs_crash_backoff_and_stop() {
         String::from_utf8_lossy(&start.stderr)
     );
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let run_mode = fs::metadata(root.join("var/run"))
+            .expect("stat var/run")
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = fs::metadata(root.join("var/run/crustcompd.sock"))
+            .expect("stat crustcompd.sock")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(run_mode, 0o700, "var/run must be 0o700, got {run_mode:o}");
+        assert_eq!(
+            sock_mode, 0o600,
+            "crustcompd.sock must be 0o600, got {sock_mode:o}"
+        );
+    }
+
     // Wait for plug-b to recover from its simulated crash via exponential backoff
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut final_status: Option<Value> = None;
@@ -400,4 +420,75 @@ fn cli_logs_tails_large_files_and_stop_scales_across_multiple_slow_plugins() {
     );
     assert!(!root.join("var/run/crustcompd.pid").exists());
     assert!(!root.join("var/run/crustcompd.sock").exists());
+}
+
+#[test]
+fn start_scales_timeout_for_multiple_slow_plugins_on_running_daemon() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    let _guard = SupervisorGuard::new(&root);
+
+    assert!(run_cli(&root, &["init"]).status.success());
+
+    let anchor_archive = build_plugin_tarball(tmp.path(), "anchor", vec![], None);
+    assert!(
+        run_cli(
+            &root,
+            &["plugin", "install", anchor_archive.to_str().expect("utf8")]
+        )
+        .status
+        .success()
+    );
+    assert!(run_cli(&root, &["enable", "anchor"]).status.success());
+    assert!(run_cli(&root, &["start"]).status.success());
+
+    // Two slow plugins that never bind a health socket take 2 * STARTUP_READY_TIMEOUT (~10s > old 5s timeout).
+    let sleep_script = b"#!/bin/sh\nexec sleep 30\n";
+    for name in ["slow-start-1", "slow-start-2"] {
+        let manifest = PluginManifest {
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            description: Some(format!("Slow startup plugin {name}")),
+            entrypoint: name.to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+        let bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest: &manifest,
+            defaults_toml: None,
+            binary_bytes: sleep_script,
+        })
+        .expect("build slow plugin archive");
+        let archive_path = tmp.path().join(format!("{name}-0.1.0.tar.zst"));
+        fs::write(&archive_path, bytes).expect("write slow plugin archive");
+        assert!(
+            run_cli(
+                &root,
+                &["plugin", "install", archive_path.to_str().expect("utf8")]
+            )
+            .status
+            .success()
+        );
+    }
+
+    let orig_pid = fs::read_to_string(root.join("var/run/crustcompd.pid")).expect("read pid");
+    let start_slow = run_cli(&root, &["start", "slow-start-1", "slow-start-2"]);
+    assert!(
+        start_slow.status.success(),
+        "scaled multi-plugin start via running daemon failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_slow.stdout),
+        String::from_utf8_lossy(&start_slow.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("var/run/crustcompd.pid")).expect("read pid after start"),
+        orig_pid,
+        "running daemon must not be replaced"
+    );
+
+    assert!(run_cli(&root, &["stop"]).status.success());
 }

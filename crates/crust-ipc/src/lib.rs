@@ -15,8 +15,9 @@ pub use protocol::{
 };
 pub use shm::{ReadOutcome, ShmRingReader, ShmRingWriter, parse_shm_uri};
 pub use transport::{
-    DEFAULT_UDS_HANDSHAKE_TIMEOUT, FrameConn, accept_tls, accept_uds, accept_uds_with_timeout,
-    connect_tls, connect_uds, connect_uds_with_timeout, tls_client_config_from_ca_pem,
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_UDS_HANDSHAKE_TIMEOUT, FrameConn, accept_tls,
+    accept_tls_with_timeout, accept_uds, accept_uds_with_timeout, connect_tls,
+    connect_tls_with_timeout, connect_uds, connect_uds_with_timeout, tls_client_config_from_ca_pem,
     tls_client_config_mtls, tls_server_config_from_pem, tls_server_config_mtls,
 };
 
@@ -556,6 +557,155 @@ mod tests {
             no_cert_res.is_err(),
             "client without cert must fail mTLS handshake"
         );
+
+        server.join().expect("server join");
+    }
+
+    #[test]
+    fn uds_peer_cred_allows_same_uid_and_root_and_rejects_mismatched_uid() {
+        assert!(transport::peer_uid_allowed(1000, 1000));
+        assert!(transport::peer_uid_allowed(0, 1000));
+        assert!(!transport::peer_uid_allowed(1001, 1000));
+
+        let (sock_a, sock_b) = UnixStream::pair().expect("unix stream pair");
+        // SAFETY: `geteuid()` has no failure mode.
+        let euid = unsafe { libc::geteuid() };
+        transport::verify_uds_peer_cred_for_euid(&sock_a, euid)
+            .expect("same-UID peer must pass SO_PEERCRED check");
+
+        let mismatched_euid = if euid == 1000 { 1001 } else { 1000 };
+        if euid != 0 {
+            let err = transport::verify_uds_peer_cred_for_euid(&sock_a, mismatched_euid)
+                .expect_err("mismatched UID must be rejected");
+            assert!(
+                matches!(
+                    err,
+                    IpcError::Io(ref io_err) if io_err.kind() == ErrorKind::PermissionDenied
+                ),
+                "expected PermissionDenied on UID mismatch, got {err:?}"
+            );
+        }
+        drop(sock_b);
+    }
+
+    #[test]
+    fn tls_frozen_peer_times_out_before_handshake_completes() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("generate self-signed cert");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+
+        let server_cfg = tls_server_config_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())
+            .expect("server tls config");
+        let client_cfg =
+            tls_client_config_from_ca_pem(cert_pem.as_bytes()).expect("client tls config");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        let addr = listener.local_addr().expect("local addr").to_string();
+
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel();
+        let server_cfg_clone = Arc::clone(&server_cfg);
+        let server = thread::spawn(move || {
+            // 1. Frozen server accepts TCP and never speaks TLS.
+            let (frozen_tcp, _) = listener.accept().expect("accept frozen");
+            let _ = hold_rx.recv();
+            drop(frozen_tcp);
+
+            // 2. Frozen client connects TCP and never sends ClientHello; accept_tls_with_timeout times out.
+            let (client_tcp, _) = listener.accept().expect("accept 2");
+            let started = Instant::now();
+            let res = accept_tls_with_timeout(
+                client_tcp,
+                Arc::clone(&server_cfg_clone),
+                &Handshake::new("tls-server"),
+                Duration::from_millis(80),
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "accept_tls_with_timeout took too long"
+            );
+            let err = res.expect_err("frozen TLS client must time out");
+            assert!(
+                matches!(
+                    err,
+                    IpcError::Io(ref io_err)
+                        if matches!(io_err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                ),
+                "expected timeout Io error on TLS server side, got {err:?}"
+            );
+
+            // 3. Default accept_tls configures DEFAULT_TLS_HANDSHAKE_TIMEOUT when unset.
+            let (tcp3, _) = listener.accept().expect("accept 3");
+            let (conn3, _) = accept_tls(tcp3, server_cfg_clone, &Handshake::new("tls-server"))
+                .expect("accept 3");
+            assert_eq!(
+                conn3.get_ref().sock.read_timeout().expect("read_timeout"),
+                Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+            );
+            assert_eq!(
+                conn3.get_ref().sock.write_timeout().expect("write_timeout"),
+                Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+            );
+        });
+
+        let started = Instant::now();
+        let client_err = connect_tls_with_timeout(
+            &addr,
+            "localhost",
+            Arc::clone(&client_cfg),
+            &Handshake::new("tls-client"),
+            Duration::from_millis(80),
+        )
+        .expect_err("frozen TLS server must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "connect_tls_with_timeout took too long"
+        );
+        assert!(
+            matches!(
+                client_err,
+                IpcError::Io(ref io_err)
+                    if matches!(io_err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+            ),
+            "expected timeout Io error on TLS client side, got {client_err:?}"
+        );
+        let _ = hold_tx.send(());
+
+        // Step 2: frozen client connects and stays silent past server timeout.
+        let frozen_client = std::net::TcpStream::connect(&addr).expect("connect frozen tcp");
+        thread::sleep(Duration::from_millis(200));
+        drop(frozen_client);
+
+        // Step 3: normal connect_tls sets DEFAULT_TLS_HANDSHAKE_TIMEOUT.
+        let (conn, _) = connect_tls(
+            &addr,
+            "localhost",
+            Arc::clone(&client_cfg),
+            &Handshake::new("tls-client"),
+        )
+        .expect("connect 3");
+        assert_eq!(
+            conn.get_ref().sock.read_timeout().expect("read_timeout"),
+            Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+        );
+        assert_eq!(
+            conn.get_ref().sock.write_timeout().expect("write_timeout"),
+            Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+        );
+
+        // Zero timeout is rejected cleanly.
+        let zero_err = connect_tls_with_timeout(
+            &addr,
+            "localhost",
+            client_cfg,
+            &Handshake::new("tls-client"),
+            Duration::ZERO,
+        )
+        .expect_err("zero timeout must be rejected");
+        assert!(matches!(
+            zero_err,
+            IpcError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidInput
+        ));
 
         server.join().expect("server join");
     }
