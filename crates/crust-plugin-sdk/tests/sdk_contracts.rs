@@ -201,6 +201,20 @@ fn reload_remaps_inventory_reloads_config_and_preserves_state_and_pid() {
             g.fail_reload = Some("bad config semantics".to_string());
         }
 
+        // Write v3 config, a new station binding, and a 3rd station before failing reload.
+        fs::write(
+            root_for_client.plugin_override_path("demo"),
+            "setting = \"v3\"\n",
+        )
+        .expect("write v3 config");
+        fs::write(
+            root_for_client.stations_dir().join("II_ALE.toml"),
+            "tags = [\"mediterranean\"]\n",
+        )
+        .expect("write II.ALE binding");
+        write_station_xml(&root_for_client, "ale.xml", "II", "ALE");
+        sync_inventory(&root_for_client).expect("third sync");
+
         let failed_reload = send_control_request(&sock_path, "cli", &ControlRequest::Reload)
             .expect("failed reload");
         assert!(!failed_reload.ok);
@@ -212,12 +226,41 @@ fn reload_remaps_inventory_reloads_config_and_preserves_state_and_pid() {
                 .unwrap_or("")
                 .contains("bad config semantics")
         );
+        // Prior active inventory, tags, and visible stations must remain intact on failed on_reload.
+        assert_eq!(failed_reload.inventory.stations, 2);
+        assert_eq!(failed_reload.visible_stations, vec!["IU.ANMO".to_string()]);
+
+        let status_after_fail =
+            send_control_request(&sock_path, "cli", &ControlRequest::Status).expect("status");
+        assert!(status_after_fail.ok);
+        assert_eq!(status_after_fail.inventory.stations, 2);
+        assert_eq!(
+            status_after_fail.visible_stations,
+            vec!["IU.ANMO".to_string()]
+        );
 
         let _ = send_control_request(&sock_path, "cli", &ControlRequest::Shutdown);
     });
 
     while runtime.step_once().expect("step") {}
     client.join().expect("client");
+    // Prior active context config and tags were never mutated by failed reload.
+    assert_eq!(
+        runtime
+            .context()
+            .config()
+            .as_value()
+            .get("setting")
+            .and_then(|v| v.as_str()),
+        Some("v2")
+    );
+    assert_eq!(runtime.context().inventory_stats().stations, 2);
+    assert!(
+        runtime
+            .context()
+            .cached_station_tags("II", "ALE")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -273,7 +316,7 @@ fn fenced_assign_and_unassign_enforce_strict_monotonic_generation_and_atomicity(
         assert_eq!(invalid.fencing_generation, 0);
         assert!(invalid.assigned_stations.is_empty());
 
-        // Generation 2 succeeds
+        // Generation 2 succeeds (canonical BTreeSet order, deduplicated)
         let gen2 = send_control_request(
             &sock_path,
             "coord",
@@ -291,7 +334,7 @@ fn fenced_assign_and_unassign_enforce_strict_monotonic_generation_and_atomicity(
         assert_eq!(gen2.fencing_generation, 2);
         assert_eq!(
             gen2.assigned_stations,
-            vec!["IU.ANMO".to_string(), "GE.APE".to_string()]
+            vec!["GE.APE".to_string(), "IU.ANMO".to_string()]
         );
 
         // Duplicate generation 2 is rejected
@@ -309,7 +352,7 @@ fn fenced_assign_and_unassign_enforce_strict_monotonic_generation_and_atomicity(
         assert_eq!(dup.fencing_generation, 2);
         assert_eq!(
             dup.assigned_stations,
-            vec!["IU.ANMO".to_string(), "GE.APE".to_string()]
+            vec!["GE.APE".to_string(), "IU.ANMO".to_string()]
         );
 
         // Stale and duplicate UnassignStations are rejected
@@ -356,7 +399,7 @@ fn fenced_assign_and_unassign_enforce_strict_monotonic_generation_and_atomicity(
         assert_eq!(hook_err.fencing_generation, 2);
         assert_eq!(
             hook_err.assigned_stations,
-            vec!["IU.ANMO".to_string(), "GE.APE".to_string()]
+            vec!["GE.APE".to_string(), "IU.ANMO".to_string()]
         );
 
         {
@@ -529,4 +572,227 @@ fn scope_filter_and_custom_provider_compute_visible_stations() {
 
     while runtime2.step_once().expect("step2") {}
     client2.join().expect("client2");
+}
+
+#[test]
+fn draining_worker_to_zero_stations_yields_empty_visible_stations() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+    write_station_xml(&root, "01_anmo.xml", "IU", "ANMO");
+    write_station_xml(&root, "02_ape.xml", "GE", "APE");
+    sync_inventory(&root).expect("sync");
+
+    let ctx = PluginContext::load_with_root(root.clone(), "drain").expect("load ctx");
+    let sock_path = ctx.socket_path();
+    let mut runtime = PluginRuntime::new(ctx).expect("runtime");
+    assert!(runtime.assigned_stations().is_none());
+    assert_eq!(runtime.visible_stations(), vec!["GE.APE", "IU.ANMO"]);
+    runtime.bind().expect("bind");
+
+    let client = thread::spawn(move || {
+        // Standalone mode exposes full inventory
+        let initial = send_control_request(&sock_path, "coord", &ControlRequest::VisibleStations)
+            .expect("initial");
+        assert_eq!(initial.visible_stations, vec!["GE.APE", "IU.ANMO"]);
+
+        // Draining via AssignStations([]) moves to Some(empty) -> zero visible stations
+        let drained_assign = send_control_request(
+            &sock_path,
+            "coord",
+            &ControlRequest::AssignStations {
+                generation: 1,
+                stations: Vec::new(),
+            },
+        )
+        .expect("drain assign");
+        assert!(drained_assign.ok);
+        assert!(drained_assign.assigned_stations.is_empty());
+        assert!(drained_assign.visible_stations.is_empty());
+
+        // Assign one station, then drain via UnassignStations -> zero visible stations
+        let assigned = send_control_request(
+            &sock_path,
+            "coord",
+            &ControlRequest::AssignStations {
+                generation: 2,
+                stations: vec!["IU.ANMO".to_string()],
+            },
+        )
+        .expect("assign");
+        assert_eq!(assigned.visible_stations, vec!["IU.ANMO"]);
+
+        let drained_unassign = send_control_request(
+            &sock_path,
+            "coord",
+            &ControlRequest::UnassignStations {
+                generation: 3,
+                stations: vec!["IU.ANMO".to_string()],
+            },
+        )
+        .expect("drain unassign");
+        assert!(drained_unassign.ok);
+        assert!(drained_unassign.assigned_stations.is_empty());
+        assert!(drained_unassign.visible_stations.is_empty());
+
+        let vis = send_control_request(&sock_path, "coord", &ControlRequest::VisibleStations)
+            .expect("visible after drain");
+        assert!(vis.visible_stations.is_empty());
+
+        let _ = send_control_request(&sock_path, "coord", &ControlRequest::Shutdown);
+    });
+
+    while runtime.step_once().expect("step") {}
+    client.join().expect("client");
+    assert!(runtime.assigned_stations().is_some_and(|s| s.is_empty()));
+
+    // Unassigning directly from standalone mode transitions None -> Some(empty), yielding 0 visible stations
+    let ctx2 = PluginContext::load_with_root(root, "drain2").expect("load ctx2");
+    let sock2 = ctx2.socket_path();
+    let mut runtime2 = PluginRuntime::new(ctx2).expect("runtime2");
+    assert!(runtime2.assigned_stations().is_none());
+    runtime2.bind().expect("bind2");
+
+    let client2 = thread::spawn(move || {
+        let resp = send_control_request(
+            &sock2,
+            "coord",
+            &ControlRequest::UnassignStations {
+                generation: 1,
+                stations: vec!["IU.ANMO".to_string()],
+            },
+        )
+        .expect("unassign from standalone");
+        assert!(resp.ok);
+        assert!(resp.assigned_stations.is_empty());
+        assert!(resp.visible_stations.is_empty());
+        let _ = send_control_request(&sock2, "coord", &ControlRequest::Shutdown);
+    });
+
+    while runtime2.step_once().expect("step2") {}
+    client2.join().expect("client2");
+    assert!(runtime2.assigned_stations().is_some_and(|s| s.is_empty()));
+}
+
+#[test]
+fn multi_epoch_stations_are_deduplicated_and_2000_station_reload_scales() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    // Multi-epoch StationXML for IU.ANMO + 2,000 total unique stations across 20 networks.
+    let multi_epoch_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Source>TEST</Source>
+  <Created>2026-01-01T00:00:00Z</Created>
+  <Network code="IU">
+    <Station code="ANMO" startDate="2010-01-01T00:00:00Z" endDate="2020-01-01T00:00:00Z">
+      <Latitude>34.9</Latitude>
+      <Longitude>-106.4</Longitude>
+      <Elevation>1820.0</Elevation>
+    </Station>
+    <Station code="ANMO" startDate="2020-01-01T00:00:00Z">
+      <Latitude>34.9</Latitude>
+      <Longitude>-106.4</Longitude>
+      <Elevation>1820.0</Elevation>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+    fs::write(root.inventory_dir().join("00_multi.xml"), multi_epoch_xml).expect("write multi");
+
+    let mut bulk_xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Source>TEST</Source>
+  <Created>2026-01-01T00:00:00Z</Created>
+"#,
+    );
+    for net_idx in 0..20 {
+        let net_code = if net_idx < 10 {
+            format!("N{net_idx}")
+        } else {
+            format!("M{}", net_idx - 10)
+        };
+        bulk_xml.push_str(&format!("  <Network code=\"{net_code}\">\n"));
+        for sta_idx in 0..100 {
+            bulk_xml.push_str(&format!(
+                "    <Station code=\"S{sta_idx:03}\"><Latitude>10.0</Latitude><Longitude>20.0</Longitude><Elevation>100.0</Elevation></Station>\n"
+            ));
+        }
+        bulk_xml.push_str("  </Network>\n");
+    }
+    bulk_xml.push_str("</FDSNStationXML>\n");
+    fs::write(root.inventory_dir().join("01_bulk.xml"), bulk_xml).expect("write bulk");
+    sync_inventory(&root).expect("sync 2k inventory");
+
+    fs::write(
+        root.profile_path("shared_coastal"),
+        "tags = [\"coastal\"]\n",
+    )
+    .expect("write profile");
+    // Bind 200 stations to the shared profile + IU.ANMO directly
+    fs::write(
+        root.stations_dir().join("IU_ANMO.toml"),
+        "tags = [\"coastal\", \"reference\"]\n",
+    )
+    .expect("write IU_ANMO");
+    for sta_idx in 0..100 {
+        fs::write(
+            root.stations_dir().join(format!("N0_S{sta_idx:03}.toml")),
+            "profiles = [\"shared_coastal\"]\n",
+        )
+        .expect("write N0 binding");
+    }
+
+    let start = std::time::Instant::now();
+    let ctx = PluginContext::load_with_root(root, "scale").expect("load 2k ctx");
+    let load_elapsed = start.elapsed();
+    assert_eq!(ctx.inventory_stats().stations, 2002); // 2000 bulk + 2 IU.ANMO epochs
+    assert!(
+        load_elapsed < std::time::Duration::from_secs(2),
+        "2000-station context load took too long: {load_elapsed:?}"
+    );
+
+    let sock_path = ctx.socket_path();
+    let mut runtime = PluginRuntime::new(ctx).expect("runtime");
+    // Visible stations deduplicate IU.ANMO across its 2 epochs (2001 unique stations total)
+    let initial_visible = runtime.visible_stations();
+    assert_eq!(initial_visible.len(), 2001);
+    assert_eq!(
+        initial_visible
+            .iter()
+            .filter(|s| s.as_str() == "IU.ANMO")
+            .count(),
+        1
+    );
+    runtime.bind().expect("bind");
+
+    let client = thread::spawn(move || {
+        let reload_start = std::time::Instant::now();
+        let reloaded =
+            send_control_request(&sock_path, "cli", &ControlRequest::Reload).expect("reload");
+        assert!(reloaded.ok);
+        assert_eq!(reloaded.visible_stations.len(), 2001);
+        assert!(
+            reload_start.elapsed() < std::time::Duration::from_secs(2),
+            "2000-station reload RPC took too long: {:?}",
+            reload_start.elapsed()
+        );
+
+        let scoped = send_control_request(
+            &sock_path,
+            "cli",
+            &ControlRequest::SetScope {
+                rules: vec!["tag:coastal".to_string()],
+            },
+        )
+        .expect("scope");
+        assert!(scoped.ok);
+        assert_eq!(scoped.visible_stations.len(), 101); // IU.ANMO (deduped) + 100 N0.Sxxx
+
+        let _ = send_control_request(&sock_path, "cli", &ControlRequest::Shutdown);
+    });
+
+    while runtime.step_once().expect("step") {}
+    client.join().expect("client");
 }

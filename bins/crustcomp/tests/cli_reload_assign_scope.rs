@@ -270,7 +270,7 @@ fn cli_assign_unassign_fencing_and_scope_filtering() {
     assert_eq!(assign_json["fencing_generation"], 2);
     assert_eq!(
         assign_json["assigned_stations"],
-        serde_json::json!(["IU.ANMO", "GE.APE"])
+        serde_json::json!(["GE.APE", "IU.ANMO"])
     );
 
     // Reject duplicate and stale generations
@@ -400,4 +400,36 @@ fn cli_assign_unassign_fencing_and_scope_filtering() {
     assert_eq!(alpha["fencing_generation"], 3);
     assert_eq!(alpha["assigned_stations"], serde_json::json!(["GE.APE"]));
     assert_eq!(alpha["visible_stations"], serde_json::json!(["GE.APE"]));
+
+    // Drain remaining station at generation 4 -> zero visible stations (must NOT expose full inventory)
+    let drain_out = run_cli(
+        &root,
+        &[
+            "plugin",
+            "unassign-stations",
+            "alpha",
+            "--generation",
+            "4",
+            "--json",
+            "GE.APE",
+        ],
+    );
+    assert!(
+        drain_out.status.success(),
+        "drain unassign-stations failed: {}",
+        String::from_utf8_lossy(&drain_out.stderr)
+    );
+    let drain_json: Value = serde_json::from_slice(&drain_out.stdout).expect("drain json");
+    assert_eq!(drain_json["fencing_generation"], 4);
+    assert_eq!(drain_json["assigned_stations"], serde_json::json!([]));
+    assert_eq!(drain_json["visible_stations"], serde_json::json!([]));
+
+    let visible_drained = run_cli(&root, &["plugin", "visible-stations", "alpha", "--json"]);
+    assert!(visible_drained.status.success());
+    let visible_drained_json: Value =
+        serde_json::from_slice(&visible_drained.stdout).expect("visible drained json");
+    assert_eq!(
+        visible_drained_json["visible_stations"],
+        serde_json::json!([])
+    );
 }

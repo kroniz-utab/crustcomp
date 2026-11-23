@@ -112,9 +112,22 @@ pub trait ScopeProvider: Send {
 pub struct ScopeFilter;
 
 impl ScopeFilter {
+    /// Parse and validate all raw `Scope` rule strings once for reuse across many stations.
+    pub fn parse_rules(rules: &[String]) -> Result<Vec<ScopeRule>, String> {
+        rules.iter().map(|raw| ScopeRule::parse(raw)).collect()
+    }
+
     /// Evaluate a single rule string against `station`.
     pub fn matches_rule(rule: &str, station: &ScopedStation<'_>) -> Result<bool, String> {
         Ok(ScopeRule::parse(rule)?.matches(station))
+    }
+
+    /// Return `true` if `rules` is empty or at least one pre-parsed rule matches `station`.
+    pub fn matches_parsed(rules: &[ScopeRule], station: &ScopedStation<'_>) -> bool {
+        if rules.is_empty() {
+            return true;
+        }
+        rules.iter().any(|rule| rule.matches(station))
     }
 
     /// Return `true` if `rules` is empty or at least one rule matches `station`.
@@ -136,16 +149,23 @@ impl ScopeProvider for ScopeFilter {
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), text.as_bytes(), b'*', b'?');
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t, '*', '?')
+}
+
+fn glob_match_slice<T: PartialEq + Copy>(p: &[T], t: &[T], star: T, question: T) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == question || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
@@ -158,7 +178,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
 

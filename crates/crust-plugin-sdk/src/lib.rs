@@ -4,7 +4,7 @@
 
 pub mod scope;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::net::UnixListener;
@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crust_config::{CrustRoot, ResolveRequest, ResolvedConfig, StationId, resolve_config};
+use crust_config::{
+    CrustRoot, ResolveRequest, ResolvedConfig, StationId, resolve_config,
+    resolve_station_tags_batch,
+};
 use crust_inventory::{InventoryError, InventoryReader, MmapInventory};
 use crust_ipc::{
     FLAG_ERROR, FLAG_JSON, Frame, Handshake, IpcError, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
@@ -153,7 +156,7 @@ pub struct ControlResponse {
 
 /// Extensibility hooks implemented by individual Plugins (e.g., Issue #7 reload, assignments, scope).
 pub trait PluginHooks: Send {
-    /// Invoked after `PluginContext::reload()` succeeds on a `Reload` RPC.
+    /// Invoked with a candidate [`PluginContext`] during a `Reload` RPC before committing it.
     fn on_reload(&mut self, _ctx: &PluginContext) -> Result<(), String> {
         Ok(())
     }
@@ -214,12 +217,19 @@ pub fn log_structured(level: &str, plugin: &str, msg: &str) {
     let _ = out.flush();
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UniqueStation {
+    id: String,
+    station_id: StationId,
+}
+
 /// Loaded Plugin environment: `$CRUSTCOMP_ROOT`, resolved 6-layer config, and optional `MmapInventory`.
 pub struct PluginContext {
     root: CrustRoot,
     plugin_name: String,
     config: ResolvedConfig,
     inventory: Option<MmapInventory>,
+    unique_stations: Vec<UniqueStation>,
     station_tags: BTreeMap<String, Vec<String>>,
 }
 
@@ -238,24 +248,25 @@ impl PluginContext {
         let plugin_name = plugin_name.into();
         let config = resolve_config(&root, &ResolveRequest::new(&plugin_name))?;
         let inventory = open_optional_inventory(&root)?;
-        let station_tags = collect_station_tags(&root, &plugin_name, inventory.as_ref())?;
+        let unique_stations = collect_unique_stations(inventory.as_ref());
+        let station_tags = collect_station_tags(&root, &plugin_name, &config, &unique_stations)?;
         Ok(Self {
             root,
             plugin_name,
             config,
             inventory,
+            unique_stations,
             station_tags,
         })
     }
 
+    fn candidate_reload(&self) -> Result<Self, PluginSdkError> {
+        Self::load_with_root(self.root.clone(), self.plugin_name.clone())
+    }
+
     /// Re-resolve configuration and remap `var/cache/inventory.rkyv` if present.
     pub fn reload(&mut self) -> Result<(), PluginSdkError> {
-        let config = resolve_config(&self.root, &ResolveRequest::new(&self.plugin_name))?;
-        let inventory = open_optional_inventory(&self.root)?;
-        let station_tags = collect_station_tags(&self.root, &self.plugin_name, inventory.as_ref())?;
-        self.config = config;
-        self.inventory = inventory;
-        self.station_tags = station_tags;
+        *self = self.candidate_reload()?;
         Ok(())
     }
 
@@ -282,8 +293,12 @@ impl PluginContext {
     /// Cached `Station Binding` / `Binding Profile` `tags` for `NET.STA`.
     pub fn cached_station_tags(&self, network: &str, station: &str) -> &[String] {
         let key = format!("{network}.{station}");
+        self.cached_station_tags_by_id(&key)
+    }
+
+    fn cached_station_tags_by_id(&self, id: &str) -> &[String] {
         self.station_tags
-            .get(&key)
+            .get(id)
             .map(Vec::as_slice)
             .unwrap_or_else(|| self.config.tags())
     }
@@ -323,26 +338,41 @@ impl PluginContext {
     }
 }
 
+fn collect_unique_stations(inventory: Option<&MmapInventory>) -> Vec<UniqueStation> {
+    let Some(inv) = inventory else {
+        return Vec::new();
+    };
+    let mut unique = BTreeMap::new();
+    for sta in inv.stations() {
+        let raw_id = format!("{}.{}", sta.network, sta.code);
+        if unique.contains_key(&raw_id) {
+            continue;
+        }
+        if let Ok(station_id) = StationId::parse(&raw_id) {
+            unique.insert(
+                raw_id.clone(),
+                UniqueStation {
+                    id: raw_id,
+                    station_id,
+                },
+            );
+        }
+    }
+    unique.into_values().collect()
+}
+
 fn collect_station_tags(
     root: &CrustRoot,
     plugin_name: &str,
-    inventory: Option<&MmapInventory>,
+    base_config: &ResolvedConfig,
+    unique_stations: &[UniqueStation],
 ) -> Result<BTreeMap<String, Vec<String>>, PluginSdkError> {
-    let mut tags_map = BTreeMap::new();
-    let Some(inv) = inventory else {
-        return Ok(tags_map);
-    };
-    for sta in inv.stations() {
-        let raw_id = format!("{}.{}", sta.network, sta.code);
-        if let Ok(station_id) = StationId::parse(&raw_id) {
-            let resolved = resolve_config(
-                root,
-                &ResolveRequest::new(plugin_name).with_station(Some(station_id)),
-            )?;
-            tags_map.insert(raw_id, resolved.tags().to_vec());
-        }
-    }
-    Ok(tags_map)
+    Ok(resolve_station_tags_batch(
+        root,
+        plugin_name,
+        base_config,
+        unique_stations.iter().map(|entry| &entry.station_id),
+    )?)
 }
 
 fn open_optional_inventory(root: &CrustRoot) -> Result<Option<MmapInventory>, PluginSdkError> {
@@ -358,12 +388,15 @@ pub struct PluginRuntime {
     ctx: PluginContext,
     hooks: Box<dyn PluginHooks>,
     scope_provider: Box<dyn ScopeProvider>,
+    use_builtin_scope_filter: bool,
     socket_path: PathBuf,
     listener: Option<UnixListener>,
     started_at: Instant,
-    assigned_stations: Vec<String>,
+    assigned_stations: Option<BTreeSet<String>>,
     fencing_generation: u64,
     scope_rules: Vec<String>,
+    parsed_scope_rules: Vec<ScopeRule>,
+    cached_visible_stations: Vec<String>,
     shutdown: AtomicBool,
 }
 
@@ -379,29 +412,36 @@ impl PluginRuntime {
         hooks: Box<dyn PluginHooks>,
     ) -> Result<Self, PluginSdkError> {
         let socket_path = ctx.socket_path();
-        Ok(Self {
+        let mut runtime = Self {
             ctx,
             hooks,
             scope_provider: Box::new(ScopeFilter),
+            use_builtin_scope_filter: true,
             socket_path,
             listener: None,
             started_at: Instant::now(),
-            assigned_stations: Vec::new(),
+            assigned_stations: None,
             fencing_generation: 0,
             scope_rules: Vec::new(),
+            parsed_scope_rules: Vec::new(),
+            cached_visible_stations: Vec::new(),
             shutdown: AtomicBool::new(false),
-        })
+        };
+        runtime.recompute_visible_stations();
+        Ok(runtime)
     }
 
     /// Attach a custom [`ScopeProvider`] implementation (replacing the built-in [`ScopeFilter`]).
     pub fn with_scope_provider(mut self, provider: Box<dyn ScopeProvider>) -> Self {
-        self.scope_provider = provider;
+        self.set_scope_provider(provider);
         self
     }
 
     /// Replace the active [`ScopeProvider`] implementation.
     pub fn set_scope_provider(&mut self, provider: Box<dyn ScopeProvider>) {
         self.scope_provider = provider;
+        self.use_builtin_scope_filter = false;
+        self.recompute_visible_stations();
     }
 
     /// Borrow the loaded [`PluginContext`].
@@ -409,9 +449,9 @@ impl PluginRuntime {
         &self.ctx
     }
 
-    /// Currently assigned stations (when managed by an Orchestrator).
-    pub fn assigned_stations(&self) -> &[String] {
-        &self.assigned_stations
+    /// Currently assigned stations when managed by an Orchestrator (`None` in standalone mode).
+    pub fn assigned_stations(&self) -> Option<&BTreeSet<String>> {
+        self.assigned_stations.as_ref()
     }
 
     /// Current monotonic fencing generation.
@@ -424,36 +464,53 @@ impl PluginRuntime {
         &self.scope_rules
     }
 
-    /// Compute visible `NET.STA` identifiers by intersecting `Inventory` stations with active
-    /// `Scope` rules and active `assigned_stations` (when non-empty).
+    /// Return cached visible `NET.STA` identifiers computed from `Inventory`, active `Scope`
+    /// rules, and active Orchestrator `assigned_stations`.
     pub fn visible_stations(&self) -> Vec<String> {
-        let Some(inv) = self.ctx.inventory() else {
+        self.cached_visible_stations.clone()
+    }
+
+    fn recompute_visible_stations(&mut self) {
+        self.cached_visible_stations = self.compute_visible_stations();
+    }
+
+    fn compute_visible_stations(&self) -> Vec<String> {
+        if self.ctx.unique_stations.is_empty() {
             return Vec::new();
-        };
-        inv.stations()
-            .into_iter()
-            .filter_map(|sta| {
-                let id = format!("{}.{}", sta.network, sta.code);
-                if !self.assigned_stations.is_empty() && !self.assigned_stations.contains(&id) {
-                    return None;
-                }
-                let tags = self.ctx.cached_station_tags(sta.network, sta.code);
-                let scoped = ScopedStation {
-                    network: sta.network,
-                    station: sta.code,
-                    tags,
-                };
-                if self.scope_provider.allows(&self.scope_rules, &scoped)
-                    && self
-                        .hooks
-                        .allows_station(&self.scope_rules, sta.network, sta.code, tags)
-                {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect()
+        }
+        if matches!(&self.assigned_stations, Some(set) if set.is_empty()) {
+            return Vec::new();
+        }
+
+        let mut visible = Vec::new();
+        for entry in &self.ctx.unique_stations {
+            if let Some(assigned) = &self.assigned_stations
+                && !assigned.contains(&entry.id)
+            {
+                continue;
+            }
+            let network = entry.station_id.network();
+            let station = entry.station_id.station();
+            let tags = self.ctx.cached_station_tags_by_id(&entry.id);
+            let scoped = ScopedStation {
+                network,
+                station,
+                tags,
+            };
+            let scope_ok = if self.use_builtin_scope_filter {
+                ScopeFilter::matches_parsed(&self.parsed_scope_rules, &scoped)
+            } else {
+                self.scope_provider.allows(&self.scope_rules, &scoped)
+            };
+            if scope_ok
+                && self
+                    .hooks
+                    .allows_station(&self.scope_rules, network, station, tags)
+            {
+                visible.push(entry.id.clone());
+            }
+        }
+        visible
     }
 
     /// Bind `var/run/<plugin>.sock` (cleaning up any stale socket file first).
@@ -601,9 +658,11 @@ impl PluginRuntime {
             | ControlRequest::Status
             | ControlRequest::InventoryStats
             | ControlRequest::VisibleStations => self.build_response(true, "healthy", None),
-            ControlRequest::Reload => match self.ctx.reload() {
-                Ok(()) => match self.hooks.on_reload(&self.ctx) {
+            ControlRequest::Reload => match self.ctx.candidate_reload() {
+                Ok(candidate) => match self.hooks.on_reload(&candidate) {
                     Ok(()) => {
+                        self.ctx = candidate;
+                        self.recompute_visible_stations();
                         log_structured(
                             "INFO",
                             self.ctx.plugin_name(),
@@ -630,13 +689,15 @@ impl PluginRuntime {
                     );
                 }
                 let validated = match validate_and_dedup_stations(&stations) {
-                    Ok(list) => list,
+                    Ok(set) => set,
                     Err(msg) => return self.build_response(false, "invalid_station", Some(msg)),
                 };
-                match self.hooks.on_assign_stations(generation, &validated) {
+                let hook_stations: Vec<String> = validated.iter().cloned().collect();
+                match self.hooks.on_assign_stations(generation, &hook_stations) {
                     Ok(()) => {
                         self.fencing_generation = generation;
-                        self.assigned_stations = validated;
+                        self.assigned_stations = Some(validated);
+                        self.recompute_visible_stations();
                         self.build_response(true, "assigned", None)
                     }
                     Err(msg) => self.build_response(false, "assign_failed", Some(msg)),
@@ -657,25 +718,40 @@ impl PluginRuntime {
                     );
                 }
                 let to_remove = match validate_and_dedup_stations(&stations) {
-                    Ok(list) => list,
+                    Ok(set) => set,
                     Err(msg) => return self.build_response(false, "invalid_station", Some(msg)),
                 };
-                match self.hooks.on_unassign_stations(generation, &to_remove) {
+                let hook_stations: Vec<String> = to_remove.iter().cloned().collect();
+                match self.hooks.on_unassign_stations(generation, &hook_stations) {
                     Ok(()) => {
                         self.fencing_generation = generation;
-                        self.assigned_stations.retain(|s| !to_remove.contains(s));
+                        let assigned = self.assigned_stations.get_or_insert_with(BTreeSet::new);
+                        for station in &to_remove {
+                            assigned.remove(station);
+                        }
+                        self.recompute_visible_stations();
                         self.build_response(true, "unassigned", None)
                     }
                     Err(msg) => self.build_response(false, "unassign_failed", Some(msg)),
                 }
             }
             ControlRequest::SetScope { rules } => {
-                if let Err(msg) = self.scope_provider.validate_rules(&rules) {
-                    return self.build_response(false, "scope_failed", Some(msg));
-                }
+                let parsed_rules = if self.use_builtin_scope_filter {
+                    match ScopeFilter::parse_rules(&rules) {
+                        Ok(parsed) => parsed,
+                        Err(msg) => return self.build_response(false, "scope_failed", Some(msg)),
+                    }
+                } else {
+                    if let Err(msg) = self.scope_provider.validate_rules(&rules) {
+                        return self.build_response(false, "scope_failed", Some(msg));
+                    }
+                    Vec::new()
+                };
                 match self.hooks.on_scope_filter(&rules) {
                     Ok(()) => {
                         self.scope_rules = rules;
+                        self.parsed_scope_rules = parsed_rules;
+                        self.recompute_visible_stations();
                         self.build_response(true, "scoped", None)
                     }
                     Err(msg) => self.build_response(false, "scope_failed", Some(msg)),
@@ -696,10 +772,14 @@ impl PluginRuntime {
             pid: std::process::id(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             inventory: self.ctx.inventory_stats(),
-            assigned_stations: self.assigned_stations.clone(),
+            assigned_stations: self
+                .assigned_stations
+                .as_ref()
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default(),
             fencing_generation: self.fencing_generation,
             scope_rules: self.scope_rules.clone(),
-            visible_stations: self.visible_stations(),
+            visible_stations: self.cached_visible_stations.clone(),
             message,
         }
     }
@@ -712,15 +792,11 @@ impl PluginRuntime {
     }
 }
 
-fn validate_and_dedup_stations(stations: &[String]) -> Result<Vec<String>, String> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::with_capacity(stations.len());
+fn validate_and_dedup_stations(stations: &[String]) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
     for raw in stations {
         let parsed = StationId::parse(raw).map_err(|e| e.to_string())?;
-        let canonical = parsed.to_string();
-        if seen.insert(canonical.clone()) {
-            out.push(canonical);
-        }
+        out.insert(parsed.to_string());
     }
     Ok(out)
 }
