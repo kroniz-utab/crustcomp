@@ -9,10 +9,9 @@ Reference oracle (kept untouched): `/home/utabdev/seis-project/seiscomp`
 - Domain Glossary: [GLOSSARY.md](file:///home/utabdev/seis-project/crustcomp/GLOSSARY.md)
 - Accepted ADRs: `docs/adr/0001` through `docs/adr/0009`
 - Core Roadmap: [PLAN.md](file:///home/utabdev/seis-project/crustcomp/docs/PLAN.md)
-- Parked SeedCrust Notes: [SEEDCRUST_NOTES.md](file:///home/utabdev/seis-project/crustcomp/docs/SEEDCRUST_NOTES.md)
+- SeedCrust Handoff (external repo): [seedcrust/HANDOFF.md](file:///home/utabdev/seis-project/seedcrust/HANDOFF.md)
 - Research Notes:
   - [seiscomp-architecture.md](file:///home/utabdev/seis-project/crustcomp/docs/research/seiscomp-architecture.md)
-  - [seedlink-protocol-and-mseed.md](file:///home/utabdev/seis-project/crustcomp/docs/research/seedlink-protocol-and-mseed.md)
   - [modular-plugin-ipc.md](file:///home/utabdev/seis-project/crustcomp/docs/research/modular-plugin-ipc.md)
 
 ## Core Waves & Unit Claim Table

@@ -17,8 +17,7 @@ crustcomp/
 ├── GLOSSARY.md                      # Canonical CrustComP domain vocabulary
 ├── docs/
 │   ├── PLAN.md                      # This core roadmap
-│   ├── SEEDCRUST_NOTES.md           # Parked design frontier for the separate seedcrust repo
-│   ├── adr/                         # Accepted Architectural Decision Records (0001-0008)
+│   ├── adr/                         # Accepted Architectural Decision Records (0001-0009)
 │   ├── agents/                      # Issue tracker, triage labels, domain doc rules
 │   └── research/                    # Primary-source SeisComP, SeedLink, & IPC notes
 ├── rust/                            # rust-anything tracking artifacts (MAP.md, DECISIONS.md)
@@ -92,7 +91,7 @@ All development happens on the `development` branch, promoting to `nightly` (bet
 
 ## 5. Subsequent Separate Plugin Repositories (After Core Complete)
 
-1. **`seedcrust`** — SeedLink v3.1 & v4.0 acquisition server (see [SEEDCRUST_NOTES.md](file:///home/utabdev/seis-project/crustcomp/docs/SEEDCRUST_NOTES.md)).
+1. **`seedcrust`** — SeedLink v3.1 & v4.0 acquisition server (moved to [seedcrust/HANDOFF.md](file:///home/utabdev/seis-project/seedcrust/HANDOFF.md)).
 2. **`crustarc`** — SDS/BUD waveform archiver (replaces `slarchive`).
 3. **`crust-watcher`** — Real-time latency & QC monitor (replaces `slmon`).
 4. **`crust-bus`** — Optional pub-sub messaging broker & SQLite/Postgres event store (replaces `scmaster`).
