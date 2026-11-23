@@ -3,8 +3,10 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::WebPkiClientVerifier;
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
@@ -13,6 +15,9 @@ use serde::de::DeserializeOwned;
 
 use crate::error::IpcError;
 use crate::protocol::{FLAG_JSON, Frame, Handshake};
+
+/// Default read and write timeout applied to Unix Domain Sockets prior to IPC handshake.
+pub const DEFAULT_UDS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Transport-agnostic framed IPC connection over any `std::io::{Read, Write}` stream
 /// (such as `UnixStream` or `rustls::StreamOwned<..., TcpStream>`).
@@ -78,25 +83,109 @@ impl<S: Read + Write> FrameConn<S> {
     }
 }
 
-/// Connect to a Unix Domain Socket and complete the versioned IPC handshake.
+fn configure_uds_timeouts(stream: &UnixStream, timeout: Duration) -> Result<(), IpcError> {
+    if timeout.is_zero() {
+        return Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "UDS timeout must be non-zero",
+        )));
+    }
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(())
+}
+
+/// Connect to a Unix Domain Socket and complete the versioned IPC handshake
+/// using [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] for pre-handshake I/O.
 pub fn connect_uds(
     path: &Path,
     local: &Handshake,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
+    connect_uds_with_timeout(path, local, DEFAULT_UDS_HANDSHAKE_TIMEOUT)
+}
+
+/// Connect to a Unix Domain Socket with explicit read and write timeouts
+/// configured before exchanging the versioned IPC handshake.
+pub fn connect_uds_with_timeout(
+    path: &Path,
+    local: &Handshake,
+    timeout: Duration,
+) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
     let stream = UnixStream::connect(path)?;
+    configure_uds_timeouts(&stream, timeout)?;
     let mut conn = FrameConn::new(stream);
     let peer = conn.exchange_handshake(local)?;
     Ok((conn, peer))
 }
 
-/// Accept a Unix Domain Socket connection and complete the versioned IPC handshake.
+/// Accept a Unix Domain Socket connection and complete the versioned IPC handshake,
+/// configuring [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] when read/write timeouts are unset.
 pub fn accept_uds(
     stream: UnixStream,
     local: &Handshake,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
+    stream.set_nonblocking(false)?;
+    if stream.read_timeout()?.is_none() {
+        stream.set_read_timeout(Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT))?;
+    }
+    if stream.write_timeout()?.is_none() {
+        stream.set_write_timeout(Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT))?;
+    }
     let mut conn = FrameConn::new(stream);
     let peer = conn.exchange_handshake(local)?;
     Ok((conn, peer))
+}
+
+/// Accept a Unix Domain Socket connection with explicit read and write timeouts
+/// configured before exchanging the versioned IPC handshake.
+pub fn accept_uds_with_timeout(
+    stream: UnixStream,
+    local: &Handshake,
+    timeout: Duration,
+) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
+    configure_uds_timeouts(&stream, timeout)?;
+    let mut conn = FrameConn::new(stream);
+    let peer = conn.exchange_handshake(local)?;
+    Ok((conn, peer))
+}
+
+fn parse_certs_pem(cert_pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, IpcError> {
+    let mut cert_reader = BufReader::new(cert_pem);
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
+            IpcError::TlsConfig(format!("failed to parse {label} certificate PEM: {err}"))
+        })?;
+    if certs.is_empty() {
+        return Err(IpcError::TlsConfig(format!(
+            "{label} certificate PEM contained no certificates"
+        )));
+    }
+    Ok(certs)
+}
+
+fn parse_private_key_pem(key_pem: &[u8], label: &str) -> Result<PrivateKeyDer<'static>, IpcError> {
+    let mut key_reader = BufReader::new(key_pem);
+    rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|err| {
+            IpcError::TlsConfig(format!("failed to parse {label} private key PEM: {err}"))
+        })?
+        .ok_or_else(|| {
+            IpcError::TlsConfig(format!("{label} private key PEM contained no private key"))
+        })
+}
+
+fn build_root_store_from_pem(ca_pem: &[u8], label: &str) -> Result<RootCertStore, IpcError> {
+    let certs = parse_certs_pem(ca_pem, label)?;
+    let mut roots = RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(IpcError::TlsConfig(format!(
+            "no valid {label} certificates found in PEM"
+        )));
+    }
+    Ok(roots)
 }
 
 /// Build a `rustls::ServerConfig` from PEM-encoded certificate chain and private key bytes.
@@ -104,26 +193,8 @@ pub fn tls_server_config_from_pem(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<Arc<ServerConfig>, IpcError> {
-    let mut cert_reader = BufReader::new(cert_pem);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| {
-            IpcError::TlsConfig(format!("failed to parse server certificate PEM: {err}"))
-        })?;
-    if certs.is_empty() {
-        return Err(IpcError::TlsConfig(
-            "server certificate PEM contained no certificates".to_string(),
-        ));
-    }
-
-    let mut key_reader = BufReader::new(key_pem);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|err| {
-            IpcError::TlsConfig(format!("failed to parse server private key PEM: {err}"))
-        })?
-        .ok_or_else(|| {
-            IpcError::TlsConfig("server private key PEM contained no private key".to_string())
-        })?;
+    let certs = parse_certs_pem(cert_pem, "server")?;
+    let key = parse_private_key_pem(key_pem, "server")?;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
@@ -136,25 +207,37 @@ pub fn tls_server_config_from_pem(
     Ok(Arc::new(config))
 }
 
+/// Build a mutual-TLS `rustls::ServerConfig` that verifies client certificates against `client_ca_pem`.
+pub fn tls_server_config_mtls(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: &[u8],
+) -> Result<Arc<ServerConfig>, IpcError> {
+    let certs = parse_certs_pem(cert_pem, "server")?;
+    let key = parse_private_key_pem(key_pem, "server")?;
+    let client_roots = build_root_store_from_pem(client_ca_pem, "client CA")?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
+            .build()
+            .map_err(|err| {
+                IpcError::TlsConfig(format!("failed to build mTLS client verifier: {err}"))
+            })?;
+
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| IpcError::TlsConfig(err.to_string()))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|err| IpcError::TlsConfig(err.to_string()))?;
+
+    Ok(Arc::new(config))
+}
+
 /// Build a `rustls::ClientConfig` trusting the given PEM-encoded CA/self-signed certificate(s).
 pub fn tls_client_config_from_ca_pem(ca_pem: &[u8]) -> Result<Arc<ClientConfig>, IpcError> {
-    let mut reader = BufReader::new(ca_pem);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| IpcError::TlsConfig(format!("failed to parse CA certificate PEM: {err}")))?;
-    if certs.is_empty() {
-        return Err(IpcError::TlsConfig(
-            "CA certificate PEM contained no certificates".to_string(),
-        ));
-    }
-
-    let mut roots = RootCertStore::empty();
-    let (added, _) = roots.add_parsable_certificates(certs);
-    if added == 0 {
-        return Err(IpcError::TlsConfig(
-            "no valid CA certificates found in PEM".to_string(),
-        ));
-    }
+    let roots = build_root_store_from_pem(ca_pem, "CA")?;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
@@ -162,6 +245,28 @@ pub fn tls_client_config_from_ca_pem(ca_pem: &[u8]) -> Result<Arc<ClientConfig>,
         .map_err(|err| IpcError::TlsConfig(err.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+
+    Ok(Arc::new(config))
+}
+
+/// Build a mutual-TLS `rustls::ClientConfig` verifying the server against `ca_pem` and
+/// authenticating the client with `client_cert_pem` / `client_key_pem`.
+pub fn tls_client_config_mtls(
+    ca_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+) -> Result<Arc<ClientConfig>, IpcError> {
+    let roots = build_root_store_from_pem(ca_pem, "CA")?;
+    let client_certs = parse_certs_pem(client_cert_pem, "client")?;
+    let client_key = parse_private_key_pem(client_key_pem, "client")?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| IpcError::TlsConfig(err.to_string()))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, client_key)
+        .map_err(|err| IpcError::TlsConfig(err.to_string()))?;
 
     Ok(Arc::new(config))
 }

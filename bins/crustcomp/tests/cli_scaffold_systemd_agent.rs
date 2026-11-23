@@ -324,7 +324,52 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     let unit_file = fs::read_to_string(out_dir.join("crustcompd.service"))
         .expect("read generated crustcompd.service");
     assert!(unit_file.contains("WantedBy=default.target"));
-    assert!(unit_file.contains(&format!("CRUSTCOMP_ROOT={}", root.display())));
+    assert!(unit_file.contains(&format!(
+        "Environment=\"CRUSTCOMP_ROOT={}\"",
+        root.display()
+    )));
+}
+
+#[test]
+fn systemd_generate_quotes_env_and_escapes_percent_in_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("my root 100%data");
+    let bin_dir = tmp.path().join("bin dir 100%");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin_dir");
+    let copied_bin = bin_dir.join("crustcomp");
+    fs::copy(crustcomp_bin(), &copied_bin).expect("copy crustcomp binary");
+
+    let out = Command::new(&copied_bin)
+        .arg("--root")
+        .arg(&root)
+        .args(["systemd", "generate"])
+        .output()
+        .expect("run copied crustcomp systemd generate");
+    assert!(
+        out.status.success(),
+        "systemd generate failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let unit = String::from_utf8_lossy(&out.stdout);
+    let expected_root = root.to_string_lossy().replace('%', "%%");
+    let expected_bin = copied_bin.to_string_lossy().replace('%', "%%");
+    assert!(
+        unit.contains(&format!("Environment=\"CRUSTCOMP_ROOT={expected_root}\"")),
+        "unexpected unit:\n{unit}"
+    );
+    assert!(
+        unit.contains(&format!("ExecStart=\"{expected_bin}\" start --foreground")),
+        "unexpected unit:\n{unit}"
+    );
+    assert!(
+        unit.contains(&format!("ExecReload=\"{expected_bin}\" reload")),
+        "unexpected unit:\n{unit}"
+    );
+    assert!(
+        unit.contains(&format!("ExecStop=\"{expected_bin}\" stop")),
+        "unexpected unit:\n{unit}"
+    );
 }
 
 #[test]

@@ -842,3 +842,155 @@ fn git_marketplace_add_update_and_selective_install() {
     assert!(root.join("plugins/crustarc/plugin.toml").is_file());
     assert!(!root.join("plugins/seedcrust").exists());
 }
+
+#[test]
+fn local_tarball_paths_with_at_sign_install_and_upgrade() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+
+    let secret_key = [55_u8; 32];
+    let at_dir = temp.path().join("builds@host");
+    fs::create_dir_all(&at_dir).expect("create dir with @");
+
+    let v1_manifest = default_manifest("seedcrust", "0.1.0");
+    let (_, v1_arc) =
+        build_signed_plugin_archive(&v1_manifest, None, b"#!/bin/sh\necho v1-at\n", &secret_key);
+    let v1_path = at_dir.join("seedcrust@0.1.0.tar.zst");
+    fs::write(&v1_path, &v1_arc.bytes).expect("write v1");
+
+    let install_out = run_cli(
+        &root,
+        &["plugin", "install", v1_path.to_str().expect("utf8 path")],
+    );
+    assert!(
+        install_out.status.success(),
+        "install tarball with @ failed: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    assert_eq!(
+        fs::read(root.join("plugins/seedcrust/seedcrust")).expect("read v1"),
+        b"#!/bin/sh\necho v1-at\n"
+    );
+
+    let v2_manifest = default_manifest("seedcrust", "0.2.0");
+    let (_, v2_arc) =
+        build_signed_plugin_archive(&v2_manifest, None, b"#!/bin/sh\necho v2-at\n", &secret_key);
+    let v2_path = at_dir.join("seedcrust@0.2.0.tar.zst");
+    fs::write(&v2_path, &v2_arc.bytes).expect("write v2");
+
+    let upgrade_out = run_cli(
+        &root,
+        &["plugin", "upgrade", v2_path.to_str().expect("utf8 path")],
+    );
+    assert!(
+        upgrade_out.status.success(),
+        "upgrade tarball with @ failed: {}",
+        String::from_utf8_lossy(&upgrade_out.stderr)
+    );
+    assert_eq!(
+        fs::read(root.join("plugins/seedcrust/seedcrust")).expect("read v2"),
+        b"#!/bin/sh\necho v2-at\n"
+    );
+}
+
+#[test]
+fn cli_rejects_git_flag_injection_and_remote_file_archive_urls() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+
+    let pwn_marker = temp.path().join("pwned");
+    let evil_git = format!("git+--upload-pack=touch {}", pwn_marker.display());
+    let add_evil = run_cli(&root, &["marketplace", "add", "evil", &evil_git]);
+    assert!(
+        !add_evil.status.success(),
+        "expected git flag injection URL to be rejected"
+    );
+    assert!(
+        !pwn_marker.exists(),
+        "flag-injected git command must never execute"
+    );
+
+    // HTTP marketplace attempting to read a local file:// archive URL
+    let secret_file = temp.path().join("secret.tar.zst");
+    let secret_key = [61_u8; 32];
+    let manifest = default_manifest("seedcrust", "0.1.0");
+    let (pub_hex, arc) = build_signed_plugin_archive(&manifest, None, b"secret", &secret_key);
+    fs::write(&secret_file, &arc.bytes).expect("write secret file");
+
+    let catalog = MarketplaceCatalog {
+        marketplace: MarketplaceMeta {
+            name: "remote".to_string(),
+            description: None,
+            public_key: Some(pub_hex.clone()),
+        },
+        plugins: vec![CatalogPluginEntry::from_manifest(
+            &manifest,
+            format!("file://{}", secret_file.display()),
+            arc.sha256.clone(),
+            Some(arc.signature_hex.clone()),
+        )],
+        bundles: BTreeMap::new(),
+    };
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/marketplace.toml".to_string(),
+        catalog.to_toml_string().expect("toml").into_bytes(),
+    );
+    let server = LoopbackHttpServer::start(routes);
+
+    let add_http = run_cli(&root, &["marketplace", "add", "remote", &server.base_url()]);
+    assert!(add_http.status.success());
+
+    let install_file_url = run_cli(&root, &["plugin", "install", "seedcrust@remote"]);
+    assert!(
+        !install_file_url.status.success(),
+        "expected file:// archive pointer on HTTP marketplace to be rejected"
+    );
+    assert!(!root.join("plugins/seedcrust").exists());
+
+    // Directory marketplace with a symlink escaping the marketplace root
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir_mkt = temp.path().join("symlink-mkt");
+        fs::create_dir_all(dir_mkt.join("archives")).expect("archives dir");
+        symlink(&secret_file, dir_mkt.join("archives").join(&arc.filename))
+            .expect("create escaping symlink");
+        let dir_catalog = MarketplaceCatalog {
+            marketplace: MarketplaceMeta {
+                name: "symmkt".to_string(),
+                description: None,
+                public_key: Some(pub_hex),
+            },
+            plugins: vec![CatalogPluginEntry::from_manifest(
+                &manifest,
+                format!("archives/{}", arc.filename),
+                arc.sha256,
+                Some(arc.signature_hex),
+            )],
+            bundles: BTreeMap::new(),
+        };
+        write_catalog_to_dir(&dir_mkt, &dir_catalog);
+
+        let add_sym = run_cli(
+            &root,
+            &[
+                "marketplace",
+                "add",
+                "symmkt",
+                dir_mkt.to_str().expect("utf8"),
+            ],
+        );
+        assert!(add_sym.status.success());
+
+        let install_sym = run_cli(&root, &["plugin", "install", "seedcrust@symmkt"]);
+        assert!(
+            !install_sym.status.success(),
+            "expected symlink escape inside Directory marketplace to be rejected"
+        );
+        assert!(!root.join("plugins/seedcrust").exists());
+    }
+}

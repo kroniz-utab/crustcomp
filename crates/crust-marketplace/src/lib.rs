@@ -8,8 +8,9 @@ mod source;
 mod store;
 
 pub use archive::{
-    PluginArchiveInput, build_plugin_archive_bytes, extract_plugin_archive, sha256_hex,
-    sign_ed25519_hex, verify_ed25519_hex,
+    MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_EXTRACTED_BYTES, PluginArchiveInput,
+    build_plugin_archive_bytes, extract_plugin_archive, extract_plugin_archive_with_limits,
+    sha256_hex, sign_ed25519_hex, verify_ed25519_hex,
 };
 pub use error::MarketplaceError;
 pub use gate::{

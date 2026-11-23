@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use quick_xml::XmlVersion;
-use quick_xml::events::BytesStart;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesRef, BytesStart};
 
 use crate::error::InventoryError;
 
@@ -61,4 +62,39 @@ pub(crate) fn parse_f64(
             path: path.to_path_buf(),
             reason: format!("invalid float in <{field}> ('{text}'): {err}"),
         })
+}
+
+/// Decode an XML general or character reference (`&amp;`, `&apos;`, `&#252;`, `&#xFC;`, etc.).
+pub(crate) fn decode_general_ref(
+    entity: &BytesRef<'_>,
+    format: &'static str,
+    path: &Path,
+    out: &mut String,
+) -> Result<(), InventoryError> {
+    if let Some(ch) = entity
+        .resolve_char_ref()
+        .map_err(|err| InventoryError::Parse {
+            format,
+            path: path.to_path_buf(),
+            reason: format!(
+                "invalid XML character reference '&{};': {err}",
+                entity.as_ref()
+            ),
+        })?
+    {
+        out.push(ch);
+        return Ok(());
+    }
+
+    let name = entity.xml10_content();
+    if let Some(resolved) = resolve_predefined_entity(&name) {
+        out.push_str(resolved);
+        return Ok(());
+    }
+
+    Err(InventoryError::Parse {
+        format,
+        path: path.to_path_buf(),
+        reason: format!("unrecognized XML entity '&{name};'"),
+    })
 }
