@@ -296,6 +296,7 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     let unit = String::from_utf8_lossy(&stdout_res.stdout);
     assert!(unit.contains("[Unit]"));
     assert!(unit.contains("[Service]"));
+    assert!(unit.contains("UMask=0077"));
     assert!(unit.contains("[Install]"));
     assert!(unit.contains(&format!("CRUSTCOMP_ROOT={}", root.display())));
     assert!(unit.contains("ExecStart="));
@@ -323,11 +324,22 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     );
     let unit_file = fs::read_to_string(out_dir.join("crustcompd.service"))
         .expect("read generated crustcompd.service");
+    assert!(unit_file.contains("UMask=0077"));
     assert!(unit_file.contains("WantedBy=default.target"));
     assert!(unit_file.contains(&format!(
         "Environment=\"CRUSTCOMP_ROOT={}\"",
         root.display()
     )));
+
+    // Control characters (\n, \r) in CRUSTCOMP_ROOT must be rejected to block unit injection
+    for bad_suffix in ["bad\nExecStartPre=/bin/evil", "bad\rExecStartPre=/bin/evil"] {
+        let bad_root = tmp.path().join(bad_suffix);
+        let bad_res = run_cli(Some(&bad_root), &["systemd", "generate"]);
+        assert!(
+            !bad_res.status.success(),
+            "systemd generate must reject control char root {bad_suffix:?}"
+        );
+    }
 }
 
 #[test]

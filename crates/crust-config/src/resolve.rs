@@ -118,24 +118,7 @@ pub fn resolve_config(
                 extract_binding_layer(station_raw, &req.plugin, &station_path)?;
 
             for profile_name in profile_names {
-                validate_segment("profile", &profile_name)?;
-                let profile_path = root.profile_path(&profile_name);
-                let Some(profile_raw) = read_optional_table(&profile_path)? else {
-                    return Err(ConfigError::MissingProfile {
-                        profile: profile_name,
-                        path: profile_path,
-                    });
-                };
-                let (nested_profiles, profile_layer) =
-                    extract_binding_layer(profile_raw, &req.plugin, &profile_path)?;
-                if !nested_profiles.is_empty() {
-                    return Err(ConfigError::InvalidBindingField {
-                        path: profile_path,
-                        field: "profiles",
-                        reason: "nested 'profiles' inside a Binding Profile are not supported"
-                            .to_string(),
-                    });
-                }
+                let profile_layer = load_profile_layer(root, &profile_name, &req.plugin)?;
                 deep_merge(&mut merged, profile_layer);
             }
 
@@ -198,24 +181,7 @@ pub fn resolve_station_tags_batch<'a>(
                 continue;
             }
 
-            validate_segment("profile", &profile_name)?;
-            let profile_path = root.profile_path(&profile_name);
-            let Some(profile_raw) = read_optional_table(&profile_path)? else {
-                return Err(ConfigError::MissingProfile {
-                    profile: profile_name,
-                    path: profile_path,
-                });
-            };
-            let (nested_profiles, profile_layer) =
-                extract_binding_layer(profile_raw, plugin, &profile_path)?;
-            if !nested_profiles.is_empty() {
-                return Err(ConfigError::InvalidBindingField {
-                    path: profile_path,
-                    field: "profiles",
-                    reason: "nested 'profiles' inside a Binding Profile are not supported"
-                        .to_string(),
-                });
-            }
+            let profile_layer = load_profile_layer(root, &profile_name, plugin)?;
 
             let profile_tags = profile_layer
                 .contains_key("tags")
@@ -235,6 +201,31 @@ pub fn resolve_station_tags_batch<'a>(
     }
 
     Ok(tags_map)
+}
+
+fn load_profile_layer(
+    root: &CrustRoot,
+    profile_name: &str,
+    plugin: &str,
+) -> Result<toml::Table, ConfigError> {
+    validate_segment("profile", profile_name)?;
+    let profile_path = root.profile_path(profile_name);
+    let Some(profile_raw) = read_optional_table(&profile_path)? else {
+        return Err(ConfigError::MissingProfile {
+            profile: profile_name.to_string(),
+            path: profile_path,
+        });
+    };
+    let (nested_profiles, profile_layer) =
+        extract_binding_layer(profile_raw, plugin, &profile_path)?;
+    if !nested_profiles.is_empty() {
+        return Err(ConfigError::InvalidBindingField {
+            path: profile_path,
+            field: "profiles",
+            reason: "nested 'profiles' inside a Binding Profile are not supported".to_string(),
+        });
+    }
+    Ok(profile_layer)
 }
 
 fn list_station_binding_files(dir: &Path) -> Result<HashSet<OsString>, ConfigError> {

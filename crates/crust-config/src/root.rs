@@ -247,7 +247,16 @@ pub struct InitReport {
 pub fn init_root(root: &CrustRoot) -> Result<InitReport, ConfigError> {
     for rel in ROOT_SUBDIRS {
         let dir = root.path().join(rel);
-        fs::create_dir_all(&dir).map_err(|source| ConfigError::Io { path: dir, source })?;
+        fs::create_dir_all(&dir).map_err(|source| ConfigError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        if *rel == "var/run" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|source| ConfigError::Io { path: dir, source })?;
+        }
     }
 
     let global_path = root.global_config_path();
@@ -348,5 +357,22 @@ mod tests {
         assert!(StationId::parse("IUANMO").is_err());
         assert!(StationId::parse("IU.ANMO.00").is_err());
         assert!(StationId::parse("../IU.ANMO").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_root_sets_var_run_permissions_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        init_root(&root).expect("init_root");
+
+        let mode = fs::metadata(root.var_run_dir())
+            .expect("stat var/run")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "var/run must be 0o700, got {mode:o}");
     }
 }

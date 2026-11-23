@@ -316,31 +316,31 @@ impl ShmRingReader {
         })
     }
 
-    fn recover_overrun(head_atomic: &AtomicU64, cap: u64, next_seq: &mut u64) -> ReadOutcome {
-        let seq = *next_seq;
+    fn recover_overrun(&mut self) -> Result<ReadOutcome, IpcError> {
+        let head_atomic = atomic_u64_ref(&self.mmap, HEADER_WRITE_SEQ_OFFSET, &self.path)?;
+        let seq = self.next_seq;
+        let cap = u64::from(self.slot_count);
         let new_head = head_atomic.load(Ordering::Acquire);
         let new_next = new_head.saturating_sub(cap).max(seq.saturating_add(1));
         let missed = new_next.saturating_sub(seq);
-        *next_seq = new_next;
-        ReadOutcome::OverrunGap { missed }
+        self.next_seq = new_next;
+        Ok(ReadOutcome::OverrunGap { missed })
     }
 
     fn recover_or_corrupt(
-        head_atomic: &AtomicU64,
-        slot_seq_atomic: &AtomicU64,
+        &mut self,
+        slot_off: usize,
         expected: u64,
-        cap: u64,
-        next_seq: &mut u64,
-        path: &Path,
-        reason: String,
+        reason: impl Into<String>,
     ) -> Result<ReadOutcome, IpcError> {
         fence(Ordering::Acquire);
+        let slot_seq_atomic = atomic_u64_ref(&self.mmap, slot_off, &self.path)?;
         if slot_seq_atomic.load(Ordering::Acquire) != expected {
-            return Ok(Self::recover_overrun(head_atomic, cap, next_seq));
+            return self.recover_overrun();
         }
         Err(IpcError::CorruptShm {
-            path: path.to_path_buf(),
-            reason,
+            path: self.path.clone(),
+            reason: reason.into(),
         })
     }
 
@@ -363,12 +363,11 @@ impl ShmRingReader {
         let seq = self.next_seq;
         let idx = (seq % cap) as usize;
         let slot_off = slot_offset(idx, self.slot_stride, &self.path)?;
-        let slot_seq_atomic = atomic_u64_ref(&self.mmap, slot_off, &self.path)?;
+        let pre_tag = atomic_u64_ref(&self.mmap, slot_off, &self.path)?.load(Ordering::Acquire);
 
         let expected = committed_tag(seq);
-        let pre_tag = slot_seq_atomic.load(Ordering::Acquire);
         if pre_tag != expected {
-            return Ok(Self::recover_overrun(head_atomic, cap, &mut self.next_seq));
+            return self.recover_overrun();
         }
 
         let topic_id = u16::from_le_bytes([self.mmap[slot_off + 8], self.mmap[slot_off + 9]]);
@@ -381,13 +380,9 @@ impl ShmRingReader {
         ]) as usize;
 
         if payload_len > self.slot_data_capacity as usize {
-            return Self::recover_or_corrupt(
-                head_atomic,
-                slot_seq_atomic,
+            return self.recover_or_corrupt(
+                slot_off,
                 expected,
-                cap,
-                &mut self.next_seq,
-                &self.path,
                 format!("slot payload length {payload_len} exceeds capacity"),
             );
         }
@@ -399,32 +394,20 @@ impl ShmRingReader {
             });
         };
         let Some(data_end) = data_start.checked_add(payload_len) else {
-            return Self::recover_or_corrupt(
-                head_atomic,
-                slot_seq_atomic,
+            return self.recover_or_corrupt(
+                slot_off,
                 expected,
-                cap,
-                &mut self.next_seq,
-                &self.path,
-                "slot payload end offset overflowed".to_string(),
+                "slot payload end offset overflowed",
             );
         };
         let Some(payload_slice) = self.mmap.get(data_start..data_end) else {
-            return Self::recover_or_corrupt(
-                head_atomic,
-                slot_seq_atomic,
-                expected,
-                cap,
-                &mut self.next_seq,
-                &self.path,
-                "slot payload range out of bounds".to_string(),
-            );
+            return self.recover_or_corrupt(slot_off, expected, "slot payload range out of bounds");
         };
         let payload = payload_slice.to_vec();
 
         fence(Ordering::Acquire);
-        if slot_seq_atomic.load(Ordering::Acquire) != expected {
-            return Ok(Self::recover_overrun(head_atomic, cap, &mut self.next_seq));
+        if atomic_u64_ref(&self.mmap, slot_off, &self.path)?.load(Ordering::Acquire) != expected {
+            return self.recover_overrun();
         }
 
         self.next_seq = seq + 1;

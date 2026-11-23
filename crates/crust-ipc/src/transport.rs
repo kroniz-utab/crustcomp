@@ -1,5 +1,6 @@
 use std::io::{BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,6 +19,9 @@ use crate::protocol::{FLAG_JSON, Frame, Handshake};
 
 /// Default read and write timeout applied to Unix Domain Sockets prior to IPC handshake.
 pub const DEFAULT_UDS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default connect, read, and write timeout applied to TLS connections prior to IPC handshake.
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Transport-agnostic framed IPC connection over any `std::io::{Read, Write}` stream
 /// (such as `UnixStream` or `rustls::StreamOwned<..., TcpStream>`).
@@ -83,17 +87,74 @@ impl<S: Read + Write> FrameConn<S> {
     }
 }
 
-fn configure_uds_timeouts(stream: &UnixStream, timeout: Duration) -> Result<(), IpcError> {
+fn validate_non_zero_timeout(timeout: Duration, transport: &str) -> Result<(), IpcError> {
     if timeout.is_zero() {
         return Err(IpcError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "UDS timeout must be non-zero",
+            format!("{transport} timeout must be non-zero"),
         )));
     }
+    Ok(())
+}
+
+fn configure_uds_timeouts(stream: &UnixStream, timeout: Duration) -> Result<(), IpcError> {
+    validate_non_zero_timeout(timeout, "UDS")?;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     Ok(())
+}
+
+pub(crate) fn peer_uid_allowed(peer_uid: libc::uid_t, local_euid: libc::uid_t) -> bool {
+    peer_uid == local_euid || peer_uid == 0
+}
+
+pub(crate) fn verify_uds_peer_cred_for_euid(
+    stream: &UnixStream,
+    local_euid: libc::uid_t,
+) -> Result<(), IpcError> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` is an open Unix stream socket, `cred` points to a valid
+    // `libc::ucred` buffer of size `len`, and `getsockopt` populates it on success.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(IpcError::Io(std::io::Error::last_os_error()));
+    }
+    if (len as usize) < std::mem::size_of::<libc::ucred>() {
+        return Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incomplete SO_PEERCRED response",
+        )));
+    }
+    if !peer_uid_allowed(cred.uid, local_euid) {
+        return Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "UDS peer UID {} is not authorized for local EUID {local_euid}",
+                cred.uid
+            ),
+        )));
+    }
+    Ok(())
+}
+
+fn verify_uds_peer_cred(stream: &UnixStream) -> Result<(), IpcError> {
+    // SAFETY: `geteuid()` has no failure mode and is safe to call from any thread.
+    let local_euid = unsafe { libc::geteuid() };
+    verify_uds_peer_cred_for_euid(stream, local_euid)
 }
 
 /// Connect to a Unix Domain Socket and complete the versioned IPC handshake
@@ -119,12 +180,14 @@ pub fn connect_uds_with_timeout(
     Ok((conn, peer))
 }
 
-/// Accept a Unix Domain Socket connection and complete the versioned IPC handshake,
-/// configuring [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] when read/write timeouts are unset.
+/// Accept a Unix Domain Socket connection, verify `SO_PEERCRED`, and complete the
+/// versioned IPC handshake, configuring [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] when
+/// read/write timeouts are unset.
 pub fn accept_uds(
     stream: UnixStream,
     local: &Handshake,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
+    verify_uds_peer_cred(&stream)?;
     stream.set_nonblocking(false)?;
     if stream.read_timeout()?.is_none() {
         stream.set_read_timeout(Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT))?;
@@ -137,13 +200,14 @@ pub fn accept_uds(
     Ok((conn, peer))
 }
 
-/// Accept a Unix Domain Socket connection with explicit read and write timeouts
-/// configured before exchanging the versioned IPC handshake.
+/// Accept a Unix Domain Socket connection, verify `SO_PEERCRED`, and configure
+/// explicit read and write timeouts before exchanging the versioned IPC handshake.
 pub fn accept_uds_with_timeout(
     stream: UnixStream,
     local: &Handshake,
     timeout: Duration,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
+    verify_uds_peer_cred(&stream)?;
     configure_uds_timeouts(&stream, timeout)?;
     let mut conn = FrameConn::new(stream);
     let peer = conn.exchange_handshake(local)?;
@@ -271,33 +335,30 @@ pub fn tls_client_config_mtls(
     Ok(Arc::new(config))
 }
 
-/// Connect to a remote TLS IPC endpoint and complete the versioned handshake over [`FrameConn`].
-pub fn connect_tls(
-    addr: &str,
-    server_name: &str,
-    config: Arc<ClientConfig>,
-    local: &Handshake,
-) -> Result<
-    (
-        FrameConn<StreamOwned<ClientConnection, TcpStream>>,
-        Handshake,
-    ),
-    IpcError,
-> {
-    let tcp = TcpStream::connect(addr)?;
-    let sni = ServerName::try_from(server_name.to_string()).map_err(|err| {
-        IpcError::TlsConfig(format!("invalid TLS server name '{server_name}': {err}"))
-    })?;
-    let client_conn = ClientConnection::new(config, sni)
-        .map_err(|err| IpcError::TlsConfig(format!("TLS client handshake init failed: {err}")))?;
-    let tls_stream = StreamOwned::new(client_conn, tcp);
-    let mut conn = FrameConn::new(tls_stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+fn configure_tcp_timeouts(stream: &TcpStream, timeout: Duration) -> Result<(), IpcError> {
+    validate_non_zero_timeout(timeout, "TLS")?;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(())
 }
 
-/// Accept a remote TLS TCP connection and complete the versioned handshake over [`FrameConn`].
-pub fn accept_tls(
+fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, IpcError> {
+    validate_non_zero_timeout(timeout, "TLS")?;
+    let mut last_err = std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("address '{addr}' resolved to no socket addresses"),
+    );
+    for sock_addr in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&sock_addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(IpcError::Io(last_err))
+}
+
+fn accept_tls_inner(
     tcp: TcpStream,
     config: Arc<ServerConfig>,
     local: &Handshake,
@@ -314,4 +375,96 @@ pub fn accept_tls(
     let mut conn = FrameConn::new(tls_stream);
     let peer = conn.exchange_handshake(local)?;
     Ok((conn, peer))
+}
+
+/// Connect to a remote TLS IPC endpoint and complete the versioned handshake over [`FrameConn`]
+/// using [`DEFAULT_TLS_HANDSHAKE_TIMEOUT`].
+pub fn connect_tls(
+    addr: &str,
+    server_name: &str,
+    config: Arc<ClientConfig>,
+    local: &Handshake,
+) -> Result<
+    (
+        FrameConn<StreamOwned<ClientConnection, TcpStream>>,
+        Handshake,
+    ),
+    IpcError,
+> {
+    connect_tls_with_timeout(
+        addr,
+        server_name,
+        config,
+        local,
+        DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+    )
+}
+
+/// Connect to a remote TLS IPC endpoint with explicit TCP connect, read, and write
+/// timeouts configured before TLS and IPC handshake exchange.
+pub fn connect_tls_with_timeout(
+    addr: &str,
+    server_name: &str,
+    config: Arc<ClientConfig>,
+    local: &Handshake,
+    timeout: Duration,
+) -> Result<
+    (
+        FrameConn<StreamOwned<ClientConnection, TcpStream>>,
+        Handshake,
+    ),
+    IpcError,
+> {
+    let tcp = connect_tcp_with_timeout(addr, timeout)?;
+    configure_tcp_timeouts(&tcp, timeout)?;
+    let sni = ServerName::try_from(server_name.to_string()).map_err(|err| {
+        IpcError::TlsConfig(format!("invalid TLS server name '{server_name}': {err}"))
+    })?;
+    let client_conn = ClientConnection::new(config, sni)
+        .map_err(|err| IpcError::TlsConfig(format!("TLS client handshake init failed: {err}")))?;
+    let tls_stream = StreamOwned::new(client_conn, tcp);
+    let mut conn = FrameConn::new(tls_stream);
+    let peer = conn.exchange_handshake(local)?;
+    Ok((conn, peer))
+}
+
+/// Accept a remote TLS TCP connection and complete the versioned handshake over [`FrameConn`],
+/// configuring [`DEFAULT_TLS_HANDSHAKE_TIMEOUT`] when read/write timeouts are unset.
+pub fn accept_tls(
+    tcp: TcpStream,
+    config: Arc<ServerConfig>,
+    local: &Handshake,
+) -> Result<
+    (
+        FrameConn<StreamOwned<ServerConnection, TcpStream>>,
+        Handshake,
+    ),
+    IpcError,
+> {
+    tcp.set_nonblocking(false)?;
+    if tcp.read_timeout()?.is_none() {
+        tcp.set_read_timeout(Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT))?;
+    }
+    if tcp.write_timeout()?.is_none() {
+        tcp.set_write_timeout(Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT))?;
+    }
+    accept_tls_inner(tcp, config, local)
+}
+
+/// Accept a remote TLS TCP connection with explicit read and write timeouts
+/// configured before TLS and IPC handshake exchange.
+pub fn accept_tls_with_timeout(
+    tcp: TcpStream,
+    config: Arc<ServerConfig>,
+    local: &Handshake,
+    timeout: Duration,
+) -> Result<
+    (
+        FrameConn<StreamOwned<ServerConnection, TcpStream>>,
+        Handshake,
+    ),
+    IpcError,
+> {
+    configure_tcp_timeouts(&tcp, timeout)?;
+    accept_tls_inner(tcp, config, local)
 }

@@ -26,6 +26,9 @@ const MAX_BACKOFF_MS: u64 = 30_000;
 const BACKOFF_RESET_UPTIME_SECS: u64 = 10;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_START_BASE_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_START_MIN_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_START_PER_PLUGIN_MARGIN: Duration = Duration::from_secs(1);
 const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
 const DAEMON_STOP_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_STOP_MIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -215,25 +218,34 @@ pub fn run_start(root: &CrustRoot, foreground: bool, plugins: Vec<String>) -> Re
     }
 
     let sock_path = daemon_sock_path(root);
-    if !foreground
-        && sock_path.exists()
-        && let Ok(resp) = send_daemon_request(
+    if !foreground {
+        let start_timeout = compute_start_wait_timeout(target_plugins.len());
+        match try_send_daemon_request_with_timeout(
             &sock_path,
             &DaemonRequest::StartPlugins {
                 plugins: target_plugins.clone(),
             },
-        )
-    {
-        if !resp.ok {
-            return Err(resp
-                .message
-                .unwrap_or_else(|| "daemon failed to start plugins".to_string()));
+            start_timeout,
+        ) {
+            Ok(resp) => {
+                if !resp.ok {
+                    return Err(resp
+                        .message
+                        .unwrap_or_else(|| "daemon failed to start plugins".to_string()));
+                }
+                println!(
+                    "Started plugins via running crustcompd: {}",
+                    target_plugins.join(", ")
+                );
+                return Ok(());
+            }
+            Err(DaemonRpcError::Unreachable(_)) => {
+                // Daemon socket is missing or stale (ConnectionRefused); proceed to cold start.
+            }
+            Err(DaemonRpcError::Other(err)) => {
+                return Err(err);
+            }
         }
-        println!(
-            "Started plugins via running crustcompd: {}",
-            target_plugins.join(", ")
-        );
-        return Ok(());
     }
 
     // Validate dependency order up front before spawning daemon
@@ -247,7 +259,7 @@ pub fn run_start(root: &CrustRoot, foreground: bool, plugins: Vec<String>) -> Re
 
     spawn_detached_daemon(root, &ordered_names)?;
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + compute_start_wait_timeout(ordered_names.len());
     while Instant::now() < deadline {
         if let Ok(resp) = send_daemon_request(&sock_path, &DaemonRequest::Ping)
             && resp.ok
@@ -267,11 +279,32 @@ pub fn run_start(root: &CrustRoot, foreground: bool, plugins: Vec<String>) -> Re
     ))
 }
 
+fn scale_plugin_timeout(
+    base: Duration,
+    min: Duration,
+    per_plugin: Duration,
+    plugin_count: usize,
+) -> Duration {
+    let scaled = base + per_plugin.saturating_mul(u32::try_from(plugin_count).unwrap_or(u32::MAX));
+    scaled.max(min)
+}
+
+fn compute_start_wait_timeout(plugin_count: usize) -> Duration {
+    scale_plugin_timeout(
+        DAEMON_START_BASE_TIMEOUT,
+        DAEMON_START_MIN_TIMEOUT,
+        STARTUP_READY_TIMEOUT + DAEMON_START_PER_PLUGIN_MARGIN,
+        plugin_count,
+    )
+}
+
 fn compute_stop_wait_timeout(plugin_count: usize) -> Duration {
-    let per_plugin = STOP_GRACE_TIMEOUT + DAEMON_STOP_PER_PLUGIN_MARGIN;
-    let scaled = DAEMON_STOP_BASE_TIMEOUT
-        + per_plugin.saturating_mul(u32::try_from(plugin_count).unwrap_or(u32::MAX));
-    scaled.max(DAEMON_STOP_MIN_TIMEOUT)
+    scale_plugin_timeout(
+        DAEMON_STOP_BASE_TIMEOUT,
+        DAEMON_STOP_MIN_TIMEOUT,
+        STOP_GRACE_TIMEOUT + DAEMON_STOP_PER_PLUGIN_MARGIN,
+        plugin_count,
+    )
 }
 
 /// `crustcomp stop [plugins...]`
@@ -328,7 +361,6 @@ pub fn run_reload(root: &CrustRoot, json: bool, plugins: Vec<String>) -> Result<
             let resp = send_plugin_control(root, &name, &ControlRequest::Reload)?;
             responses.push(resp);
         }
-        refresh_daemon_status(root);
         if json {
             let rendered = serde_json::to_string_pretty(&serde_json::json!({
                 "reloaded": responses,
@@ -354,7 +386,6 @@ pub fn run_reload(root: &CrustRoot, json: bool, plugins: Vec<String>) -> Result<
         let resp = send_plugin_control(root, name, &ControlRequest::Reload)?;
         responses.push(resp);
     }
-    refresh_daemon_status(root);
 
     if json {
         let rendered = serde_json::to_string_pretty(&serde_json::json!({
@@ -394,9 +425,6 @@ pub fn notify_live_plugins_reload(root: &CrustRoot) -> Vec<String> {
                 eprintln!("warning: failed to notify plugin '{name}' on inventory sync: {err}");
             }
         }
-    }
-    if !reloaded.is_empty() {
-        refresh_daemon_status(root);
     }
     reloaded
 }
@@ -590,13 +618,6 @@ fn discover_live_plugins(root: &CrustRoot) -> Vec<String> {
     live.into_iter().collect()
 }
 
-fn refresh_daemon_status(root: &CrustRoot) {
-    let daemon_sock = daemon_sock_path(root);
-    if daemon_sock.exists() {
-        let _ = send_daemon_request(&daemon_sock, &DaemonRequest::Status);
-    }
-}
-
 fn is_unreachable_socket_error(err: &PluginSdkError) -> bool {
     match err {
         PluginSdkError::Ipc(IpcError::Io(io_err)) | PluginSdkError::Io(io_err) => matches!(
@@ -769,10 +790,22 @@ fn read_tail_lines(path: &Path, lines: usize) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
+fn ensure_var_run_dir(root: &CrustRoot) -> Result<(), String> {
+    let run_dir = root.var_run_dir();
+    fs::create_dir_all(&run_dir).map_err(|e| format!("failed to create var/run: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to set permissions on {}: {e}", run_dir.display()))?;
+    }
+    Ok(())
+}
+
 /// Internal `crustcomp __daemon` entrypoint.
 pub fn run_daemon(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     install_daemon_signal_handlers()?;
-    fs::create_dir_all(root.var_run_dir()).map_err(|e| format!("failed to create var/run: {e}"))?;
+    ensure_var_run_dir(root)?;
     fs::create_dir_all(root.var_log_dir()).map_err(|e| format!("failed to create var/log: {e}"))?;
 
     let mut supervisor = Supervisor::new(root.clone())?;
@@ -905,6 +938,19 @@ fn spawn_detached_daemon(root: &CrustRoot, ordered_plugins: &[String]) -> Result
     Ok(())
 }
 
+enum DaemonRpcError {
+    Unreachable(String),
+    Other(String),
+}
+
+impl DaemonRpcError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Unreachable(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
 fn send_daemon_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
     send_daemon_request_with_timeout(sock_path, req, Duration::from_secs(5))
 }
@@ -914,20 +960,42 @@ fn send_daemon_request_with_timeout(
     req: &DaemonRequest,
     timeout: Duration,
 ) -> Result<DaemonResponse, String> {
-    let (mut conn, _peer) =
-        connect_uds(sock_path, &Handshake::new("crustcomp-cli")).map_err(|e| {
-            format!(
-                "failed to connect to crustcompd at {}: {e}",
+    try_send_daemon_request_with_timeout(sock_path, req, timeout)
+        .map_err(DaemonRpcError::into_string)
+}
+
+fn try_send_daemon_request_with_timeout(
+    sock_path: &Path,
+    req: &DaemonRequest,
+    timeout: Duration,
+) -> Result<DaemonResponse, DaemonRpcError> {
+    let (mut conn, _peer) = match connect_uds(sock_path, &Handshake::new("crustcomp-cli")) {
+        Ok(pair) => pair,
+        Err(IpcError::Io(ref io_err))
+            if matches!(
+                io_err.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(DaemonRpcError::Unreachable(format!(
+                "failed to connect to crustcompd at {}: {io_err}",
                 sock_path.display()
-            )
-        })?;
+            )));
+        }
+        Err(err) => {
+            return Err(DaemonRpcError::Other(format!(
+                "failed to connect to crustcompd at {}: {err}",
+                sock_path.display()
+            )));
+        }
+    };
     let _ = conn.get_ref().set_read_timeout(Some(timeout));
     let _ = conn.get_ref().set_write_timeout(Some(timeout));
     conn.send_json(TOPIC_CONTROL_REQ, req)
-        .map_err(|e| format!("failed to send request to crustcompd: {e}"))?;
-    let (_topic, _flags, resp): (u16, u8, DaemonResponse) = conn
-        .recv_json()
-        .map_err(|e| format!("failed to read response from crustcompd: {e}"))?;
+        .map_err(|e| DaemonRpcError::Other(format!("failed to send request to crustcompd: {e}")))?;
+    let (_topic, _flags, resp): (u16, u8, DaemonResponse) = conn.recv_json().map_err(|e| {
+        DaemonRpcError::Other(format!("failed to read response from crustcompd: {e}"))
+    })?;
     Ok(resp)
 }
 
@@ -1027,7 +1095,12 @@ impl ManagedPlugin {
     }
 }
 
-fn append_plugin_log_line(root: &CrustRoot, plugin: &str, level: &str, msg: &str) {
+fn append_plugin_log_line(
+    root: &CrustRoot,
+    plugin: &str,
+    level: &str,
+    msg: &str,
+) -> serde_json::Value {
     let line = serde_json::json!({
         "level": level,
         "plugin": plugin,
@@ -1040,6 +1113,7 @@ fn append_plugin_log_line(root: &CrustRoot, plugin: &str, level: &str, msg: &str
     {
         let _ = writeln!(f, "{line}");
     }
+    line
 }
 
 struct Supervisor {
@@ -1055,8 +1129,7 @@ struct Supervisor {
 
 impl Supervisor {
     fn new(root: CrustRoot) -> Result<Self, String> {
-        fs::create_dir_all(root.var_run_dir())
-            .map_err(|e| format!("failed to create var/run: {e}"))?;
+        ensure_var_run_dir(&root)?;
         let lock_path = daemon_lock_path(&root);
         let mut lock_file = OpenOptions::new()
             .create(true)
@@ -1103,6 +1176,7 @@ impl Supervisor {
         if self.listener.is_some() {
             return Ok(());
         }
+        ensure_var_run_dir(&self.root)?;
         match fs::remove_file(&self.sock_path) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -1115,6 +1189,18 @@ impl Supervisor {
         }
         let listener = UnixListener::bind(&self.sock_path)
             .map_err(|e| format!("failed to bind {}: {e}", self.sock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.sock_path, fs::Permissions::from_mode(0o600)).map_err(
+                |e| {
+                    format!(
+                        "failed to set permissions on {}: {e}",
+                        self.sock_path.display()
+                    )
+                },
+            )?;
+        }
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("failed to configure nonblocking socket: {e}"))?;
@@ -1422,13 +1508,8 @@ impl Supervisor {
                 let delay = self.plugins[i].schedule_backoff(false);
                 let name = self.plugins[i].record.name.clone();
                 let msg = format!("{err}; retrying in {delay}ms");
-                let line = serde_json::json!({
-                    "level": "ERROR",
-                    "plugin": name,
-                    "msg": msg,
-                });
+                let line = append_plugin_log_line(&self.root, &name, "ERROR", &msg);
                 eprintln!("{line}");
-                append_plugin_log_line(&self.root, &name, "ERROR", &msg);
             }
         }
     }
@@ -1671,5 +1752,156 @@ mod tests {
         assert_eq!(compute_stop_wait_timeout(1), Duration::from_secs(10));
         assert_eq!(compute_stop_wait_timeout(4), Duration::from_secs(21));
         assert!(compute_stop_wait_timeout(10) > Duration::from_secs(40));
+    }
+
+    #[test]
+    fn compute_start_wait_timeout_scales_with_plugin_count() {
+        assert_eq!(compute_start_wait_timeout(0), Duration::from_secs(10));
+        assert_eq!(compute_start_wait_timeout(1), Duration::from_secs(11));
+        assert_eq!(compute_start_wait_timeout(4), Duration::from_secs(29));
+        assert!(
+            compute_start_wait_timeout(4) > STARTUP_READY_TIMEOUT * 4,
+            "start timeout must exceed STARTUP_READY_TIMEOUT per plugin"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_bind_socket_sets_var_run_0700_and_socket_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        fs::create_dir_all(root.var_run_dir()).expect("mkdir var/run");
+        fs::set_permissions(root.var_run_dir(), fs::Permissions::from_mode(0o755))
+            .expect("loosen var/run perms");
+
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        sup.bind_socket().expect("bind_socket");
+
+        let dir_mode = fs::metadata(root.var_run_dir())
+            .expect("stat var/run")
+            .permissions()
+            .mode()
+            & 0o777;
+        let sock_mode = fs::metadata(daemon_sock_path(&root))
+            .expect("stat crustcompd.sock")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "var/run must be 0o700, got {dir_mode:o}");
+        assert_eq!(
+            sock_mode, 0o600,
+            "crustcompd.sock must be 0o600, got {sock_mode:o}"
+        );
+    }
+
+    #[test]
+    fn run_start_does_not_fall_through_on_live_daemon_error_or_timeout() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let sock_path = daemon_sock_path(&root);
+
+        // 1. Live daemon returns ok=false: must return daemon error without falling through to topo_sort_plugins.
+        let listener = UnixListener::bind(&sock_path).expect("bind mock daemon");
+        let server1 = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept 1");
+            let (mut conn, _) = accept_uds(stream, &Handshake::new("mock-daemon")).expect("uds");
+            let (_topic, _flags, _req): (u16, u8, DaemonRequest) = conn.recv_json().expect("req");
+            conn.send_json(
+                TOPIC_CONTROL_RESP,
+                &DaemonResponse {
+                    ok: false,
+                    message: Some("mock daemon rejected start".to_string()),
+                    status: None,
+                },
+            )
+            .expect("send resp");
+        });
+        let err1 = run_start(&root, false, vec!["not-installed".to_string()])
+            .expect_err("must propagate daemon error");
+        server1.join().expect("server1");
+        assert!(
+            err1.contains("mock daemon rejected start"),
+            "expected daemon error directly, got: {err1}"
+        );
+        assert!(!err1.contains("not installed"));
+        assert!(!daemon_pid_path(&root).exists());
+
+        // 2. Live daemon handshake protocol error / EOF: must NOT fall through.
+        let _ = fs::remove_file(&sock_path);
+        let listener2 = UnixListener::bind(&sock_path).expect("bind mock daemon 2");
+        let server2 = thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().expect("accept 2");
+            let _ = stream.write_all(b"BAD!");
+        });
+        let err2 = run_start(&root, false, vec!["not-installed".to_string()])
+            .expect_err("must return protocol error");
+        server2.join().expect("server2");
+        assert!(
+            err2.contains("failed to connect to crustcompd"),
+            "expected IPC error directly, got: {err2}"
+        );
+        assert!(!err2.contains("not installed"));
+        assert!(!daemon_pid_path(&root).exists());
+
+        // 3. Live daemon frozen during request/response: try_send_daemon_request_with_timeout returns Other(TimedOut/WouldBlock),
+        // and run_start does not fall through on frozen handshake timeout either.
+        let _ = fs::remove_file(&sock_path);
+        let listener3 = UnixListener::bind(&sock_path).expect("bind mock daemon 3");
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel();
+        let server3 = thread::spawn(move || {
+            // Accept and hold without completing handshake (triggers connect_uds timeout in run_start).
+            let (frozen_stream, _) = listener3.accept().expect("accept frozen");
+            let _ = hold_rx.recv();
+            drop(frozen_stream);
+        });
+        let err3 = run_start(&root, false, vec!["not-installed".to_string()])
+            .expect_err("must return timeout error");
+        let _ = hold_tx.send(());
+        server3.join().expect("server3");
+        assert!(
+            err3.contains("failed to connect to crustcompd"),
+            "expected timeout error directly, got: {err3}"
+        );
+        assert!(!err3.contains("not installed"));
+        assert!(!daemon_pid_path(&root).exists());
+
+        // 4. Read timeout after handshake completes also classifies as DaemonRpcError::Other (never Unreachable).
+        let _ = fs::remove_file(&sock_path);
+        let listener4 = UnixListener::bind(&sock_path).expect("bind mock daemon 4");
+        let (hold_tx4, hold_rx4) = std::sync::mpsc::channel();
+        let server4 = thread::spawn(move || {
+            let (stream, _) = listener4.accept().expect("accept 4");
+            let (mut conn, _) = accept_uds(stream, &Handshake::new("mock-daemon")).expect("uds 4");
+            let (_topic, _flags, _req): (u16, u8, DaemonRequest) = conn.recv_json().expect("req 4");
+            let _ = hold_rx4.recv();
+        });
+        let rpc_err = try_send_daemon_request_with_timeout(
+            &sock_path,
+            &DaemonRequest::StartPlugins {
+                plugins: vec!["not-installed".to_string()],
+            },
+            Duration::from_millis(80),
+        )
+        .expect_err("must time out waiting for daemon response");
+        let _ = hold_tx4.send(());
+        server4.join().expect("server4");
+        assert!(
+            matches!(rpc_err, DaemonRpcError::Other(_)),
+            "response timeout must classify as Other, not Unreachable"
+        );
+
+        // 5. Stale socket (ConnectionRefused) DOES fall through to topo_sort_plugins (yielding "not installed").
+        let _ = fs::remove_file(&sock_path);
+        let stale_listener = UnixListener::bind(&sock_path).expect("bind stale");
+        drop(stale_listener);
+        let err5 = run_start(&root, false, vec!["not-installed".to_string()])
+            .expect_err("stale socket should fall through to topo_sort_plugins");
+        assert!(
+            err5.contains("not installed"),
+            "expected stale socket to fall through to topo_sort_plugins, got: {err5}"
+        );
     }
 }
