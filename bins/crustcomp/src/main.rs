@@ -114,6 +114,8 @@ enum Commands {
     },
     /// Run the stdio JSON-RPC 2.0 MCP server for Plugin contract inspection & scaffolding
     Mcp,
+    /// Print CrustComP CLI version information
+    Version,
     /// Internal detached crustcompd entrypoint
     #[command(name = "__daemon", hide = true)]
     Daemon {
@@ -147,6 +149,11 @@ enum OutputFormat {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if matches!(cli.command, Commands::Version) {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     let root = CrustRoot::resolve(cli.root.as_deref()).map_err(|e| e.to_string())?;
 
     match cli.command {
@@ -216,6 +223,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Systemd { command } => cmd_systemd::run(&root, command)?,
         Commands::AgentPack { command } => cmd_agent_pack::run(&root, command)?,
         Commands::Mcp => cmd_mcp::run()?,
+        Commands::Version => unreachable!("handled before root resolution"),
         Commands::Daemon { plugins } => cmd_supervisor::run_daemon(&root, plugins)?,
     }
 

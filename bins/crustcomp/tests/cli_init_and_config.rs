@@ -74,6 +74,31 @@ fn init_creates_standard_layout_via_env_and_is_idempotent() {
 }
 
 #[test]
+fn help_and_version_subcommands_succeed() {
+    let help_out = Command::new(crustcomp_bin())
+        .arg("help")
+        .output()
+        .expect("run crustcomp help");
+    assert!(help_out.status.success(), "crustcomp help failed");
+    let help_stdout = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_stdout.contains("CrustComP core platform CLI"),
+        "unexpected help output: {help_stdout}"
+    );
+
+    let ver_out = Command::new(crustcomp_bin())
+        .arg("version")
+        .output()
+        .expect("run crustcomp version");
+    assert!(ver_out.status.success(), "crustcomp version failed");
+    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
+    assert!(
+        ver_stdout.starts_with("crustcomp "),
+        "unexpected version output: {ver_stdout}"
+    );
+}
+
+#[test]
 fn init_defaults_to_home_dot_crustcomp_and_root_flag_overrides_env() {
     let fake_home = TempDir::new().expect("fake home");
     let env_root = TempDir::new().expect("env root");
