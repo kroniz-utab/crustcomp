@@ -7,7 +7,7 @@ Reference oracle (kept untouched): `/home/utabdev/seis-project/seiscomp`
 ## Index
 
 - Domain Glossary: [GLOSSARY.md](file:///home/utabdev/seis-project/crustcomp/GLOSSARY.md)
-- Accepted ADRs: `docs/adr/0001` through `docs/adr/0008`
+- Accepted ADRs: `docs/adr/0001` through `docs/adr/0009`
 - Core Roadmap: [PLAN.md](file:///home/utabdev/seis-project/crustcomp/docs/PLAN.md)
 - Parked SeedCrust Notes: [SEEDCRUST_NOTES.md](file:///home/utabdev/seis-project/crustcomp/docs/SEEDCRUST_NOTES.md)
 - Research Notes:
@@ -22,7 +22,7 @@ Reference oracle (kept untouched): `/home/utabdev/seis-project/seiscomp`
 | C1 | `crates/crust-config` | `$CRUSTCOMP_ROOT` (`~/.crustcomp`), 6-step TOML precedence, Station Bindings/Profiles, generic `tags`, `import seiscomp` | `open` | Ready for implementation on `development` |
 | C2 | `crates/crust-inventory` | Native StationXML / SC3ML / Dataless SEED parsing, pluggable `files`/`orchestrator`/`sql` source, atomic `inventory.rkyv` `mmap` cache | `open` | Depends on C1 |
 | C3 | `crates/crust-ipc` + `crates/crust-plugin-sdk` | Versioned UDS/SHM/TLS IPC primitives, `plugin.toml` manifest schema, live `reload`/`assign-stations` RPC, `Scope` filter hook | `open` | Depends on C1, C2 |
-| C4 | `bins/crustcomp` | CLI (`init`, `plugin install/list/upgrade/remove/new`, `inventory sync`, `import seiscomp`), pre-install compatibility gate, `crustcompd` Supervisor, `systemd generate` | `open` | Depends on C1–C3 |
+| C4 | `bins/crustcomp` | CLI (`init`, `marketplace add/list/update/remove`, `plugin search/install/list/upgrade/remove/new`, `inventory sync`, `import seiscomp`), pre-install compatibility gate, `crustcompd` Supervisor, `systemd generate` | `open` | Depends on C1–C3 |
 | C5 | Core Integration Gate & Agent Pack | Dummy Plugin end-to-end tests, binary size & RSS benchmarks, bundled AI agent skill/MCP pack for scaffolding standard Plugins | `open` | Core completion checkpoint |
 
 ## Explicitly Out of Scope for This Repository

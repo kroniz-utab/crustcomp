@@ -9,4 +9,5 @@ All accepted Architectural Decision Records for CrustComP live in `docs/adr/` (p
 - [ADR-0005](file:///home/utabdev/seis-project/crustcomp/docs/adr/0005-apache2-clean-room-linux-x86_64.md) — Apache-2.0 clean-room implementation targeting Linux `x86_64` (`accepted`)
 - [ADR-0006](file:///home/utabdev/seis-project/crustcomp/docs/adr/0006-pluggable-inventory-source-and-rkyv-cache.md) — Pluggable Inventory source of truth with compiled `rkyv` read cache (`accepted`)
 - [ADR-0007](file:///home/utabdev/seis-project/crustcomp/docs/adr/0007-agnostic-core-and-optional-scope-plugin.md) — Agnostic minimal core with optional Scope and Orchestrator Plugins (`accepted`)
-- [ADR-0008](file:///home/utabdev/seis-project/crustcomp/docs/adr/0008-separate-repositories-for-plugins.md) — Separate repositories for Plugins outside CrustComP core (`accepted`)
+- [ADR-0008](file:///home/utabdev/seis-project/crustcomp/docs/adr/0008-separate-repositories-for-plugins.md) — Separate repositories for Plugins outside CrustComP core (`superseded by ADR-0009`)
+- [ADR-0009](file:///home/utabdev/seis-project/crustcomp/docs/adr/0009-marketplace-plugin-distribution.md) — Marketplace-based multi-plugin distribution (`accepted`)

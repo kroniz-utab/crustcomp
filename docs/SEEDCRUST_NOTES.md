@@ -2,7 +2,7 @@
 
 **Status:** Parked until `crustcomp` core (CLI, Supervisor, `crust-config`, `crust-inventory`, `crust-ipc`, `crust-plugin-sdk`, and plugin template/installer) is complete.
 
-Per [ADR-0008](file:///home/utabdev/seis-project/crustcomp/docs/adr/0008-separate-repositories-for-plugins.md), **SeedCrust** will be created as its own independent repository consuming `crust-plugin-sdk` and installed into CrustComP via `crustcomp plugin install seedcrust`.
+Per [ADR-0009](file:///home/utabdev/seis-project/crustcomp/docs/adr/0009-marketplace-plugin-distribution.md), **SeedCrust** will be developed outside `crustcomp` core inside a Plugin **Marketplace** repository (alongside companion Plugins such as `crustarc` and `crust-watcher`, or in its own Marketplace repo) consuming `crust-plugin-sdk` and installed selectively via `crustcomp plugin install seedcrust@<marketplace>`.
 
 ## Saved Research & Reference Pointers
 

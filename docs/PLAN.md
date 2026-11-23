@@ -4,7 +4,7 @@
 
 **CrustComP** is a clean-room, Apache-2.0, ultra-lightweight modular seismological platform written in Rust for Linux `x86_64` (see [ADR-0001](file:///home/utabdev/seis-project/crustcomp/docs/adr/0001-out-of-process-static-plugins.md) through [ADR-0008](file:///home/utabdev/seis-project/crustcomp/docs/adr/0008-separate-repositories-for-plugins.md)).
 
-Per **ADR-0008**, **this repository (`kroniz-utab/crustcomp`) contains strictly the agnostic CrustComP core platform and Plugin SDK**. All functional Plugins (`seedcrust`, `crustarc`, `crust-watcher`, `crust-bus`, `crust-coord`, `crust-scope`, processing Plugins) live in their own separate repositories and install cleanly into `$CRUSTCOMP_ROOT/plugins/<name>/` via `crustcomp plugin install`.
+Per **ADR-0009**, **this repository (`kroniz-utab/crustcomp`) contains strictly the agnostic CrustComP core platform and Plugin SDK**. Functional Plugins (`seedcrust`, `crustarc`, `crust-watcher`, `crust-bus`, `crust-coord`, `crust-scope`, processing Plugins) are published through **Marketplaces** (single-plugin or multi-plugin repositories with `marketplace.toml`) and selectively installed into `$CRUSTCOMP_ROOT/plugins/<name>/` via `crustcomp marketplace add` and `crustcomp plugin install <plugin>@<marketplace>`.
 
 ---
 
@@ -75,10 +75,11 @@ All development happens on the `development` branch, promoting to `nightly` (bet
 - Implement `plugin.toml` manifest schema (compatibility matrix: `crustcomp_api`, `ipc_proto`, `os`/`arch`, dependencies, provided/consumed capabilities).
 - Implement the standard Plugin runtime harness in `crust-plugin-sdk`: live control-socket RPC (`health`, `status`, `reload`, `assign-stations`, `unassign-stations` with fencing generation), optional `Scope` filter hook, and structured `tracing` setup.
 
-### Wave C4 — `bins/crustcomp` (CLI, Plugin Manager, Templates & `crustcompd` Supervisor)
+### Wave C4 — `bins/crustcomp` (CLI, Marketplace & Plugin Manager, Templates & `crustcompd` Supervisor)
 - `crustcomp init` — bootstraps `~/.crustcomp` layout and default `etc/global.toml`.
-- `crustcomp plugin install | list | upgrade | remove` — supports remote release index (`.tar.zst` + SHA-256/Ed25519 verification), local offline tarballs, `--bundle` presets, and strict pre-install compatibility gating (`--force` for dev only).
-- `crustcomp plugin new <name>` — scaffolds a ready-to-build standalone Rust Plugin repository (`Cargo.toml`, `plugin.toml`, `defaults.toml`, `crust-plugin-sdk` entrypoint, healthcheck, test harness).
+- `crustcomp marketplace add | list | update | remove` — registers and syncs Marketplace catalogs (`marketplace.toml` from Git repos, HTTP indexes, or local directories; each Marketplace can publish one or many Plugins and Bundles).
+- `crustcomp plugin search | install | list | upgrade | remove` — selectively installs individual Plugins (`seedcrust@official`) or Bundles (`--bundle acquisition@official`) as `.tar.zst` archives with SHA-256/Ed25519 verification, local offline tarball support, and strict pre-install compatibility gating (`--force` for dev only).
+- `crustcomp plugin new <name>` — scaffolds a ready-to-build standalone Plugin or multi-plugin Marketplace repository (`marketplace.toml`, `Cargo.toml`, `plugin.toml`, `defaults.toml`, `crust-plugin-sdk` entrypoint, healthcheck, test harness).
 - `crustcompd` Supervisor — dependency-ordered startup, crash restart with exponential backoff, `start / stop / restart / reload / status / logs`, and `crustcomp systemd generate`.
 - `crustcomp inventory sync` — validates `etc/inventory/` and atomically rebuilds `var/cache/inventory.rkyv`, notifying running Plugins to remap.
 
