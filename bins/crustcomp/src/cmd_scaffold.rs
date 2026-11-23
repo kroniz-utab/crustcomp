@@ -105,6 +105,7 @@ pub fn pack_plugin(
     let manifest =
         PluginManifest::from_toml_str(&manifest_path, &manifest_raw).map_err(|e| e.to_string())?;
     validate_identifier("plugin", &manifest.name).map_err(|e| e.to_string())?;
+    validate_identifier("version", &manifest.version).map_err(|e| e.to_string())?;
     let entrypoint_rel =
         validate_relative_path("entrypoint", &manifest.entrypoint).map_err(|e| e.to_string())?;
 
@@ -549,4 +550,41 @@ fn plugin_health_reload_and_shutdown_smoke() {{
 }}
 "##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn pack_plugin_rejects_version_path_traversal() {
+        let temp = TempDir::new().expect("tempdir");
+        let plugin_dir = temp.path().join("myplugin");
+        let outside_dir = temp.path().join("outside");
+        fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+        let mut manifest = build_plugin_manifest("myplugin");
+        manifest.version = "/../../../outside/pwn".to_string();
+        fs::write(
+            plugin_dir.join("plugin.toml"),
+            manifest.to_toml_string().expect("serialize manifest"),
+        )
+        .expect("write plugin.toml");
+
+        let bin_path = plugin_dir.join("myplugin");
+        fs::write(&bin_path, b"#!/bin/sh\necho ok\n").expect("write dummy bin");
+
+        let err = pack_plugin(&plugin_dir, Some(&bin_path), None)
+            .expect_err("expected version traversal to be rejected");
+        assert!(
+            err.contains("version"),
+            "expected version identifier error, got: {err}"
+        );
+        assert!(
+            !outside_dir.join("pwn.tar.zst").exists(),
+            "traversed archive path must not be created"
+        );
+    }
 }

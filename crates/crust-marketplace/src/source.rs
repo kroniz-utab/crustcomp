@@ -1,13 +1,18 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use crust_config::CrustRoot;
+use crust_config::{ConfigError, CrustRoot};
 
+use crate::archive::MAX_ARCHIVE_EXTRACTED_BYTES;
 use crate::error::MarketplaceError;
 use crate::manifest::{
     MarketplaceCatalog, MarketplaceKind, RegisteredMarketplace, validate_relative_path,
 };
+
+/// Maximum HTTP response payload accepted by `fetch_http_bytes` (256 MiB).
+const MAX_HTTP_DOWNLOAD_BYTES: u64 = MAX_ARCHIVE_EXTRACTED_BYTES;
 
 /// Classify a Marketplace `<source>` string into directory, HTTP(S), or Git transport.
 pub fn classify_source(raw: &str) -> Result<MarketplaceKind, MarketplaceError> {
@@ -243,34 +248,105 @@ pub fn fetch_archive_bytes(
     }
 }
 
+fn build_curl_args(url: &str, max_bytes: u64) -> Vec<String> {
+    vec![
+        "-fsSL".to_string(),
+        "--globoff".to_string(),
+        "--proto".to_string(),
+        "=http,https".to_string(),
+        "--proto-redir".to_string(),
+        "=http,https".to_string(),
+        "--max-filesize".to_string(),
+        max_bytes.to_string(),
+        "--connect-timeout".to_string(),
+        "10".to_string(),
+        "--max-time".to_string(),
+        "60".to_string(),
+        "--".to_string(),
+        url.to_string(),
+    ]
+}
+
+fn read_bounded_bytes<R: Read>(
+    reader: R,
+    max_bytes: u64,
+    origin: &str,
+) -> Result<Vec<u8>, MarketplaceError> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| MarketplaceError::FetchFailed {
+            origin: origin.to_string(),
+            reason: format!("failed to read HTTP response body: {err}"),
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(MarketplaceError::FetchFailed {
+            origin: origin.to_string(),
+            reason: format!("HTTP response exceeded maximum download size of {max_bytes} bytes"),
+        });
+    }
+    Ok(buf)
+}
+
 fn fetch_http_bytes(url: &str) -> Result<Vec<u8>, MarketplaceError> {
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "60",
-            "--",
-            url,
-        ])
-        .output()
+    fetch_http_bytes_with_limit(url, MAX_HTTP_DOWNLOAD_BYTES)
+}
+
+fn fetch_http_bytes_with_limit(url: &str, max_bytes: u64) -> Result<Vec<u8>, MarketplaceError> {
+    let args = build_curl_args(url, max_bytes);
+    let mut child = Command::new("curl")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| MarketplaceError::FetchFailed {
             origin: url.to_string(),
             reason: format!("failed to execute curl: {err}"),
         })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MarketplaceError::FetchFailed {
+            origin: url.to_string(),
+            reason: "failed to capture curl stdout".to_string(),
+        })?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| MarketplaceError::FetchFailed {
+            origin: url.to_string(),
+            reason: "failed to capture curl stderr".to_string(),
+        })?;
+
+    let body_res = read_bounded_bytes(stdout, max_bytes, url);
+    if body_res.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return body_res;
+    }
+
+    let mut stderr_buf = String::new();
+    let _ = stderr.take(64 * 1024).read_to_string(&mut stderr_buf);
+    let status = child.wait().map_err(|err| MarketplaceError::FetchFailed {
+        origin: url.to_string(),
+        reason: format!("failed to wait on curl: {err}"),
+    })?;
+    if !status.success() {
+        let stderr_trimmed = stderr_buf.trim();
         return Err(MarketplaceError::FetchFailed {
             origin: url.to_string(),
-            reason: if stderr.is_empty() {
-                format!("curl exited with status {}", output.status)
+            reason: if stderr_trimmed.is_empty() {
+                format!("curl exited with status {status}")
             } else {
-                stderr
+                stderr_trimmed.to_string()
             },
         });
     }
-    Ok(output.stdout)
+
+    body_res
 }
 
 fn sync_git_repo(git_url: &str, repo_dir: &Path) -> Result<(), MarketplaceError> {
@@ -327,40 +403,15 @@ fn sync_git_repo(git_url: &str, repo_dir: &Path) -> Result<(), MarketplaceError>
     Ok(())
 }
 
-/// Atomically write `contents` to `dest` via a temporary file in the same directory.
-pub fn write_file_atomic(dest: &Path, contents: &[u8]) -> Result<(), MarketplaceError> {
-    let parent = dest.parent().ok_or_else(|| MarketplaceError::Io {
-        path: dest.to_path_buf(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "destination path has no parent directory",
-        ),
-    })?;
-    fs::create_dir_all(parent).map_err(|source| MarketplaceError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(parent).map_err(|source| MarketplaceError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    std::io::Write::write_all(&mut tmp, contents).map_err(|source| MarketplaceError::Io {
-        path: dest.to_path_buf(),
-        source,
-    })?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|source| MarketplaceError::Io {
+/// Atomically write `contents` to `dest` via [`crust_config::write_file_atomic`].
+pub(crate) fn write_file_atomic(dest: &Path, contents: &[u8]) -> Result<(), MarketplaceError> {
+    crust_config::write_file_atomic(dest, contents).map_err(|err| match err {
+        ConfigError::Io { path, source } => MarketplaceError::Io { path, source },
+        other => MarketplaceError::Io {
             path: dest.to_path_buf(),
-            source,
-        })?;
-    tmp.persist(dest).map_err(|err| MarketplaceError::Io {
-        path: dest.to_path_buf(),
-        source: err.error,
-    })?;
-    Ok(())
+            source: std::io::Error::other(other.to_string()),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -469,5 +520,129 @@ mod tests {
             sync_marketplace_catalog(&root, "dirmkt", &dir_mkt.source, MarketplaceKind::Directory)
                 .expect_err("reject marketplace.toml symlink escape");
         assert!(matches!(err, MarketplaceError::FetchFailed { .. }));
+    }
+
+    #[test]
+    fn curl_args_harden_protocols_redirects_globbing_and_filesize() {
+        let url = "https://example.com/catalog/{1,2}/marketplace.toml";
+        let args = build_curl_args(url, MAX_HTTP_DOWNLOAD_BYTES);
+        assert!(args.contains(&"--globoff".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--proto", "=http,https"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--proto-redir", "=http,https"])
+        );
+        let limit = MAX_HTTP_DOWNLOAD_BYTES.to_string();
+        assert!(args.windows(2).any(|w| w == ["--max-filesize", &limit]));
+        assert!(args.windows(2).any(|w| w == ["--", url]));
+    }
+
+    #[test]
+    fn read_bounded_bytes_enforces_exact_limit() {
+        use std::io::Cursor;
+
+        let ok = read_bounded_bytes(Cursor::new(vec![b'a'; 16]), 16, "http://example.invalid")
+            .expect("exact limit should succeed");
+        assert_eq!(ok.len(), 16);
+
+        let err = read_bounded_bytes(Cursor::new(vec![b'a'; 17]), 16, "http://example.invalid")
+            .expect_err("over-limit payload should fail");
+        assert!(matches!(err, MarketplaceError::FetchFailed { .. }));
+    }
+
+    #[test]
+    fn fetch_http_bytes_rejects_oversized_and_unsafe_redirect_responses() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0_u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        match path {
+                            "/ok" => {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                                );
+                            }
+                            "/oversized-cl" => {
+                                let body = vec![b'x'; 2048];
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(&body);
+                            }
+                            "/oversized-chunked" => {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                );
+                                let chunk = vec![b'z'; 1024];
+                                for _ in 0..4 {
+                                    let _ = stream.write_all(b"400\r\n");
+                                    let _ = stream.write_all(&chunk);
+                                    let _ = stream.write_all(b"\r\n");
+                                }
+                                let _ = stream.write_all(b"0\r\n\r\n");
+                            }
+                            "/redirect-file" => {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                            _ => {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let ok = fetch_http_bytes_with_limit(&format!("{base}/ok"), 1024).expect("valid response");
+        assert_eq!(ok, b"hello");
+
+        let err_cl = fetch_http_bytes_with_limit(&format!("{base}/oversized-cl"), 1024)
+            .expect_err("reject oversized Content-Length");
+        assert!(matches!(err_cl, MarketplaceError::FetchFailed { .. }));
+
+        let err_chunked = fetch_http_bytes_with_limit(&format!("{base}/oversized-chunked"), 1024)
+            .expect_err("reject oversized chunked response");
+        assert!(matches!(err_chunked, MarketplaceError::FetchFailed { .. }));
+
+        let err_redir = fetch_http_bytes_with_limit(&format!("{base}/redirect-file"), 1024)
+            .expect_err("reject file:// redirect");
+        assert!(matches!(err_redir, MarketplaceError::FetchFailed { .. }));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

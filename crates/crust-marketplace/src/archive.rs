@@ -233,38 +233,25 @@ pub fn extract_plugin_archive_with_limits(
     let bounded = BoundedReader::new(decoder, max_stream_bytes, Rc::clone(&stream_limit_exceeded));
     let mut archive = tar::Archive::new(bounded);
 
-    let entries = archive.entries().map_err(|err| {
-        if stream_limit_exceeded.get() {
-            MarketplaceError::InvalidArchive {
-                reason: format!(
-                    "archive exceeds maximum decompressed size limit ({max_extracted_bytes} bytes)"
-                ),
-            }
+    let map_stream_err = |context: &str, err: io::Error| {
+        let reason = if stream_limit_exceeded.get() {
+            format!("archive exceeds maximum decompressed size limit ({max_extracted_bytes} bytes)")
         } else {
-            MarketplaceError::InvalidArchive {
-                reason: format!("failed to read tar entries: {err}"),
-            }
-        }
-    })?;
+            format!("{context}: {err}")
+        };
+        MarketplaceError::InvalidArchive { reason }
+    };
+
+    let entries = archive
+        .entries()
+        .map_err(|err| map_stream_err("failed to read tar entries", err))?;
 
     let mut total_extracted_bytes: u64 = 0;
     let mut entry_count: usize = 0;
     let mut copy_buf = [0_u8; 64 * 1024];
 
     for entry_res in entries {
-        let mut entry = entry_res.map_err(|err| {
-            if stream_limit_exceeded.get() {
-                MarketplaceError::InvalidArchive {
-                    reason: format!(
-                        "archive exceeds maximum decompressed size limit ({max_extracted_bytes} bytes)"
-                    ),
-                }
-            } else {
-                MarketplaceError::InvalidArchive {
-                    reason: format!("corrupt tar entry: {err}"),
-                }
-            }
-        })?;
+        let mut entry = entry_res.map_err(|err| map_stream_err("corrupt tar entry", err))?;
 
         entry_count += 1;
         if entry_count > max_entries {
@@ -322,19 +309,9 @@ pub fn extract_plugin_archive_with_limits(
                     source,
                 })?;
             loop {
-                let n = entry.read(&mut copy_buf).map_err(|err| {
-                    if stream_limit_exceeded.get() {
-                        MarketplaceError::InvalidArchive {
-                            reason: format!(
-                                "archive exceeds maximum decompressed size limit ({max_extracted_bytes} bytes)"
-                            ),
-                        }
-                    } else {
-                        MarketplaceError::InvalidArchive {
-                            reason: format!("corrupt tar entry payload: {err}"),
-                        }
-                    }
-                })?;
+                let n = entry
+                    .read(&mut copy_buf)
+                    .map_err(|err| map_stream_err("corrupt tar entry payload", err))?;
                 if n == 0 {
                     break;
                 }
@@ -364,7 +341,7 @@ pub fn extract_plugin_archive_with_limits(
             #[cfg(unix)]
             if let Ok(mode) = entry.header().mode() {
                 use std::os::unix::fs::PermissionsExt;
-                let perms = fs::Permissions::from_mode(mode & 0o777);
+                let perms = fs::Permissions::from_mode(mode & 0o755);
                 fs::set_permissions(&out_path, perms).map_err(|source| MarketplaceError::Io {
                     path: out_path,
                     source,
@@ -633,5 +610,57 @@ mod tests {
         let err = extract_plugin_archive_with_limits(&zst_bytes, dest.path(), 1024 * 1024, 5)
             .expect_err("reject too many entries");
         assert!(matches!(err, MarketplaceError::InvalidArchive { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_strips_group_and_world_write_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let manifest = PluginManifest {
+            name: "permtest".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            entrypoint: "permtest".to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let toml_bytes = manifest.to_toml_string().expect("toml").into_bytes();
+            append_tar_file(&mut builder, Path::new("plugin.toml"), &toml_bytes, 0o666)
+                .expect("append manifest");
+            append_tar_file(
+                &mut builder,
+                Path::new("permtest"),
+                b"#!/bin/sh\necho ok\n",
+                0o777,
+            )
+            .expect("append binary");
+            builder.finish().expect("finish tar");
+        }
+        let zst_bytes = zstd::stream::encode_all(Cursor::new(tar_buf), 3).expect("zstd encode");
+
+        let dest = TempDir::new().expect("tempdir");
+        extract_plugin_archive(&zst_bytes, dest.path()).expect("extract");
+
+        for rel in ["plugin.toml", "permtest"] {
+            let mode = fs::metadata(dest.path().join(rel))
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o022,
+                0,
+                "{rel} retained group/world write bits: {mode:#o}"
+            );
+        }
     }
 }

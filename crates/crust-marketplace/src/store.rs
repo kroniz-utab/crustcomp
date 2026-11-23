@@ -656,7 +656,7 @@ fn activate_staged_plugin(
 }
 
 /// Atomically activate a batch of staged Plugins, rolling back all previously activated
-/// Plugins in the batch and restoring `installed.toml` if any activation or persistence step fails.
+/// Plugins in the batch if any activation or persistence step fails.
 fn activate_staged_batch(
     root: &CrustRoot,
     staged_plugins: Vec<(StagedPlugin, bool)>,
@@ -667,8 +667,7 @@ fn activate_staged_batch(
     }
 
     let plugins_dir = root.plugins_dir();
-    let previous_registry = load_installed_registry(root)?;
-    let mut updated_reg = previous_registry.clone();
+    let mut updated_reg = load_installed_registry(root)?;
     let mut rollbacks: Vec<ActivatedPluginRollback> = Vec::with_capacity(staged_plugins.len());
     let mut summaries: Vec<InstalledPluginSummary> = Vec::with_capacity(staged_plugins.len());
 
@@ -743,7 +742,6 @@ fn activate_staged_batch(
         while let Some(entry) = rollbacks.pop() {
             entry.rollback();
         }
-        let _ = save_installed_registry(root, &previous_registry);
         return Err(err);
     }
 
@@ -979,6 +977,36 @@ mod tests {
         assert!(root.plugins_dir().join("crustarc/plugin.toml").is_file());
     }
 
+    fn stage_test_plugin(root: &CrustRoot, manifest: &PluginManifest, bin: &[u8]) -> StagedPlugin {
+        let bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest,
+            defaults_toml: None,
+            binary_bytes: bin,
+        })
+        .expect("build arc");
+        let staged_dir = tempfile::Builder::new()
+            .prefix(".staging-test-")
+            .tempdir_in(root.plugins_dir())
+            .expect("staged dir");
+        extract_plugin_archive(&bytes, staged_dir.path()).expect("extract");
+        let record = InstalledPluginRecord {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            marketplace: None,
+            source_archive: "test.tar.zst".to_string(),
+            sha256: sha256_hex(&bytes),
+            entrypoint: manifest.entrypoint.clone(),
+            crustcomp_api: manifest.crustcomp_api.clone(),
+            ipc_proto: manifest.ipc_proto.clone(),
+            os: manifest.os.clone(),
+            arch: manifest.arch.clone(),
+            dependencies: manifest.dependencies.clone(),
+            provides: manifest.provides.clone(),
+            consumes: manifest.consumes.clone(),
+        };
+        StagedPlugin { staged_dir, record }
+    }
+
     #[test]
     fn bundle_activation_rolls_back_earlier_members_on_later_failure() {
         let temp = TempDir::new().expect("tempdir");
@@ -998,39 +1026,10 @@ mod tests {
         fs::write(&v1_path, &seed_v1_bytes).expect("write v1");
         install_target(&root, v1_path.to_str().expect("utf8"), false, false).expect("install v1");
 
-        let stage_plugin = |manifest: &PluginManifest, bin: &[u8]| -> StagedPlugin {
-            let bytes = build_plugin_archive_bytes(&PluginArchiveInput {
-                manifest,
-                defaults_toml: None,
-                binary_bytes: bin,
-            })
-            .expect("build arc");
-            let staged_dir = tempfile::Builder::new()
-                .prefix(".staging-test-")
-                .tempdir_in(root.plugins_dir())
-                .expect("staged dir");
-            extract_plugin_archive(&bytes, staged_dir.path()).expect("extract");
-            let record = InstalledPluginRecord {
-                name: manifest.name.clone(),
-                version: manifest.version.clone(),
-                marketplace: None,
-                source_archive: "test.tar.zst".to_string(),
-                sha256: sha256_hex(&bytes),
-                entrypoint: manifest.entrypoint.clone(),
-                crustcomp_api: manifest.crustcomp_api.clone(),
-                ipc_proto: manifest.ipc_proto.clone(),
-                os: manifest.os.clone(),
-                arch: manifest.arch.clone(),
-                dependencies: manifest.dependencies.clone(),
-                provides: manifest.provides.clone(),
-                consumes: manifest.consumes.clone(),
-            };
-            StagedPlugin { staged_dir, record }
-        };
-
-        let seed_v2 = stage_plugin(&sample_manifest("seedcrust", "0.2.0"), b"seed-v2");
-        let fresh_mid = stage_plugin(&sample_manifest("midplugin", "0.1.0"), b"mid-v1");
-        let failing_last = stage_plugin(&sample_manifest("crustarc", "0.1.0"), b"arc-v1");
+        let seed_v2 = stage_test_plugin(&root, &sample_manifest("seedcrust", "0.2.0"), b"seed-v2");
+        let fresh_mid = stage_test_plugin(&root, &sample_manifest("midplugin", "0.1.0"), b"mid-v1");
+        let failing_last =
+            stage_test_plugin(&root, &sample_manifest("crustarc", "0.1.0"), b"arc-v1");
 
         let hook = |name: &str, _dir: &Path| -> Result<(), MarketplaceError> {
             if name == "crustarc" {
@@ -1061,5 +1060,72 @@ mod tests {
         assert_eq!(reg.plugins.len(), 1);
         assert_eq!(reg.plugins[0].name, "seedcrust");
         assert_eq!(reg.plugins[0].version, "0.1.0");
+    }
+
+    #[test]
+    fn failed_mid_bundle_activation_on_fresh_root_does_not_create_installed_toml() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(temp.path().join("root")).expect("root");
+        crust_config::init_root(&root).expect("init root");
+        assert!(!installed_registry_path(&root).exists());
+
+        let first = stage_test_plugin(&root, &sample_manifest("seedcrust", "0.1.0"), b"seed-v1");
+        let second = stage_test_plugin(&root, &sample_manifest("crustarc", "0.1.0"), b"arc-v1");
+
+        let hook = |name: &str, _dir: &Path| -> Result<(), MarketplaceError> {
+            if name == "crustarc" {
+                return Err(MarketplaceError::ActivationFailed {
+                    plugin: name.to_string(),
+                    reason: "simulated mid-bundle failure".to_string(),
+                });
+            }
+            Ok(())
+        };
+
+        let err = activate_staged_batch(&root, vec![(first, false), (second, false)], Some(&hook))
+            .expect_err("expected mid-bundle failure");
+        assert!(matches!(err, MarketplaceError::ActivationFailed { .. }));
+        assert!(!root.plugins_dir().join("seedcrust").exists());
+        assert!(!root.plugins_dir().join("crustarc").exists());
+        assert!(
+            !installed_registry_path(&root).exists(),
+            "failed activation on fresh root must not create installed.toml"
+        );
+    }
+
+    #[test]
+    fn failed_install_does_not_overwrite_concurrently_updated_installed_toml() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(temp.path().join("root")).expect("root");
+        crust_config::init_root(&root).expect("init root");
+
+        let staged = stage_test_plugin(&root, &sample_manifest("failing", "0.1.0"), b"fail-bin");
+
+        let hook = |_name: &str, _dir: &Path| -> Result<(), MarketplaceError> {
+            let mut concurrent = InstalledRegistry::default();
+            let mut rec = stage_test_plugin(
+                &root,
+                &sample_manifest("concurrent-plugin", "1.0.0"),
+                b"concurrent-bin",
+            )
+            .record;
+            rec.source_archive = "concurrent.tar.zst".to_string();
+            concurrent.plugins.push(rec);
+            save_installed_registry(&root, &concurrent)?;
+
+            Err(MarketplaceError::ActivationFailed {
+                plugin: "failing".to_string(),
+                reason: "simulated post-swap failure after concurrent registry update".to_string(),
+            })
+        };
+
+        let err = activate_staged_batch(&root, vec![(staged, false)], Some(&hook))
+            .expect_err("expected activation failure");
+        assert!(matches!(err, MarketplaceError::ActivationFailed { .. }));
+
+        let reg = load_installed_registry(&root).expect("load installed");
+        assert_eq!(reg.plugins.len(), 1);
+        assert_eq!(reg.plugins[0].name, "concurrent-plugin");
+        assert_eq!(reg.plugins[0].version, "1.0.0");
     }
 }
