@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -85,22 +85,8 @@ pub fn export_agent_pack(
 
     let skill_path = skill_dir.join("SKILL.md");
     if force {
-        let tmp = skill_dir.join("SKILL.md.tmp");
-        {
-            let mut file = File::create(&tmp)
-                .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-            file.write_all(EMBEDDED_SKILL_MD.as_bytes())
-                .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-            file.sync_all()
-                .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
-        }
-        fs::rename(&tmp, &skill_path).map_err(|e| {
-            format!(
-                "failed to rename {} -> {}: {e}",
-                tmp.display(),
-                skill_path.display()
-            )
-        })?;
+        crust_config::write_file_atomic(&skill_path, EMBEDDED_SKILL_MD.as_bytes())
+            .map_err(|e| e.to_string())?;
         return Ok(ExportReport {
             skill_path,
             written: true,
