@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -153,6 +155,111 @@ pub fn resolve_config(
     })
 }
 
+/// Resolve per-station `tags` for a batch of stations while loading `base_config` (Layers 1-3),
+/// the `etc/bindings/stations/` directory listing, and each referenced `Binding Profile` at most once.
+///
+/// Stations without a `Station Binding` file on disk are omitted from the returned map and inherit
+/// `base_config.tags()`.
+pub fn resolve_station_tags_batch<'a>(
+    root: &CrustRoot,
+    plugin: &str,
+    base_config: &ResolvedConfig,
+    stations: impl IntoIterator<Item = &'a StationId>,
+) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
+    validate_segment("plugin", plugin)?;
+
+    let station_files = list_station_binding_files(&root.stations_dir())?;
+    let mut tags_map = BTreeMap::new();
+    if station_files.is_empty() {
+        return Ok(tags_map);
+    }
+
+    let mut profile_tags_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
+
+    for station in stations {
+        let file_name = OsString::from(format!("{}.toml", station.file_stem()));
+        if !station_files.contains(&file_name) {
+            continue;
+        }
+
+        let station_path = root.station_binding_path(station);
+        let Some(station_raw) = read_optional_table(&station_path)? else {
+            continue;
+        };
+        let (profile_names, station_layer) =
+            extract_binding_layer(station_raw, plugin, &station_path)?;
+
+        let mut effective_tags: Option<Vec<String>> = None;
+        for profile_name in profile_names {
+            if let Some(cached) = profile_tags_cache.get(&profile_name) {
+                if let Some(tags) = cached {
+                    effective_tags = Some(tags.clone());
+                }
+                continue;
+            }
+
+            validate_segment("profile", &profile_name)?;
+            let profile_path = root.profile_path(&profile_name);
+            let Some(profile_raw) = read_optional_table(&profile_path)? else {
+                return Err(ConfigError::MissingProfile {
+                    profile: profile_name,
+                    path: profile_path,
+                });
+            };
+            let (nested_profiles, profile_layer) =
+                extract_binding_layer(profile_raw, plugin, &profile_path)?;
+            if !nested_profiles.is_empty() {
+                return Err(ConfigError::InvalidBindingField {
+                    path: profile_path,
+                    field: "profiles",
+                    reason: "nested 'profiles' inside a Binding Profile are not supported"
+                        .to_string(),
+                });
+            }
+
+            let profile_tags = profile_layer
+                .contains_key("tags")
+                .then(|| extract_resolved_tags(&profile_layer));
+            if let Some(tags) = &profile_tags {
+                effective_tags = Some(tags.clone());
+            }
+            profile_tags_cache.insert(profile_name, profile_tags);
+        }
+
+        if station_layer.contains_key("tags") {
+            effective_tags = Some(extract_resolved_tags(&station_layer));
+        }
+
+        let resolved_tags = effective_tags.unwrap_or_else(|| base_config.tags().to_vec());
+        tags_map.insert(station.to_string(), resolved_tags);
+    }
+
+    Ok(tags_map)
+}
+
+fn list_station_binding_files(dir: &Path) -> Result<HashSet<OsString>, ConfigError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut files = HashSet::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| ConfigError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        files.insert(entry.file_name());
+    }
+    Ok(files)
+}
+
 fn read_optional_table(path: &Path) -> Result<Option<toml::Table>, ConfigError> {
     let contents = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -306,5 +413,67 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn resolve_station_tags_batch_matches_single_station_resolution() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(dir.path()).expect("root");
+        init_root(&root).expect("init");
+
+        fs::create_dir_all(root.plugins_dir().join("demo")).expect("mkdir");
+        fs::write(
+            root.plugin_defaults_path("demo"),
+            "tags = [\"default-tag\"]\n",
+        )
+        .expect("write defaults");
+        fs::write(
+            root.profile_path("island"),
+            "tags = [\"island\"]\n[plugins.demo]\ntags = [\"plugin-island\"]\n",
+        )
+        .expect("write profile");
+        fs::write(root.profile_path("no_tags"), "sample_rate = 100\n").expect("write no_tags");
+
+        let s1 = StationId::parse("GE.APE").expect("GE.APE");
+        let s2 = StationId::parse("IU.ANMO").expect("IU.ANMO");
+        let s3 = StationId::parse("II.ALE").expect("II.ALE");
+
+        fs::write(
+            root.station_binding_path(&s1),
+            "profiles = [\"island\", \"no_tags\"]\n",
+        )
+        .expect("write GE.APE");
+        fs::write(
+            root.station_binding_path(&s2),
+            "profiles = [\"island\"]\n[plugins.demo]\ntags = [\"station-override\"]\n",
+        )
+        .expect("write IU.ANMO");
+
+        let base = resolve_config(&root, &ResolveRequest::new("demo")).expect("base");
+        let batch =
+            resolve_station_tags_batch(&root, "demo", &base, [&s1, &s2, &s3]).expect("batch");
+
+        assert_eq!(
+            batch.get("GE.APE").map(Vec::as_slice),
+            Some(&["plugin-island".to_string()][..])
+        );
+        assert_eq!(
+            batch.get("IU.ANMO").map(Vec::as_slice),
+            Some(&["station-override".to_string()][..])
+        );
+        assert!(!batch.contains_key("II.ALE"));
+
+        for sta in [&s1, &s2, &s3] {
+            let expected = resolve_config(
+                &root,
+                &ResolveRequest::new("demo").with_station(Some(sta.clone())),
+            )
+            .expect("single");
+            let actual = batch
+                .get(&sta.to_string())
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| base.tags());
+            assert_eq!(actual, expected.tags());
+        }
     }
 }
