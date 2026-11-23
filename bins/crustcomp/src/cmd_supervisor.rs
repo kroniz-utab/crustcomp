@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crust_config::{CrustRoot, StationId};
+use crust_config::{CrustRoot, StationId, write_file_atomic};
 use crust_ipc::{
     FLAG_ERROR, FLAG_JSON, Frame, Handshake, IpcError, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
     accept_uds, connect_uds,
@@ -26,6 +27,10 @@ const BACKOFF_RESET_UPTIME_SECS: u64 = 10;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
+const DAEMON_STOP_BASE_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_STOP_MIN_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_STOP_PER_PLUGIN_MARGIN: Duration = Duration::from_secs(1);
+const LOG_TAIL_CHUNK_BYTES: usize = 64 * 1024;
 
 static DAEMON_SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -132,6 +137,10 @@ fn daemon_pid_path(root: &CrustRoot) -> PathBuf {
     root.var_run_dir().join("crustcompd.pid")
 }
 
+fn daemon_lock_path(root: &CrustRoot) -> PathBuf {
+    root.var_run_dir().join("crustcompd.lock")
+}
+
 fn daemon_sock_path(root: &CrustRoot) -> PathBuf {
     root.var_run_dir().join("crustcompd.sock")
 }
@@ -154,33 +163,10 @@ fn load_enabled(root: &CrustRoot) -> Result<EnabledPlugins, String> {
     toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    {
-        let mut f =
-            File::create(&tmp).map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        format!(
-            "failed to rename {} -> {}: {e}",
-            tmp.display(),
-            path.display()
-        )
-    })
-}
-
 fn save_enabled(root: &CrustRoot, enabled: &EnabledPlugins) -> Result<(), String> {
     let rendered = toml::to_string_pretty(enabled)
         .map_err(|e| format!("failed to serialize enabled.toml: {e}"))?;
-    write_file_atomic(&enabled_path(root), rendered.as_bytes())
+    write_file_atomic(&enabled_path(root), rendered.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// `crustcomp enable <plugins...>`
@@ -227,21 +213,14 @@ pub fn run_start(root: &CrustRoot, foreground: bool, plugins: Vec<String>) -> Re
             "no enabled plugins to start (run 'crustcomp enable <plugin>' first)".to_string(),
         );
     }
-    // Validate dependency order up front before spawning daemon
-    let installed = load_installed_registry(root).map_err(|e| e.to_string())?;
-    let ordered = topo_sort_plugins(&installed, &target_plugins)?;
-    let ordered_names: Vec<String> = ordered.into_iter().map(|r| r.name).collect();
-
-    if foreground {
-        return run_daemon(root, ordered_names);
-    }
 
     let sock_path = daemon_sock_path(root);
-    if sock_path.exists()
+    if !foreground
+        && sock_path.exists()
         && let Ok(resp) = send_daemon_request(
             &sock_path,
             &DaemonRequest::StartPlugins {
-                plugins: ordered_names.clone(),
+                plugins: target_plugins.clone(),
             },
         )
     {
@@ -252,9 +231,18 @@ pub fn run_start(root: &CrustRoot, foreground: bool, plugins: Vec<String>) -> Re
         }
         println!(
             "Started plugins via running crustcompd: {}",
-            ordered_names.join(", ")
+            target_plugins.join(", ")
         );
         return Ok(());
+    }
+
+    // Validate dependency order up front before spawning daemon
+    let installed = load_installed_registry(root).map_err(|e| e.to_string())?;
+    let ordered = topo_sort_plugins(&installed, &target_plugins)?;
+    let ordered_names: Vec<String> = ordered.into_iter().map(|r| r.name).collect();
+
+    if foreground {
+        return run_daemon(root, ordered_names);
     }
 
     spawn_detached_daemon(root, &ordered_names)?;
@@ -279,6 +267,13 @@ pub fn run_start(root: &CrustRoot, foreground: bool, plugins: Vec<String>) -> Re
     ))
 }
 
+fn compute_stop_wait_timeout(plugin_count: usize) -> Duration {
+    let per_plugin = STOP_GRACE_TIMEOUT + DAEMON_STOP_PER_PLUGIN_MARGIN;
+    let scaled = DAEMON_STOP_BASE_TIMEOUT
+        + per_plugin.saturating_mul(u32::try_from(plugin_count).unwrap_or(u32::MAX));
+    scaled.max(DAEMON_STOP_MIN_TIMEOUT)
+}
+
 /// `crustcomp stop [plugins...]`
 pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     let sock_path = daemon_sock_path(root);
@@ -291,18 +286,25 @@ pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     }
 
     let stop_all = plugins.is_empty();
-    let resp = send_daemon_request(
+    let req_timeout = if stop_all {
+        Duration::from_secs(5)
+    } else {
+        compute_stop_wait_timeout(plugins.len())
+    };
+    let resp = send_daemon_request_with_timeout(
         &sock_path,
         &DaemonRequest::StopPlugins {
             plugins: plugins.clone(),
         },
+        req_timeout,
     )?;
     if !resp.ok {
         return Err(resp.message.unwrap_or_else(|| "stop failed".to_string()));
     }
 
     if stop_all {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let plugin_count = resp.status.as_ref().map_or(0, |s| s.plugins.len());
+        let deadline = Instant::now() + compute_stop_wait_timeout(plugin_count);
         while Instant::now() < deadline {
             if !sock_path.exists() && !daemon_pid_path(root).exists() {
                 println!("Stopped all plugins and crustcompd.");
@@ -682,14 +684,89 @@ pub fn run_logs(root: &CrustRoot, plugin: &str, lines: usize) -> Result<(), Stri
     if !path.is_file() {
         return Err(format!("log file not found at {}", path.display()));
     }
-    let raw =
-        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let all_lines: Vec<&str> = raw.lines().collect();
-    let start = all_lines.len().saturating_sub(lines);
-    for line in &all_lines[start..] {
+    for line in read_tail_lines(&path, lines)? {
         println!("{line}");
     }
     Ok(())
+}
+
+fn read_tail_lines(path: &Path, lines: usize) -> Result<Vec<String>, String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    if lines == 0 {
+        return Ok(Vec::new());
+    }
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?
+        .len();
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Skip a single trailing '\n' at EOF so "a\nb\n" has 2 lines, matching str::lines().
+    let mut pos = file_len;
+    let mut last_byte = [0u8; 1];
+    file.seek(SeekFrom::Start(file_len - 1))
+        .map_err(|e| format!("failed to seek {}: {e}", path.display()))?;
+    file.read_exact(&mut last_byte)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if last_byte[0] == b'\n' {
+        pos -= 1;
+    }
+
+    let mut newlines_found = 0usize;
+    let mut start_offset = 0u64;
+    let mut buf = vec![0u8; LOG_TAIL_CHUNK_BYTES];
+
+    while pos > 0 {
+        let chunk_len =
+            usize::try_from(pos.min(LOG_TAIL_CHUNK_BYTES as u64)).unwrap_or(LOG_TAIL_CHUNK_BYTES);
+        let chunk_start = pos - chunk_len as u64;
+        file.seek(SeekFrom::Start(chunk_start))
+            .map_err(|e| format!("failed to seek {}: {e}", path.display()))?;
+        file.read_exact(&mut buf[..chunk_len])
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+
+        let mut found_boundary = false;
+        for idx in (0..chunk_len).rev() {
+            if buf[idx] == b'\n' {
+                newlines_found += 1;
+                if newlines_found == lines {
+                    start_offset = chunk_start + idx as u64 + 1;
+                    found_boundary = true;
+                    break;
+                }
+            }
+        }
+        if found_boundary {
+            break;
+        }
+        pos = chunk_start;
+    }
+
+    file.seek(SeekFrom::Start(start_offset))
+        .map_err(|e| format!("failed to seek {}: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut result = Vec::with_capacity(lines.min(1024));
+    let mut line_buf = Vec::new();
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if line_buf.last() == Some(&b'\n') {
+            line_buf.pop();
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+        }
+        result.push(String::from_utf8_lossy(&line_buf).into_owned());
+    }
+    Ok(result)
 }
 
 /// Internal `crustcomp __daemon` entrypoint.
@@ -698,13 +775,14 @@ pub fn run_daemon(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> 
     fs::create_dir_all(root.var_run_dir()).map_err(|e| format!("failed to create var/run: {e}"))?;
     fs::create_dir_all(root.var_log_dir()).map_err(|e| format!("failed to create var/log: {e}"))?;
 
+    let mut supervisor = Supervisor::new(root.clone())?;
+    supervisor.bind_socket()?;
+
     let target_plugins = resolve_target_plugins(root, plugins)?;
     let installed = load_installed_registry(root).map_err(|e| e.to_string())?;
     let ordered = topo_sort_plugins(&installed, &target_plugins)?;
 
-    let mut supervisor = Supervisor::new(root.clone())?;
     supervisor.start_ordered(&ordered)?;
-    supervisor.bind_socket()?;
     supervisor.serve_loop()
 }
 
@@ -721,6 +799,14 @@ fn resolve_target_plugins(root: &CrustRoot, explicit: Vec<String>) -> Result<Vec
 fn topo_sort_plugins(
     installed: &InstalledRegistry,
     target_names: &[String],
+) -> Result<Vec<InstalledPluginRecord>, String> {
+    topo_sort_plugins_with_running(installed, target_names, &BTreeSet::new())
+}
+
+fn topo_sort_plugins_with_running(
+    installed: &InstalledRegistry,
+    target_names: &[String],
+    running_names: &BTreeSet<&str>,
 ) -> Result<Vec<InstalledPluginRecord>, String> {
     let by_name: BTreeMap<&str, &InstalledPluginRecord> = installed
         .plugins
@@ -743,13 +829,14 @@ fn topo_sort_plugins(
                     "cannot start '{name}': required dependency '{dep}' is not installed"
                 ));
             }
-            if !target_set.contains(dep.as_str()) {
+            if target_set.contains(dep.as_str()) {
+                *in_degree.entry(name).or_insert(0) += 1;
+                dependents.entry(dep.as_str()).or_default().push(name);
+            } else if !running_names.contains(dep.as_str()) {
                 return Err(format!(
                     "cannot start '{name}': required dependency '{dep}' is not enabled"
                 ));
             }
-            *in_degree.entry(name).or_insert(0) += 1;
-            dependents.entry(dep.as_str()).or_default().push(name);
         }
     }
 
@@ -819,6 +906,14 @@ fn spawn_detached_daemon(root: &CrustRoot, ordered_plugins: &[String]) -> Result
 }
 
 fn send_daemon_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+    send_daemon_request_with_timeout(sock_path, req, Duration::from_secs(5))
+}
+
+fn send_daemon_request_with_timeout(
+    sock_path: &Path,
+    req: &DaemonRequest,
+    timeout: Duration,
+) -> Result<DaemonResponse, String> {
     let (mut conn, _peer) =
         connect_uds(sock_path, &Handshake::new("crustcomp-cli")).map_err(|e| {
             format!(
@@ -826,12 +921,8 @@ fn send_daemon_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonRe
                 sock_path.display()
             )
         })?;
-    let _ = conn
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = conn
-        .get_ref()
-        .set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = conn.get_ref().set_read_timeout(Some(timeout));
+    let _ = conn.get_ref().set_write_timeout(Some(timeout));
     conn.send_json(TOPIC_CONTROL_REQ, req)
         .map_err(|e| format!("failed to send request to crustcompd: {e}"))?;
     let (_topic, _flags, resp): (u16, u8, DaemonResponse) = conn
@@ -896,6 +987,22 @@ impl ManagedPlugin {
         }
     }
 
+    fn schedule_backoff(&mut self, reset_on_long_uptime: bool) -> u64 {
+        if reset_on_long_uptime {
+            let ran_secs = self.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            if ran_secs >= BACKOFF_RESET_UPTIME_SECS {
+                self.backoff_ms = INITIAL_BACKOFF_MS;
+            }
+        }
+        let delay = self.backoff_ms;
+        self.backoff_ms = (self.backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+        self.restart_count = self.restart_count.saturating_add(1);
+        self.state = PluginState::Backoff;
+        self.healthy = false;
+        self.next_restart_at = Some(Instant::now() + Duration::from_millis(delay));
+        delay
+    }
+
     fn status(&self) -> PluginRuntimeStatus {
         let pid = self.child.as_ref().map(Child::id);
         let uptime_secs = if self.state == PluginState::Running {
@@ -920,10 +1027,26 @@ impl ManagedPlugin {
     }
 }
 
+fn append_plugin_log_line(root: &CrustRoot, plugin: &str, level: &str, msg: &str) {
+    let line = serde_json::json!({
+        "level": level,
+        "plugin": plugin,
+        "msg": msg,
+    });
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(plugin_log_path(root, plugin))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 struct Supervisor {
     root: CrustRoot,
     plugins: Vec<ManagedPlugin>,
     listener: Option<UnixListener>,
+    _lock_file: File,
     pid_path: PathBuf,
     sock_path: PathBuf,
     last_health_poll: Instant,
@@ -932,14 +1055,43 @@ struct Supervisor {
 
 impl Supervisor {
     fn new(root: CrustRoot) -> Result<Self, String> {
+        fs::create_dir_all(root.var_run_dir())
+            .map_err(|e| format!("failed to create var/run: {e}"))?;
+        let lock_path = daemon_lock_path(&root);
+        let mut lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open lockfile {}: {e}", lock_path.display()))?;
+        // SAFETY: `lock_file` is a valid open descriptor held for the lifetime of `Supervisor`.
+        let flock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if flock_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::WouldBlock {
+                return Err(format!(
+                    "another crustcompd instance is already running (lock held on {})",
+                    lock_path.display()
+                ));
+            }
+            return Err(format!("failed to lock {}: {err}", lock_path.display()));
+        }
+
+        let pid_str = format!("{}\n", std::process::id());
+        let _ = lock_file.set_len(0);
+        let _ = lock_file.write_all(pid_str.as_bytes());
+        let _ = lock_file.sync_data();
+
         let pid_path = daemon_pid_path(&root);
         let sock_path = daemon_sock_path(&root);
-        fs::write(&pid_path, format!("{}\n", std::process::id()))
+        write_file_atomic(&pid_path, pid_str.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", pid_path.display()))?;
         Ok(Self {
             root,
             plugins: Vec::new(),
             listener: None,
+            _lock_file: lock_file,
             pid_path,
             sock_path,
             last_health_poll: Instant::now(),
@@ -977,6 +1129,8 @@ impl Supervisor {
                 if existing.state == PluginState::Running {
                     continue;
                 }
+                existing.backoff_ms = INITIAL_BACKOFF_MS;
+                existing.next_restart_at = None;
             } else {
                 self.plugins.push(ManagedPlugin::new(rec.clone()));
             }
@@ -1062,30 +1216,14 @@ impl Supervisor {
                 if managed.state == PluginState::Stopped {
                     return true;
                 }
-                let ran_secs = managed
-                    .started_at
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                if ran_secs >= BACKOFF_RESET_UPTIME_SECS {
-                    managed.backoff_ms = INITIAL_BACKOFF_MS;
-                }
-                let delay = managed.backoff_ms;
-                managed.backoff_ms = (managed.backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
-                managed.restart_count = managed.restart_count.saturating_add(1);
-                managed.state = PluginState::Backoff;
-                managed.next_restart_at = Some(Instant::now() + Duration::from_millis(delay));
-
-                if let Ok(mut f) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(plugin_log_path(&self.root, &managed.record.name))
-                {
-                    let _ = writeln!(
-                        f,
-                        "{{\"level\":\"WARN\",\"plugin\":\"{}\",\"msg\":\"exited with status {}; restarting in {}ms\"}}",
-                        managed.record.name, status, delay
-                    );
-                }
+                let delay = managed.schedule_backoff(true);
+                let name = managed.record.name.clone();
+                append_plugin_log_line(
+                    &self.root,
+                    &name,
+                    "WARN",
+                    &format!("exited with status {status}; restarting in {delay}ms"),
+                );
                 true
             }
             Ok(None) => false,
@@ -1094,6 +1232,19 @@ impl Supervisor {
     }
 
     fn poll_plugin_health(&mut self, idx: usize) -> bool {
+        self.poll_plugin_with_request(idx, &ControlRequest::Health, false)
+    }
+
+    fn poll_plugin_status(&mut self, idx: usize) -> bool {
+        self.poll_plugin_with_request(idx, &ControlRequest::Status, true)
+    }
+
+    fn poll_plugin_with_request(
+        &mut self,
+        idx: usize,
+        req: &ControlRequest,
+        include_station_lists: bool,
+    ) -> bool {
         let managed = &mut self.plugins[idx];
         if managed.state != PluginState::Running {
             return false;
@@ -1106,15 +1257,17 @@ impl Supervisor {
             managed.healthy = false;
             return false;
         }
-        match send_control_request(&sock, "crustcompd", &ControlRequest::Status) {
+        match send_control_request(&sock, "crustcompd", req) {
             Ok(resp) => {
                 managed.healthy = resp.ok;
                 managed.inventory_mapped = resp.inventory.mapped;
                 managed.inventory_stations = resp.inventory.stations;
                 managed.fencing_generation = resp.fencing_generation;
-                managed.assigned_stations = resp.assigned_stations;
-                managed.scope_rules = resp.scope_rules;
-                managed.visible_stations = resp.visible_stations;
+                if include_station_lists {
+                    managed.assigned_stations = resp.assigned_stations;
+                    managed.scope_rules = resp.scope_rules;
+                    managed.visible_stations = resp.visible_stations;
+                }
                 resp.ok
             }
             Err(_) => {
@@ -1189,7 +1342,7 @@ impl Supervisor {
             DaemonRequest::Status => {
                 for i in 0..self.plugins.len() {
                     self.poll_child_exit(i);
-                    self.poll_plugin_health(i);
+                    self.poll_plugin_status(i);
                 }
                 DaemonResponse {
                     ok: true,
@@ -1198,9 +1351,19 @@ impl Supervisor {
                 }
             }
             DaemonRequest::StartPlugins { plugins } => {
+                for i in 0..self.plugins.len() {
+                    self.poll_child_exit(i);
+                }
+                let running: BTreeSet<String> = self
+                    .plugins
+                    .iter()
+                    .filter(|p| p.state == PluginState::Running)
+                    .map(|p| p.record.name.clone())
+                    .collect();
+                let running_refs: BTreeSet<&str> = running.iter().map(String::as_str).collect();
                 match load_installed_registry(&self.root)
                     .map_err(|e| e.to_string())
-                    .and_then(|reg| topo_sort_plugins(&reg, &plugins))
+                    .and_then(|reg| topo_sort_plugins_with_running(&reg, &plugins, &running_refs))
                     .and_then(|ordered| self.start_ordered(&ordered))
                 {
                     Ok(()) => DaemonResponse {
@@ -1221,7 +1384,7 @@ impl Supervisor {
                     DaemonResponse {
                         ok: true,
                         message: Some("stopping supervisor".to_string()),
-                        status: None,
+                        status: Some(self.snapshot_status()),
                     }
                 } else {
                     self.stop_selected(&plugins);
@@ -1254,8 +1417,18 @@ impl Supervisor {
             if self.plugins[i].state == PluginState::Backoff
                 && let Some(due) = self.plugins[i].next_restart_at
                 && Instant::now() >= due
+                && let Err(err) = self.spawn_plugin(i)
             {
-                let _ = self.spawn_plugin(i);
+                let delay = self.plugins[i].schedule_backoff(false);
+                let name = self.plugins[i].record.name.clone();
+                let msg = format!("{err}; retrying in {delay}ms");
+                let line = serde_json::json!({
+                    "level": "ERROR",
+                    "plugin": name,
+                    "msg": msg,
+                });
+                eprintln!("{line}");
+                append_plugin_log_line(&self.root, &name, "ERROR", &msg);
             }
         }
     }
@@ -1365,5 +1538,138 @@ mod tests {
         };
         let cycle_err = topo_sort_plugins(&cyclic, &["x".to_string(), "y".to_string()]);
         assert!(cycle_err.is_err());
+    }
+
+    #[test]
+    fn topo_sort_allows_already_running_dependencies() {
+        let reg = InstalledRegistry {
+            plugins: vec![
+                fake_record("c", &["b"]),
+                fake_record("b", &["a"]),
+                fake_record("a", &[]),
+            ],
+        };
+        let running = BTreeSet::from(["a"]);
+        let ordered = topo_sort_plugins_with_running(&reg, &["b".to_string()], &running)
+            .expect("b allowed when a already running");
+        assert_eq!(
+            ordered.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["b"]
+        );
+
+        let missing = topo_sort_plugins_with_running(&reg, &["c".to_string()], &running);
+        assert!(
+            missing.is_err(),
+            "c requires b which is neither target nor running"
+        );
+    }
+
+    #[test]
+    fn duplicate_supervisor_rejected_by_flock() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        let first = Supervisor::new(root.clone()).expect("first supervisor acquires flock");
+        let second = Supervisor::new(root);
+        let err = second
+            .err()
+            .expect("second supervisor must be rejected by flock");
+        assert!(err.contains("already running"), "unexpected error: {err}");
+        drop(first);
+    }
+
+    #[test]
+    fn spawn_failure_in_tick_applies_exponential_backoff_and_advances_deadline() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        fs::create_dir_all(root.var_log_dir()).expect("var/log");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        let mut plug = ManagedPlugin::new(fake_record("broken", &[]));
+        plug.state = PluginState::Backoff;
+        plug.next_restart_at = Some(Instant::now() - Duration::from_millis(1));
+        sup.plugins.push(plug);
+
+        let before = Instant::now();
+        sup.tick_plugins();
+        assert_eq!(sup.plugins[0].state, PluginState::Backoff);
+        assert_eq!(sup.plugins[0].restart_count, 1);
+        assert_eq!(sup.plugins[0].backoff_ms, INITIAL_BACKOFF_MS * 2);
+        let first_due = sup.plugins[0]
+            .next_restart_at
+            .expect("first next_restart_at");
+        assert!(first_due > before);
+
+        // Immediate tick before deadline must not busy-loop or increment restart_count
+        sup.tick_plugins();
+        assert_eq!(sup.plugins[0].restart_count, 1);
+        assert_eq!(sup.plugins[0].backoff_ms, INITIAL_BACKOFF_MS * 2);
+
+        // Force due again and ensure second failure doubles backoff again and logs errors
+        sup.plugins[0].next_restart_at = Some(Instant::now() - Duration::from_millis(1));
+        sup.tick_plugins();
+        assert_eq!(sup.plugins[0].restart_count, 2);
+        assert_eq!(sup.plugins[0].backoff_ms, INITIAL_BACKOFF_MS * 4);
+
+        let log_txt = fs::read_to_string(plugin_log_path(&root, "broken")).expect("plugin log");
+        assert!(
+            log_txt.contains("missing at"),
+            "expected logged spawn error, got: {log_txt}"
+        );
+    }
+
+    #[test]
+    fn read_tail_lines_handles_edge_cases_and_multi_chunk_files() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        let empty = tmp.path().join("empty.log");
+        fs::write(&empty, b"").expect("write empty");
+        assert_eq!(
+            read_tail_lines(&empty, 10).expect("empty"),
+            Vec::<String>::new()
+        );
+
+        let single_nl = tmp.path().join("single_nl.log");
+        fs::write(&single_nl, b"\n").expect("write single nl");
+        assert_eq!(read_tail_lines(&single_nl, 5).expect("single nl"), vec![""]);
+
+        let crlf_no_trailing = tmp.path().join("crlf.log");
+        fs::write(&crlf_no_trailing, b"one\r\ntwo\r\nthree").expect("write crlf");
+        assert_eq!(
+            read_tail_lines(&crlf_no_trailing, 2).expect("tail 2"),
+            vec!["two", "three"]
+        );
+        assert_eq!(
+            read_tail_lines(&crlf_no_trailing, 0).expect("tail 0"),
+            Vec::<String>::new()
+        );
+
+        // Multi-chunk (> 256 KiB, > 4x 64 KiB chunk size)
+        let big = tmp.path().join("big.log");
+        let mut content = String::new();
+        for idx in 0..10_000 {
+            content.push_str(&format!(
+                "line-{idx:05}-padding-abcdefghijklmnopqrstuvwxyz\n"
+            ));
+        }
+        assert!(content.len() > LOG_TAIL_CHUNK_BYTES * 4);
+        fs::write(&big, content.as_bytes()).expect("write big");
+
+        let tail = read_tail_lines(&big, 3).expect("tail big");
+        assert_eq!(
+            tail,
+            vec![
+                "line-09997-padding-abcdefghijklmnopqrstuvwxyz",
+                "line-09998-padding-abcdefghijklmnopqrstuvwxyz",
+                "line-09999-padding-abcdefghijklmnopqrstuvwxyz",
+            ]
+        );
+    }
+
+    #[test]
+    fn compute_stop_wait_timeout_scales_with_plugin_count() {
+        assert_eq!(compute_stop_wait_timeout(0), Duration::from_secs(10));
+        assert_eq!(compute_stop_wait_timeout(1), Duration::from_secs(10));
+        assert_eq!(compute_stop_wait_timeout(4), Duration::from_secs(21));
+        assert!(compute_stop_wait_timeout(10) > Duration::from_secs(40));
     }
 }

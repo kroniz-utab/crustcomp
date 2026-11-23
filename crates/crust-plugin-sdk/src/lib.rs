@@ -596,9 +596,9 @@ impl PluginRuntime {
 
     fn dispatch(&mut self, req: ControlRequest) -> ControlResponse {
         match req {
-            ControlRequest::Ping => self.build_response(true, "pong", None),
-            ControlRequest::Health
-            | ControlRequest::Status
+            ControlRequest::Ping => self.build_lightweight_response(true, "pong", None),
+            ControlRequest::Health => self.build_lightweight_response(true, "healthy", None),
+            ControlRequest::Status
             | ControlRequest::InventoryStats
             | ControlRequest::VisibleStations => self.build_response(true, "healthy", None),
             ControlRequest::Reload => match self.ctx.reload() {
@@ -685,6 +685,27 @@ impl PluginRuntime {
                 self.request_shutdown();
                 self.build_response(true, "stopping", None)
             }
+        }
+    }
+
+    fn build_lightweight_response(
+        &self,
+        ok: bool,
+        status: &str,
+        message: Option<String>,
+    ) -> ControlResponse {
+        ControlResponse {
+            ok,
+            plugin: self.ctx.plugin_name().to_string(),
+            status: status.to_string(),
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            inventory: self.ctx.inventory_stats(),
+            assigned_stations: Vec::new(),
+            fencing_generation: self.fencing_generation,
+            scope_rules: Vec::new(),
+            visible_stations: Vec::new(),
+            message,
         }
     }
 
@@ -830,6 +851,16 @@ mod tests {
             let reload = send_control_request(&sock_path, "test-cli", &ControlRequest::Reload)
                 .expect("reload");
             assert_eq!(reload.status, "reloaded");
+
+            let health = send_control_request(&sock_path, "test-cli", &ControlRequest::Health)
+                .expect("health");
+            assert!(health.ok);
+            assert_eq!(health.status, "healthy");
+            assert_eq!(health.inventory.stations, 1);
+            assert_eq!(health.fencing_generation, 7);
+            assert!(health.assigned_stations.is_empty());
+            assert!(health.scope_rules.is_empty());
+            assert!(health.visible_stations.is_empty());
 
             let shut = send_control_request(&sock_path, "test-cli", &ControlRequest::Shutdown)
                 .expect("shutdown");

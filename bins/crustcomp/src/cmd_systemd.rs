@@ -1,5 +1,4 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
@@ -32,7 +31,8 @@ pub fn run(root: &CrustRoot, command: SystemdCommands) -> Result<(), String> {
                     fs::create_dir_all(&dir)
                         .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
                     let unit_path = dir.join("crustcompd.service");
-                    write_unit_atomic(&unit_path, unit.as_bytes())?;
+                    crust_config::write_file_atomic(&unit_path, unit.as_bytes())
+                        .map_err(|e| e.to_string())?;
                     println!("Wrote systemd unit to {}", unit_path.display());
                 }
                 None => {
@@ -92,23 +92,4 @@ fn quote_systemd_exec(raw: &str) -> String {
     } else {
         raw.to_string()
     }
-}
-
-fn write_unit_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("service.tmp");
-    {
-        let mut f =
-            File::create(&tmp).map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        format!(
-            "failed to rename {} -> {}: {e}",
-            tmp.display(),
-            path.display()
-        )
-    })
 }

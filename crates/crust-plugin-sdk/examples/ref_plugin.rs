@@ -5,7 +5,9 @@ use std::process::ExitCode;
 
 use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, log_structured};
 
-struct RefPluginHooks;
+struct RefPluginHooks {
+    shutdown_delay_ms: u64,
+}
 
 impl PluginHooks for RefPluginHooks {
     fn on_reload(&mut self, ctx: &PluginContext) -> Result<(), String> {
@@ -28,6 +30,12 @@ impl PluginHooks for RefPluginHooks {
             let _ = writeln!(file, "{}:{}:{tag}", ctx.plugin_name(), std::process::id());
         }
         Ok(())
+    }
+
+    fn on_shutdown(&mut self) {
+        if self.shutdown_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.shutdown_delay_ms));
+        }
     }
 }
 
@@ -79,8 +87,17 @@ fn run() -> Result<(), String> {
         let _ = writeln!(file, "{plugin_name}");
     }
 
+    let shutdown_delay_ms = ctx
+        .config()
+        .as_value()
+        .get("shutdown_delay_ms")
+        .and_then(|v| v.as_integer())
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or(0);
+
     let mut runtime =
-        PluginRuntime::with_hooks(ctx, Box::new(RefPluginHooks)).map_err(|e| e.to_string())?;
+        PluginRuntime::with_hooks(ctx, Box::new(RefPluginHooks { shutdown_delay_ms }))
+            .map_err(|e| e.to_string())?;
     runtime.run().map_err(|e| e.to_string())?;
     Ok(())
 }

@@ -293,6 +293,39 @@ fn supervisor_dependency_order_status_inventory_logs_crash_backoff_and_stop() {
         "running"
     );
 
+    // Selective restart of dependent plugin succeeds when its dependency (plug-a) is still running
+    let restart_b = run_cli(&root, &["start", "plug-b"]);
+    assert!(
+        restart_b.status.success(),
+        "selective start plug-b failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&restart_b.stdout),
+        String::from_utf8_lossy(&restart_b.stderr)
+    );
+    let after_restart_b: Value =
+        serde_json::from_slice(&run_cli(&root, &["status", "--json"]).stdout)
+            .expect("status after selective restart");
+    assert_eq!(
+        after_restart_b["plugins"]
+            .as_array()
+            .expect("plugins")
+            .iter()
+            .find(|p| p["name"] == "plug-b")
+            .expect("plug-b")["state"],
+        "running"
+    );
+
+    // Duplicate daemon startup is rejected by var/run/crustcompd.lock without clobbering pid
+    let orig_pid = fs::read_to_string(root.join("var/run/crustcompd.pid")).expect("read pid");
+    let dup_fg = run_cli(&root, &["start", "--foreground"]);
+    assert!(
+        !dup_fg.status.success(),
+        "duplicate foreground crustcompd must be rejected"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("var/run/crustcompd.pid")).expect("read pid after dup"),
+        orig_pid
+    );
+
     // Stop cleanly
     let stop = run_cli(&root, &["stop"]);
     assert!(
@@ -304,4 +337,67 @@ fn supervisor_dependency_order_status_inventory_logs_crash_backoff_and_stop() {
     assert!(!root.join("var/run/crustcompd.sock").exists());
     assert!(!root.join("var/run/plug-a.sock").exists());
     assert!(!root.join("var/run/plug-b.sock").exists());
+}
+
+#[test]
+fn cli_logs_tails_large_files_and_stop_scales_across_multiple_slow_plugins() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    let _guard = SupervisorGuard::new(&root);
+
+    assert!(run_cli(&root, &["init"]).status.success());
+
+    // Large-file log tailing (> 512 KiB) returns exact trailing lines
+    let mut big_log = String::new();
+    for idx in 0..12_000 {
+        big_log.push_str(&format!(
+            "{{\"level\":\"INFO\",\"plugin\":\"alpha\",\"msg\":\"entry-{idx:05}-padding-0123456789abcdef\"}}\n"
+        ));
+    }
+    fs::write(root.join("var/log/alpha.log"), big_log.as_bytes()).expect("write big log");
+    let logs = run_cli(&root, &["logs", "alpha", "--lines", "3"]);
+    assert!(
+        logs.status.success(),
+        "logs failed: {}",
+        String::from_utf8_lossy(&logs.stderr)
+    );
+    let log_out = String::from_utf8_lossy(&logs.stdout);
+    let tail_lines: Vec<&str> = log_out.lines().collect();
+    assert_eq!(tail_lines.len(), 3);
+    assert!(tail_lines[0].contains("entry-11997"));
+    assert!(tail_lines[1].contains("entry-11998"));
+    assert!(tail_lines[2].contains("entry-11999"));
+
+    // Multi-plugin shutdown scaling: 4 plugins * 2.7s shutdown delay = ~10.8s (> old 10s limit)
+    let defaults = "shutdown_delay_ms = 2700\n";
+    let names = ["slow-1", "slow-2", "slow-3", "slow-4"];
+    for name in names {
+        let archive = build_plugin_tarball(tmp.path(), name, vec![], Some(defaults));
+        assert!(
+            run_cli(
+                &root,
+                &["plugin", "install", archive.to_str().expect("utf8")]
+            )
+            .status
+            .success()
+        );
+        assert!(run_cli(&root, &["enable", name]).status.success());
+    }
+
+    let start = run_cli(&root, &["start"]);
+    assert!(
+        start.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let stop = run_cli(&root, &["stop"]);
+    assert!(
+        stop.status.success(),
+        "scaled multi-plugin stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop.stdout),
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(!root.join("var/run/crustcompd.pid").exists());
+    assert!(!root.join("var/run/crustcompd.sock").exists());
 }

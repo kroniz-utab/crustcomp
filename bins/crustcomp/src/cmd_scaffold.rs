@@ -139,7 +139,7 @@ pub fn pack_plugin(
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    write_bytes_atomic(&archive_path, &archive_bytes)?;
+    crust_config::write_file_atomic(&archive_path, &archive_bytes).map_err(|e| e.to_string())?;
 
     Ok(PackReport {
         plugin_name: manifest.name,
@@ -334,25 +334,6 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     file.flush()
         .map_err(|e| format!("failed to flush {}: {e}", path.display()))?;
     Ok(())
-}
-
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file =
-            File::create(&tmp).map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        format!(
-            "failed to rename {} -> {}: {e}",
-            tmp.display(),
-            path.display()
-        )
-    })
 }
 
 fn render_plugin_main_rs(name: &str) -> String {
