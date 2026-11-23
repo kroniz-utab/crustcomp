@@ -1,6 +1,9 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod cmd_import;
 mod cmd_inventory;
 mod cmd_marketplace;
+mod cmd_supervisor;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -47,6 +50,51 @@ enum Commands {
     Plugin {
         #[command(subcommand)]
         command: cmd_marketplace::PluginCommands,
+    },
+    /// Enable one or more installed Plugins in etc/enabled.toml
+    Enable {
+        /// Plugin name(s) to enable
+        #[arg(required = true)]
+        plugins: Vec<String>,
+    },
+    /// Disable one or more Plugins in etc/enabled.toml
+    Disable {
+        /// Plugin name(s) to disable
+        #[arg(required = true)]
+        plugins: Vec<String>,
+    },
+    /// Start crustcompd Supervisor and enabled (or named) Plugins in dependency order
+    Start {
+        /// Run crustcompd in the foreground instead of detaching
+        #[arg(long)]
+        foreground: bool,
+        /// Optional explicit Plugin name(s) to start (defaults to etc/enabled.toml)
+        plugins: Vec<String>,
+    },
+    /// Stop named Plugins or all Plugins + crustcompd in reverse dependency order
+    Stop {
+        /// Optional explicit Plugin name(s) to stop (stops all + crustcompd when omitted)
+        plugins: Vec<String>,
+    },
+    /// Report crustcompd Supervisor and Plugin status
+    Status {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tail recent structured log lines from var/log/<plugin>.log
+    Logs {
+        /// Target Plugin name
+        plugin: String,
+        /// Number of trailing lines to print
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Internal detached crustcompd entrypoint
+    #[command(name = "__daemon", hide = true)]
+    Daemon {
+        /// Target Plugin name(s) to supervise
+        plugins: Vec<String>,
     },
 }
 
@@ -130,6 +178,16 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Inventory { command } => cmd_inventory::run(&root, command)?,
         Commands::Marketplace { command } => cmd_marketplace::run_marketplace(&root, command)?,
         Commands::Plugin { command } => cmd_marketplace::run_plugin(&root, command)?,
+        Commands::Enable { plugins } => cmd_supervisor::run_enable(&root, plugins)?,
+        Commands::Disable { plugins } => cmd_supervisor::run_disable(&root, plugins)?,
+        Commands::Start {
+            foreground,
+            plugins,
+        } => cmd_supervisor::run_start(&root, foreground, plugins)?,
+        Commands::Stop { plugins } => cmd_supervisor::run_stop(&root, plugins)?,
+        Commands::Status { json } => cmd_supervisor::run_status(&root, json)?,
+        Commands::Logs { plugin, lines } => cmd_supervisor::run_logs(&root, &plugin, lines)?,
+        Commands::Daemon { plugins } => cmd_supervisor::run_daemon(&root, plugins)?,
     }
 
     Ok(())

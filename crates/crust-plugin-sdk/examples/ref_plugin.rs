@@ -1,0 +1,69 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process::ExitCode;
+
+use crust_plugin_sdk::{PluginContext, PluginRuntime, log_structured};
+
+fn infer_plugin_name() -> Option<String> {
+    if let Ok(name) = std::env::var("CRUSTCOMP_PLUGIN_NAME")
+        && !name.is_empty()
+    {
+        return Some(name);
+    }
+    if let Some(arg) = std::env::args().nth(1)
+        && !arg.is_empty()
+    {
+        return Some(arg);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+}
+
+fn run() -> Result<(), String> {
+    let plugin_name =
+        infer_plugin_name().ok_or_else(|| "cannot determine plugin name".to_string())?;
+    let ctx = PluginContext::load(&plugin_name).map_err(|e| e.to_string())?;
+
+    if let Some(marker) = ctx
+        .config()
+        .as_value()
+        .get("crash_once_marker")
+        .and_then(|v| v.as_str())
+    {
+        let marker_path = Path::new(marker);
+        if marker_path.exists() {
+            let _ = fs::remove_file(marker_path);
+            log_structured("ERROR", &plugin_name, "simulated crash marker triggered");
+            std::process::exit(1);
+        }
+    }
+
+    if let Some(startup_log) = ctx
+        .config()
+        .as_value()
+        .get("startup_log")
+        .and_then(|v| v.as_str())
+        && let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(startup_log)
+    {
+        let _ = writeln!(file, "{plugin_name}");
+    }
+
+    let mut runtime = PluginRuntime::new(ctx).map_err(|e| e.to_string())?;
+    runtime.run().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

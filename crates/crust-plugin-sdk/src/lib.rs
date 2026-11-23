@@ -1,0 +1,641 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+//! Plugin runtime SDK for out-of-process CrustComP Plugins.
+
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crust_config::{CrustRoot, ResolveRequest, ResolvedConfig, resolve_config};
+use crust_inventory::{InventoryError, InventoryReader, MmapInventory};
+use crust_ipc::{
+    FLAG_ERROR, FLAG_JSON, Frame, Handshake, IpcError, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
+    accept_uds, connect_uds,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    SIGNAL_SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+fn install_signal_handlers() -> Result<(), PluginSdkError> {
+    SIGNAL_SHUTDOWN.store(false, Ordering::Relaxed);
+    // SAFETY: `sigaction` is initialized zeroed with a plain async-signal-safe handler
+    // that only stores to an `AtomicBool`.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handle_signal as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
+        if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0 {
+            return Err(PluginSdkError::Io(std::io::Error::last_os_error()));
+        }
+        if libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut()) != 0 {
+            return Err(PluginSdkError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+/// Errors returned by `crust-plugin-sdk`.
+#[derive(Debug, Error)]
+pub enum PluginSdkError {
+    /// Configuration resolution failed.
+    #[error("configuration error: {0}")]
+    Config(#[from] crust_config::ConfigError),
+    /// Inventory mmap cache error.
+    #[error("inventory error: {0}")]
+    Inventory(#[from] crust_inventory::InventoryError),
+    /// IPC transport or framing error.
+    #[error("IPC error: {0}")]
+    Ipc(#[from] crust_ipc::IpcError),
+    /// Unexpected control response payload.
+    #[error("unexpected control response: {0}")]
+    Protocol(String),
+    /// I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Summary of the read-only `var/cache/inventory.rkyv` mapping inside a Plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryStats {
+    /// Whether `var/cache/inventory.rkyv` is currently mapped.
+    pub mapped: bool,
+    /// Number of networks in the mapped snapshot.
+    pub networks: usize,
+    /// Number of stations in the mapped snapshot.
+    pub stations: usize,
+    /// Number of channels in the mapped snapshot.
+    pub channels: usize,
+    /// Binary schema version of the mapped snapshot.
+    pub schema_version: Option<u32>,
+    /// Source identifier recorded in the mapped snapshot.
+    pub source: Option<String>,
+}
+
+/// Control-plane RPC requests sent over `var/run/<plugin>.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlRequest {
+    /// Liveness check.
+    Ping,
+    /// Health check (used by `crustcompd` dependency readiness polling).
+    Health,
+    /// Full runtime status including inventory and station assignment state.
+    Status,
+    /// Query mapped `inventory.rkyv` counts.
+    InventoryStats,
+    /// Reload layered configuration and remap `var/cache/inventory.rkyv`.
+    Reload,
+    /// Update station Assignments at a fencing generation (Issue #7 / `crust-coord`).
+    AssignStations {
+        /// Monotonic fencing generation.
+        generation: u64,
+        /// Assigned `NET.STA` identifiers.
+        stations: Vec<String>,
+    },
+    /// Update active `Scope` visibility filter rules (Issue #7 / `crust-scope`).
+    SetScope {
+        /// Scope filter rules.
+        rules: Vec<String>,
+    },
+    /// Request graceful shutdown.
+    Shutdown,
+}
+
+/// Control-plane RPC response returned by [`PluginRuntime`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlResponse {
+    /// Whether the operation succeeded.
+    pub ok: bool,
+    /// Plugin name.
+    pub plugin: String,
+    /// Human-readable status string (`"healthy"`, `"reloaded"`, etc.).
+    pub status: String,
+    /// OS process ID of the running Plugin.
+    pub pid: u32,
+    /// Process uptime in seconds.
+    pub uptime_secs: u64,
+    /// Mapped inventory statistics.
+    pub inventory: InventoryStats,
+    /// Currently assigned stations (when managed by an Orchestrator).
+    pub assigned_stations: Vec<String>,
+    /// Current fencing generation.
+    pub fencing_generation: u64,
+    /// Active `Scope` rules.
+    pub scope_rules: Vec<String>,
+    /// Optional diagnostic or error detail.
+    pub message: Option<String>,
+}
+
+/// Extensibility hooks implemented by individual Plugins (e.g., Issue #7 reload, assignments, scope).
+pub trait PluginHooks: Send {
+    /// Invoked after `PluginContext::reload()` succeeds on a `Reload` RPC.
+    fn on_reload(&mut self, _ctx: &PluginContext) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Invoked when an Orchestrator updates station `Assignments` at `generation`.
+    fn on_assign_stations(&mut self, _generation: u64, _stations: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Invoked when `Scope` visibility rules are updated.
+    fn on_scope_filter(&mut self, _rules: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Invoked right before socket cleanup on shutdown.
+    fn on_shutdown(&mut self) {}
+}
+
+/// Default no-op [`PluginHooks`] implementation.
+pub struct DefaultPluginHooks;
+impl PluginHooks for DefaultPluginHooks {}
+
+/// Emit a structured JSON log line to stdout (captured by `crustcompd` into `var/log/<plugin>.log`).
+pub fn log_structured(level: &str, plugin: &str, msg: &str) {
+    let ts_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = serde_json::json!({
+        "ts_unix": ts_unix,
+        "level": level,
+        "plugin": plugin,
+        "pid": std::process::id(),
+        "msg": msg,
+    });
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Loaded Plugin environment: `$CRUSTCOMP_ROOT`, resolved 6-layer config, and optional `MmapInventory`.
+pub struct PluginContext {
+    root: CrustRoot,
+    plugin_name: String,
+    config: ResolvedConfig,
+    inventory: Option<MmapInventory>,
+}
+
+impl PluginContext {
+    /// Load context by resolving `$CRUSTCOMP_ROOT` from environment or `$HOME/.crustcomp`.
+    pub fn load(plugin_name: impl Into<String>) -> Result<Self, PluginSdkError> {
+        let root = CrustRoot::resolve(None)?;
+        Self::load_with_root(root, plugin_name)
+    }
+
+    /// Load context against an explicit [`CrustRoot`].
+    pub fn load_with_root(
+        root: CrustRoot,
+        plugin_name: impl Into<String>,
+    ) -> Result<Self, PluginSdkError> {
+        let plugin_name = plugin_name.into();
+        let config = resolve_config(&root, &ResolveRequest::new(&plugin_name))?;
+        let inventory = open_optional_inventory(&root)?;
+        Ok(Self {
+            root,
+            plugin_name,
+            config,
+            inventory,
+        })
+    }
+
+    /// Re-resolve configuration and remap `var/cache/inventory.rkyv` if present.
+    pub fn reload(&mut self) -> Result<(), PluginSdkError> {
+        self.config = resolve_config(&self.root, &ResolveRequest::new(&self.plugin_name))?;
+        self.inventory = open_optional_inventory(&self.root)?;
+        Ok(())
+    }
+
+    /// Resolved `$CRUSTCOMP_ROOT`.
+    pub fn root(&self) -> &CrustRoot {
+        &self.root
+    }
+
+    /// Plugin name.
+    pub fn plugin_name(&self) -> &str {
+        &self.plugin_name
+    }
+
+    /// Resolved 6-layer TOML configuration.
+    pub fn config(&self) -> &ResolvedConfig {
+        &self.config
+    }
+
+    /// Optional read-only `MmapInventory` (`var/cache/inventory.rkyv`).
+    pub fn inventory(&self) -> Option<&MmapInventory> {
+        self.inventory.as_ref()
+    }
+
+    /// Summary metrics for the mapped inventory cache.
+    pub fn inventory_stats(&self) -> InventoryStats {
+        match &self.inventory {
+            Some(inv) => InventoryStats {
+                mapped: true,
+                networks: inv.network_count(),
+                stations: inv.station_count(),
+                channels: inv.channel_count(),
+                schema_version: Some(inv.schema_version()),
+                source: Some(inv.source().to_string()),
+            },
+            None => InventoryStats::default(),
+        }
+    }
+
+    /// Control Unix Domain Socket path (`$CRUSTCOMP_ROOT/var/run/<plugin>.sock`).
+    pub fn socket_path(&self) -> PathBuf {
+        self.root
+            .var_run_dir()
+            .join(format!("{}.sock", self.plugin_name))
+    }
+}
+
+fn open_optional_inventory(root: &CrustRoot) -> Result<Option<MmapInventory>, PluginSdkError> {
+    match MmapInventory::open_root(root) {
+        Ok(inv) => Ok(Some(inv)),
+        Err(InventoryError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(PluginSdkError::Inventory(err)),
+    }
+}
+
+/// Out-of-process Plugin runtime binding `var/run/<plugin>.sock` and handling control RPCs & signals.
+pub struct PluginRuntime {
+    ctx: PluginContext,
+    hooks: Box<dyn PluginHooks>,
+    socket_path: PathBuf,
+    listener: Option<UnixListener>,
+    started_at: Instant,
+    assigned_stations: Vec<String>,
+    fencing_generation: u64,
+    scope_rules: Vec<String>,
+    shutdown: AtomicBool,
+}
+
+impl PluginRuntime {
+    /// Construct a runtime with default no-op hooks.
+    pub fn new(ctx: PluginContext) -> Result<Self, PluginSdkError> {
+        Self::with_hooks(ctx, Box::new(DefaultPluginHooks))
+    }
+
+    /// Construct a runtime with custom [`PluginHooks`].
+    pub fn with_hooks(
+        ctx: PluginContext,
+        hooks: Box<dyn PluginHooks>,
+    ) -> Result<Self, PluginSdkError> {
+        let socket_path = ctx.socket_path();
+        Ok(Self {
+            ctx,
+            hooks,
+            socket_path,
+            listener: None,
+            started_at: Instant::now(),
+            assigned_stations: Vec::new(),
+            fencing_generation: 0,
+            scope_rules: Vec::new(),
+            shutdown: AtomicBool::new(false),
+        })
+    }
+
+    /// Bind `var/run/<plugin>.sock` (cleaning up any stale socket file first).
+    pub fn bind(&mut self) -> Result<(), PluginSdkError> {
+        if self.listener.is_some() {
+            return Ok(());
+        }
+        if let Some(parent) = self.socket_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::remove_file(&self.socket_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(PluginSdkError::Io(err)),
+        }
+        let listener = UnixListener::bind(&self.socket_path)?;
+        listener.set_nonblocking(true)?;
+        self.listener = Some(listener);
+        log_structured(
+            "INFO",
+            self.ctx.plugin_name(),
+            &format!("bound control socket {}", self.socket_path.display()),
+        );
+        Ok(())
+    }
+
+    /// Process pending control connections once. Returns `false` once shutdown is requested.
+    pub fn step_once(&mut self) -> Result<bool, PluginSdkError> {
+        if self.should_stop() {
+            self.cleanup();
+            return Ok(false);
+        }
+        if self.listener.is_none() {
+            self.bind()?;
+        }
+
+        loop {
+            if self.should_stop() {
+                self.cleanup();
+                return Ok(false);
+            }
+            let accept_res = match self.listener.as_ref() {
+                Some(listener) => listener.accept(),
+                None => return Ok(false),
+            };
+            match accept_res {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    self.handle_connection(stream);
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(err) => return Err(PluginSdkError::Io(err)),
+            }
+        }
+
+        if self.should_stop() {
+            self.cleanup();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Run the Plugin control loop until `SIGTERM`, `SIGINT`, or `ControlRequest::Shutdown`.
+    pub fn run(&mut self) -> Result<(), PluginSdkError> {
+        install_signal_handlers()?;
+        self.bind()?;
+        log_structured("INFO", self.ctx.plugin_name(), "plugin runtime started");
+        while self.step_once()? {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        log_structured("INFO", self.ctx.plugin_name(), "plugin runtime stopped");
+        Ok(())
+    }
+
+    /// Signal the runtime loop to stop cleanly.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    /// Path to the bound control socket.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    fn should_stop(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed) || SIGNAL_SHUTDOWN.load(Ordering::Relaxed)
+    }
+
+    fn handle_connection(&mut self, stream: std::os::unix::net::UnixStream) {
+        let local = Handshake::new(self.ctx.plugin_name());
+        let (mut conn, _peer) = match accept_uds(stream, &local) {
+            Ok(pair) => pair,
+            Err(err) => {
+                log_structured(
+                    "WARN",
+                    self.ctx.plugin_name(),
+                    &format!("control handshake failed: {err}"),
+                );
+                return;
+            }
+        };
+
+        let (topic, _flags, req): (u16, u8, ControlRequest) = match conn.recv_json() {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let err_resp = self.build_response(false, "error", Some(err.to_string()));
+                let _ = conn.send_frame(&Frame {
+                    topic_id: TOPIC_CONTROL_RESP,
+                    flags: FLAG_JSON | FLAG_ERROR,
+                    payload: serde_json::to_vec(&err_resp).unwrap_or_default(),
+                });
+                return;
+            }
+        };
+
+        if topic != TOPIC_CONTROL_REQ {
+            let err_resp = self.build_response(
+                false,
+                "error",
+                Some(format!("unexpected control topic {topic}")),
+            );
+            let _ = conn.send_frame(&Frame {
+                topic_id: TOPIC_CONTROL_RESP,
+                flags: FLAG_JSON | FLAG_ERROR,
+                payload: serde_json::to_vec(&err_resp).unwrap_or_default(),
+            });
+            return;
+        }
+
+        let resp = self.dispatch(req);
+        let _ = conn.send_json(TOPIC_CONTROL_RESP, &resp);
+    }
+
+    fn dispatch(&mut self, req: ControlRequest) -> ControlResponse {
+        match req {
+            ControlRequest::Ping => self.build_response(true, "pong", None),
+            ControlRequest::Health | ControlRequest::Status | ControlRequest::InventoryStats => {
+                self.build_response(true, "healthy", None)
+            }
+            ControlRequest::Reload => match self.ctx.reload() {
+                Ok(()) => match self.hooks.on_reload(&self.ctx) {
+                    Ok(()) => {
+                        log_structured(
+                            "INFO",
+                            self.ctx.plugin_name(),
+                            "reloaded config and inventory",
+                        );
+                        self.build_response(true, "reloaded", None)
+                    }
+                    Err(msg) => self.build_response(false, "reload_failed", Some(msg)),
+                },
+                Err(err) => self.build_response(false, "reload_failed", Some(err.to_string())),
+            },
+            ControlRequest::AssignStations {
+                generation,
+                stations,
+            } => {
+                if generation < self.fencing_generation {
+                    return self.build_response(
+                        false,
+                        "stale_generation",
+                        Some(format!(
+                            "fencing generation {generation} < current {}",
+                            self.fencing_generation
+                        )),
+                    );
+                }
+                match self.hooks.on_assign_stations(generation, &stations) {
+                    Ok(()) => {
+                        self.fencing_generation = generation;
+                        self.assigned_stations = stations;
+                        self.build_response(true, "assigned", None)
+                    }
+                    Err(msg) => self.build_response(false, "assign_failed", Some(msg)),
+                }
+            }
+            ControlRequest::SetScope { rules } => match self.hooks.on_scope_filter(&rules) {
+                Ok(()) => {
+                    self.scope_rules = rules;
+                    self.build_response(true, "scoped", None)
+                }
+                Err(msg) => self.build_response(false, "scope_failed", Some(msg)),
+            },
+            ControlRequest::Shutdown => {
+                self.request_shutdown();
+                self.build_response(true, "stopping", None)
+            }
+        }
+    }
+
+    fn build_response(&self, ok: bool, status: &str, message: Option<String>) -> ControlResponse {
+        ControlResponse {
+            ok,
+            plugin: self.ctx.plugin_name().to_string(),
+            status: status.to_string(),
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            inventory: self.ctx.inventory_stats(),
+            assigned_stations: self.assigned_stations.clone(),
+            fencing_generation: self.fencing_generation,
+            scope_rules: self.scope_rules.clone(),
+            message,
+        }
+    }
+
+    fn cleanup(&mut self) {
+        self.hooks.on_shutdown();
+        if self.listener.take().is_some() {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+impl Drop for PluginRuntime {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Send one [`ControlRequest`] over `var/run/<plugin>.sock` and decode the [`ControlResponse`].
+pub fn send_control_request(
+    socket_path: &Path,
+    client_name: &str,
+    request: &ControlRequest,
+) -> Result<ControlResponse, PluginSdkError> {
+    let (mut conn, _peer) = connect_uds(socket_path, &Handshake::new(client_name))?;
+    let _ = conn
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = conn
+        .get_ref()
+        .set_write_timeout(Some(Duration::from_secs(2)));
+    conn.send_json(TOPIC_CONTROL_REQ, request)?;
+    let (topic, _flags, resp): (u16, u8, ControlResponse) = conn.recv_json()?;
+    if topic != TOPIC_CONTROL_RESP {
+        return Err(PluginSdkError::Protocol(format!(
+            "expected control response topic {TOPIC_CONTROL_RESP}, got {topic}"
+        )));
+    }
+    if resp.status == "error" && !resp.ok {
+        return Err(PluginSdkError::Ipc(IpcError::MalformedFrame(
+            resp.message.unwrap_or_else(|| "control error".to_string()),
+        )));
+    }
+    Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crust_config::init_root;
+    use crust_inventory::sync_inventory;
+    use std::fs;
+    use std::thread;
+    use tempfile::TempDir;
+
+    #[test]
+    fn runtime_maps_inventory_and_handles_control_and_shutdown() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(dir.path()).expect("root");
+        init_root(&root).expect("init root");
+
+        let stationxml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Source>TEST</Source>
+  <Created>2026-01-01T00:00:00Z</Created>
+  <Network code="IU">
+    <Station code="ANMO">
+      <Latitude>34.9</Latitude>
+      <Longitude>-106.4</Longitude>
+      <Elevation>1820.0</Elevation>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+        fs::write(root.inventory_dir().join("anmo.xml"), stationxml).expect("write xml");
+        sync_inventory(&root).expect("sync inventory");
+
+        let ctx = PluginContext::load_with_root(root.clone(), "demo").expect("load ctx");
+        assert!(ctx.inventory().is_some());
+        assert_eq!(ctx.inventory_stats().stations, 1);
+
+        let sock_path = ctx.socket_path();
+        let mut runtime = PluginRuntime::new(ctx).expect("new runtime");
+        runtime.bind().expect("bind uds");
+
+        let client = thread::spawn(move || {
+            let resp =
+                send_control_request(&sock_path, "test-cli", &ControlRequest::InventoryStats)
+                    .expect("query inventory stats");
+            assert!(resp.ok);
+            assert!(resp.inventory.mapped);
+            assert_eq!(resp.inventory.stations, 1);
+
+            let assign = send_control_request(
+                &sock_path,
+                "test-cli",
+                &ControlRequest::AssignStations {
+                    generation: 7,
+                    stations: vec!["IU.ANMO".to_string()],
+                },
+            )
+            .expect("assign stations");
+            assert_eq!(assign.fencing_generation, 7);
+            assert_eq!(assign.assigned_stations, vec!["IU.ANMO".to_string()]);
+
+            let scope = send_control_request(
+                &sock_path,
+                "test-cli",
+                &ControlRequest::SetScope {
+                    rules: vec!["net:IU".to_string()],
+                },
+            )
+            .expect("set scope");
+            assert_eq!(scope.scope_rules, vec!["net:IU".to_string()]);
+
+            let reload = send_control_request(&sock_path, "test-cli", &ControlRequest::Reload)
+                .expect("reload");
+            assert_eq!(reload.status, "reloaded");
+
+            let shut = send_control_request(&sock_path, "test-cli", &ControlRequest::Shutdown)
+                .expect("shutdown");
+            assert!(shut.ok);
+        });
+
+        while runtime.step_once().expect("step") {}
+        client.join().expect("client join");
+        assert!(!root.var_run_dir().join("demo.sock").exists());
+    }
+}

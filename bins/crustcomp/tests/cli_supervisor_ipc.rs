@@ -1,0 +1,307 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crust_marketplace::{PluginArchiveInput, PluginManifest, build_plugin_archive_bytes};
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn crustcomp_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_crustcomp")
+}
+
+fn ref_plugin_bin() -> &'static PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("bins dir")
+            .parent()
+            .expect("workspace root");
+        let target_dir = workspace_root.join("target").join("test-ref-plugin");
+        let status = Command::new("cargo")
+            .current_dir(workspace_root)
+            .args([
+                "build",
+                "--package",
+                "crust-plugin-sdk",
+                "--example",
+                "ref_plugin",
+                "--target-dir",
+            ])
+            .arg(&target_dir)
+            .status()
+            .expect("build ref_plugin example");
+        assert!(status.success(), "building ref_plugin example must succeed");
+        target_dir.join("debug").join("examples").join("ref_plugin")
+    })
+}
+
+struct SupervisorGuard {
+    root: PathBuf,
+}
+
+impl SupervisorGuard {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for SupervisorGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(crustcomp_bin())
+            .arg("--root")
+            .arg(&self.root)
+            .arg("stop")
+            .output();
+    }
+}
+
+fn run_cli(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(crustcomp_bin())
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("execute crustcomp CLI")
+}
+
+fn build_plugin_tarball(
+    dir: &Path,
+    name: &str,
+    dependencies: Vec<String>,
+    defaults_toml: Option<&str>,
+) -> PathBuf {
+    let bin_bytes = fs::read(ref_plugin_bin()).expect("read ref_plugin binary");
+    let manifest = PluginManifest {
+        name: name.to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(format!("Reference test plugin {name}")),
+        entrypoint: name.to_string(),
+        crustcomp_api: "^0.1.0".to_string(),
+        ipc_proto: "1.0".to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        dependencies,
+        provides: vec![format!("{name}.v1")],
+        consumes: Vec::new(),
+    };
+    let archive_bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+        manifest: &manifest,
+        defaults_toml,
+        binary_bytes: &bin_bytes,
+    })
+    .expect("build plugin .tar.zst");
+    let archive_path = dir.join(format!("{name}-0.1.0.tar.zst"));
+    fs::write(&archive_path, archive_bytes).expect("write archive");
+    archive_path
+}
+
+#[test]
+fn enable_requires_installed_plugin_and_persists_enabled_toml() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    assert!(run_cli(&root, &["init"]).status.success());
+
+    let fail_enable = run_cli(&root, &["enable", "nonexistent"]);
+    assert!(
+        !fail_enable.status.success(),
+        "enabling an uninstalled plugin must fail"
+    );
+
+    let archive = build_plugin_tarball(tmp.path(), "alpha", vec![], None);
+    let install = run_cli(
+        &root,
+        &["plugin", "install", archive.to_str().expect("utf8")],
+    );
+    assert!(
+        install.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let enable = run_cli(&root, &["enable", "alpha"]);
+    assert!(
+        enable.status.success(),
+        "enable failed: {}",
+        String::from_utf8_lossy(&enable.stderr)
+    );
+    let enabled_toml =
+        fs::read_to_string(root.join("etc").join("enabled.toml")).expect("read etc/enabled.toml");
+    assert!(enabled_toml.contains("alpha"));
+
+    let disable = run_cli(&root, &["disable", "alpha"]);
+    assert!(disable.status.success());
+    let enabled_after = fs::read_to_string(root.join("etc").join("enabled.toml"))
+        .expect("read etc/enabled.toml after disable");
+    assert!(!enabled_after.contains("alpha"));
+}
+
+#[test]
+fn supervisor_dependency_order_status_inventory_logs_crash_backoff_and_stop() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    let _guard = SupervisorGuard::new(&root);
+
+    assert!(run_cli(&root, &["init"]).status.success());
+
+    // Sync one station into inventory.rkyv
+    let stationxml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Source>TEST</Source>
+  <Created>2026-01-01T00:00:00Z</Created>
+  <Network code="IU">
+    <Station code="ANMO">
+      <Latitude>34.9</Latitude>
+      <Longitude>-106.4</Longitude>
+      <Elevation>1820.0</Elevation>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+    fs::write(root.join("etc/inventory/anmo.xml"), stationxml).expect("write stationxml");
+    assert!(run_cli(&root, &["inventory", "sync"]).status.success());
+
+    let startup_order_file = tmp.path().join("startup_order.log");
+    let crash_marker = tmp.path().join("crash_once.marker");
+    fs::write(&crash_marker, b"crash").expect("write crash marker");
+
+    let defaults_a = format!("startup_log = \"{}\"\n", startup_order_file.display());
+    let defaults_b = format!(
+        "startup_log = \"{}\"\ncrash_once_marker = \"{}\"\n",
+        startup_order_file.display(),
+        crash_marker.display()
+    );
+
+    let archive_a = build_plugin_tarball(tmp.path(), "plug-a", vec![], Some(&defaults_a));
+    let archive_b = build_plugin_tarball(
+        tmp.path(),
+        "plug-b",
+        vec!["plug-a".to_string()],
+        Some(&defaults_b),
+    );
+
+    assert!(
+        run_cli(
+            &root,
+            &["plugin", "install", archive_a.to_str().expect("utf8")]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_cli(
+            &root,
+            &["plugin", "install", archive_b.to_str().expect("utf8")]
+        )
+        .status
+        .success()
+    );
+
+    // Enable in reverse dependency order to verify topological sort
+    assert!(run_cli(&root, &["enable", "plug-b"]).status.success());
+    assert!(run_cli(&root, &["enable", "plug-a"]).status.success());
+
+    let start = run_cli(&root, &["start"]);
+    assert!(
+        start.status.success(),
+        "crustcomp start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start.stdout),
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    // Wait for plug-b to recover from its simulated crash via exponential backoff
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut final_status: Option<Value> = None;
+    while Instant::now() < deadline {
+        let out = run_cli(&root, &["status", "--json"]);
+        if out.status.success() {
+            let parsed: Value =
+                serde_json::from_slice(&out.stdout).expect("valid status --json output");
+            let plugins = parsed["plugins"].as_array().expect("plugins array");
+            let b = plugins.iter().find(|p| p["name"] == "plug-b");
+            if let Some(b_entry) = b
+                && b_entry["state"] == "running"
+                && b_entry["healthy"] == true
+                && b_entry["restart_count"].as_u64().unwrap_or(0) >= 1
+            {
+                final_status = Some(parsed);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let status =
+        final_status.expect("plug-b should recover and report running with restart_count >= 1");
+    assert_eq!(status["daemon_running"], true);
+    let plugins = status["plugins"].as_array().expect("plugins");
+    let a = plugins
+        .iter()
+        .find(|p| p["name"] == "plug-a")
+        .expect("plug-a");
+    assert_eq!(a["state"], "running");
+    assert_eq!(a["healthy"], true);
+    assert_eq!(a["inventory_mapped"], true);
+    assert_eq!(a["inventory_stations"], 1);
+
+    // Verify dependency order: plug-a started before plug-b
+    let order = fs::read_to_string(&startup_order_file).expect("read startup order");
+    let lines: Vec<&str> = order.lines().collect();
+    assert!(
+        lines.len() >= 2 && lines[0] == "plug-a" && lines[1] == "plug-b",
+        "expected plug-a before plug-b, got {lines:?}"
+    );
+
+    // Verify logs command
+    let logs = run_cli(&root, &["logs", "plug-a", "--lines", "20"]);
+    assert!(logs.status.success());
+    let logs_txt = String::from_utf8_lossy(&logs.stdout);
+    assert!(
+        logs_txt.contains("plug-a"),
+        "expected structured logs for plug-a, got: {logs_txt}"
+    );
+
+    // Stop one plugin selectively while keeping plug-a and crustcompd running
+    let stop_b = run_cli(&root, &["stop", "plug-b"]);
+    assert!(
+        stop_b.status.success(),
+        "crustcomp stop plug-b failed: {}",
+        String::from_utf8_lossy(&stop_b.stderr)
+    );
+    let partial_status: Value =
+        serde_json::from_slice(&run_cli(&root, &["status", "--json"]).stdout)
+            .expect("status after partial stop");
+    assert_eq!(partial_status["daemon_running"], true);
+    let partial_plugins = partial_status["plugins"].as_array().expect("plugins");
+    assert_eq!(
+        partial_plugins
+            .iter()
+            .find(|p| p["name"] == "plug-b")
+            .expect("plug-b")["state"],
+        "stopped"
+    );
+    assert_eq!(
+        partial_plugins
+            .iter()
+            .find(|p| p["name"] == "plug-a")
+            .expect("plug-a")["state"],
+        "running"
+    );
+
+    // Stop cleanly
+    let stop = run_cli(&root, &["stop"]);
+    assert!(
+        stop.status.success(),
+        "crustcomp stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(!root.join("var/run/crustcompd.pid").exists());
+    assert!(!root.join("var/run/crustcompd.sock").exists());
+    assert!(!root.join("var/run/plug-a.sock").exists());
+    assert!(!root.join("var/run/plug-b.sock").exists());
+}
