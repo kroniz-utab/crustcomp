@@ -13,7 +13,7 @@ pub use protocol::{
     IPC_PROTO_MINOR, MAX_FRAME_PAYLOAD_LEN, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP, TOPIC_EVENT,
     TOPIC_HEARTBEAT, TOPIC_WAVEFORM,
 };
-pub use shm::{ReadOutcome, ShmRingReader, ShmRingWriter, parse_shm_uri};
+pub use shm::{ReadOutcome, ShmRingReader, ShmRingWriter, parse_shm_uri, resolve_shm_uri};
 pub use transport::{
     DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_UDS_HANDSHAKE_TIMEOUT, FrameConn, accept_tls,
     accept_tls_with_timeout, accept_uds, accept_uds_with_timeout, bind_uds_listener, connect_tls,
