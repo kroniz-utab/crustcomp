@@ -29,7 +29,8 @@ const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_START_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_START_MIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_START_PER_PLUGIN_MARGIN: Duration = Duration::from_secs(1);
-const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_STOP_GRACE_TIMEOUT_SECS: u64 = 3600;
 const DAEMON_STOP_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_STOP_MIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_STOP_PER_PLUGIN_MARGIN: Duration = Duration::from_secs(1);
@@ -298,13 +299,148 @@ fn compute_start_wait_timeout(plugin_count: usize) -> Duration {
     )
 }
 
-fn compute_stop_wait_timeout(plugin_count: usize) -> Duration {
-    scale_plugin_timeout(
-        DAEMON_STOP_BASE_TIMEOUT,
-        DAEMON_STOP_MIN_TIMEOUT,
-        STOP_GRACE_TIMEOUT + DAEMON_STOP_PER_PLUGIN_MARGIN,
-        plugin_count,
-    )
+fn load_toml_table(path: &Path) -> Option<toml::Table> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return None,
+        Err(err) => {
+            eprintln!(
+                "WARN: failed to read supervisor config {}: {err}; ignoring layer",
+                path.display()
+            );
+            return None;
+        }
+    };
+    match toml::from_str::<toml::Table>(&raw) {
+        Ok(table) => Some(table),
+        Err(err) => {
+            eprintln!(
+                "WARN: failed to parse supervisor config {}: {err}; ignoring layer",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn parse_stop_grace_secs(table: &toml::Table, context: &str) -> Option<Duration> {
+    let val = table.get("stop_grace_timeout_secs")?;
+    let Some(secs) = val.as_integer() else {
+        eprintln!("WARN: {context}: stop_grace_timeout_secs must be an integer; ignoring override");
+        return None;
+    };
+    if secs < 1 {
+        eprintln!(
+            "WARN: {context}: stop_grace_timeout_secs ({secs}) must be >= 1; ignoring override"
+        );
+        return None;
+    }
+    let secs_u64 = secs as u64;
+    if secs_u64 > MAX_STOP_GRACE_TIMEOUT_SECS {
+        eprintln!(
+            "WARN: {context}: stop_grace_timeout_secs ({secs_u64}) exceeds max {MAX_STOP_GRACE_TIMEOUT_SECS}s; clamping to {MAX_STOP_GRACE_TIMEOUT_SECS}s"
+        );
+        return Some(Duration::from_secs(MAX_STOP_GRACE_TIMEOUT_SECS));
+    }
+    Some(Duration::from_secs(secs_u64))
+}
+
+fn supervisor_section<'a>(table: &'a toml::Table, path: &Path) -> Option<&'a toml::Table> {
+    let val = table.get("supervisor")?;
+    match val.as_table() {
+        Some(section) => Some(section),
+        None => {
+            eprintln!(
+                "WARN: {}: [supervisor] must be a table; ignoring layer",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn resolve_stop_grace_timeout(root: &CrustRoot, plugin: &str) -> Duration {
+    let mut grace = DEFAULT_STOP_GRACE_TIMEOUT;
+    if let Err(err) = validate_identifier("plugin", plugin) {
+        eprintln!(
+            "WARN: invalid plugin identifier '{plugin}' ({err}); using default stop grace timeout ({}s)",
+            grace.as_secs()
+        );
+        return grace;
+    }
+
+    let defaults_path = root.plugin_defaults_path(plugin);
+    if let Some(table) = load_toml_table(&defaults_path)
+        && let Some(sup) = supervisor_section(&table, &defaults_path)
+        && let Some(d) =
+            parse_stop_grace_secs(sup, &format!("{} [supervisor]", defaults_path.display()))
+    {
+        grace = d;
+    }
+
+    let global_path = root.global_config_path();
+    if let Some(table) = load_toml_table(&global_path)
+        && let Some(sup) = supervisor_section(&table, &global_path)
+    {
+        if let Some(d) =
+            parse_stop_grace_secs(sup, &format!("{} [supervisor]", global_path.display()))
+        {
+            grace = d;
+        }
+        if let Some(plugins_val) = sup.get("plugins") {
+            match plugins_val.as_table() {
+                Some(plugins_table) => {
+                    if let Some(plugin_val) = plugins_table.get(plugin) {
+                        match plugin_val.as_table() {
+                            Some(plugin_table) => {
+                                if let Some(d) = parse_stop_grace_secs(
+                                    plugin_table,
+                                    &format!(
+                                        "{} [supervisor.plugins.{plugin}]",
+                                        global_path.display()
+                                    ),
+                                ) {
+                                    grace = d;
+                                }
+                            }
+                            None => {
+                                eprintln!(
+                                    "WARN: {}: [supervisor.plugins.{plugin}] must be a table; ignoring layer",
+                                    global_path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "WARN: {}: [supervisor.plugins] must be a table; ignoring layer",
+                        global_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    let override_path = root.plugin_override_path(plugin);
+    if let Some(table) = load_toml_table(&override_path)
+        && let Some(sup) = supervisor_section(&table, &override_path)
+        && let Some(d) =
+            parse_stop_grace_secs(sup, &format!("{} [supervisor]", override_path.display()))
+    {
+        grace = d;
+    }
+
+    grace
+}
+
+fn compute_stop_wait_timeout_for(grace_timeouts: &[Duration]) -> Duration {
+    let total_plugin_wait = grace_timeouts.iter().fold(Duration::ZERO, |acc, grace| {
+        acc.saturating_add(grace.saturating_add(DAEMON_STOP_PER_PLUGIN_MARGIN))
+    });
+    DAEMON_STOP_BASE_TIMEOUT
+        .saturating_add(total_plugin_wait)
+        .max(DAEMON_STOP_MIN_TIMEOUT)
 }
 
 /// `crustcomp stop [plugins...]`
@@ -322,7 +458,11 @@ pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     let req_timeout = if stop_all {
         Duration::from_secs(5)
     } else {
-        compute_stop_wait_timeout(plugins.len())
+        let grace_timeouts: Vec<Duration> = plugins
+            .iter()
+            .map(|name| resolve_stop_grace_timeout(root, name))
+            .collect();
+        compute_stop_wait_timeout_for(&grace_timeouts)
     };
     let resp = send_daemon_request_with_timeout(
         &sock_path,
@@ -336,8 +476,18 @@ pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     }
 
     if stop_all {
-        let plugin_count = resp.status.as_ref().map_or(0, |s| s.plugins.len());
-        let deadline = Instant::now() + compute_stop_wait_timeout(plugin_count);
+        let grace_timeouts: Vec<Duration> = resp
+            .status
+            .as_ref()
+            .map(|s| {
+                s.plugins
+                    .iter()
+                    .filter(|p| p.pid.is_some() || p.state == "running")
+                    .map(|p| resolve_stop_grace_timeout(root, &p.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let deadline = Instant::now() + compute_stop_wait_timeout_for(&grace_timeouts);
         while Instant::now() < deadline {
             if !sock_path.exists() && !daemon_pid_path(root).exists() {
                 println!("Stopped all plugins and crustcompd.");
@@ -1498,14 +1648,16 @@ impl Supervisor {
     fn stop_selected(&mut self, names: &[String]) {
         for idx in (0..self.plugins.len()).rev() {
             if names.contains(&self.plugins[idx].record.name) {
-                stop_managed_plugin(&mut self.plugins[idx]);
+                let grace = resolve_stop_grace_timeout(&self.root, &self.plugins[idx].record.name);
+                stop_managed_plugin(&self.root, &mut self.plugins[idx], grace);
             }
         }
     }
 
     fn stop_all_reverse(&mut self) {
         for idx in (0..self.plugins.len()).rev() {
-            stop_managed_plugin(&mut self.plugins[idx]);
+            let grace = resolve_stop_grace_timeout(&self.root, &self.plugins[idx].record.name);
+            stop_managed_plugin(&self.root, &mut self.plugins[idx], grace);
         }
     }
 }
@@ -1520,7 +1672,7 @@ impl Drop for Supervisor {
     }
 }
 
-fn stop_managed_plugin(managed: &mut ManagedPlugin) {
+fn stop_managed_plugin(root: &CrustRoot, managed: &mut ManagedPlugin, grace_timeout: Duration) {
     managed.state = PluginState::Stopped;
     managed.healthy = false;
     managed.next_restart_at = None;
@@ -1533,13 +1685,24 @@ fn stop_managed_plugin(managed: &mut ManagedPlugin) {
         libc::kill(pid, libc::SIGTERM);
     }
 
-    let deadline = Instant::now() + STOP_GRACE_TIMEOUT;
+    let deadline = Instant::now() + grace_timeout;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             return;
         }
         thread::sleep(Duration::from_millis(25));
     }
+
+    let line = append_plugin_log_line(
+        root,
+        &managed.record.name,
+        "WARN",
+        &format!(
+            "did not exit within {}s grace timeout; sending SIGKILL",
+            grace_timeout.as_secs()
+        ),
+    );
+    eprintln!("{line}");
 
     // SAFETY: Process did not exit within grace period; send SIGKILL and reap.
     unsafe {
@@ -1720,11 +1883,170 @@ mod tests {
     }
 
     #[test]
-    fn compute_stop_wait_timeout_scales_with_plugin_count() {
-        assert_eq!(compute_stop_wait_timeout(0), Duration::from_secs(10));
-        assert_eq!(compute_stop_wait_timeout(1), Duration::from_secs(10));
-        assert_eq!(compute_stop_wait_timeout(4), Duration::from_secs(21));
-        assert!(compute_stop_wait_timeout(10) > Duration::from_secs(40));
+    fn compute_stop_wait_timeout_for_scales_with_heterogeneous_timeouts() {
+        assert_eq!(compute_stop_wait_timeout_for(&[]), Duration::from_secs(10));
+        assert_eq!(
+            compute_stop_wait_timeout_for(&[Duration::from_secs(1)]),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            compute_stop_wait_timeout_for(&[Duration::from_secs(10)]),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            compute_stop_wait_timeout_for(&[
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                Duration::from_secs(10),
+            ]),
+            Duration::from_secs(50)
+        );
+    }
+
+    #[test]
+    fn resolve_stop_grace_timeout_precedence_and_validation() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+
+        // 1. Default when no config overrides exist
+        assert_eq!(
+            resolve_stop_grace_timeout(&root, "alpha"),
+            DEFAULT_STOP_GRACE_TIMEOUT
+        );
+
+        // 2. Plugin defaults.toml
+        let defaults_path = root.plugin_defaults_path("alpha");
+        fs::create_dir_all(defaults_path.parent().expect("defaults parent")).expect("mkdir");
+        fs::write(
+            &defaults_path,
+            "[supervisor]\nstop_grace_timeout_secs = 15\n",
+        )
+        .expect("write defaults");
+        assert_eq!(
+            resolve_stop_grace_timeout(&root, "alpha"),
+            Duration::from_secs(15)
+        );
+
+        // 3. Global [supervisor] overrides defaults.toml
+        fs::write(
+            root.global_config_path(),
+            "[supervisor]\nstop_grace_timeout_secs = 20\n",
+        )
+        .expect("write global");
+        assert_eq!(
+            resolve_stop_grace_timeout(&root, "alpha"),
+            Duration::from_secs(20)
+        );
+
+        // 4. Global [supervisor.plugins.<name>] overrides global [supervisor]
+        fs::write(
+            root.global_config_path(),
+            "[supervisor]\nstop_grace_timeout_secs = 20\n\n[supervisor.plugins.alpha]\nstop_grace_timeout_secs = 25\n",
+        )
+        .expect("write global per-plugin");
+        assert_eq!(
+            resolve_stop_grace_timeout(&root, "alpha"),
+            Duration::from_secs(25)
+        );
+
+        // 5. etc/plugins/<name>.toml overrides all other layers
+        fs::write(
+            root.plugin_override_path("alpha"),
+            "[supervisor]\nstop_grace_timeout_secs = 35\n",
+        )
+        .expect("write plugin override");
+        assert_eq!(
+            resolve_stop_grace_timeout(&root, "alpha"),
+            Duration::from_secs(35)
+        );
+
+        // Invalid values in higher-precedence layer preserve previous valid layer (25s)
+        for bad in [
+            "not valid toml [[[",
+            "[supervisor]\nstop_grace_timeout_secs = 0\n",
+            "[supervisor]\nstop_grace_timeout_secs = -5\n",
+            "[supervisor]\nstop_grace_timeout_secs = \"fast\"\n",
+            "supervisor = \"not-a-table\"\n",
+        ] {
+            fs::write(root.plugin_override_path("alpha"), bad).expect("write bad override");
+            assert_eq!(
+                resolve_stop_grace_timeout(&root, "alpha"),
+                Duration::from_secs(25),
+                "bad override should preserve previous valid layer: {bad}"
+            );
+        }
+
+        // Oversized value clamps to MAX_STOP_GRACE_TIMEOUT_SECS
+        fs::write(
+            root.plugin_override_path("alpha"),
+            "[supervisor]\nstop_grace_timeout_secs = 99999\n",
+        )
+        .expect("write oversized override");
+        assert_eq!(
+            resolve_stop_grace_timeout(&root, "alpha"),
+            Duration::from_secs(MAX_STOP_GRACE_TIMEOUT_SECS)
+        );
+
+        // Invalid plugin identifier safely falls back to default
+        assert_eq!(
+            resolve_stop_grace_timeout(&root, "../evil"),
+            DEFAULT_STOP_GRACE_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn stop_managed_plugin_honors_grace_timeout_before_sigkill() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+
+        let spawn_trapping_child = |sentinel: &Path| {
+            Command::new("sh")
+                .args([
+                    "-c",
+                    "trap 'sleep 0.3; printf flushed > \"$1\"; exit 0' TERM; while :; do sleep 1 & wait $!; done",
+                    "sh",
+                    sentinel.to_str().expect("utf8 sentinel"),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn trapping child")
+        };
+
+        // Short grace (50ms) sends SIGKILL before 300ms flush completes and logs WARN
+        let short_sentinel = tmp.path().join("short.sentinel");
+        let mut short_managed = ManagedPlugin::new(fake_record("short-plug", &[]));
+        short_managed.state = PluginState::Running;
+        short_managed.child = Some(spawn_trapping_child(&short_sentinel));
+        thread::sleep(Duration::from_millis(50));
+        stop_managed_plugin(&root, &mut short_managed, Duration::from_millis(50));
+        assert!(
+            !short_sentinel.exists(),
+            "short grace timeout must SIGKILL before child flushes"
+        );
+        let short_log = fs::read_to_string(plugin_log_path(&root, "short-plug")).expect("read log");
+        assert!(
+            short_log.contains("sending SIGKILL"),
+            "expected SIGKILL warning in log, got: {short_log}"
+        );
+
+        // Long grace (2s) allows child to flush cleanly without SIGKILL
+        let long_sentinel = tmp.path().join("long.sentinel");
+        let mut long_managed = ManagedPlugin::new(fake_record("long-plug", &[]));
+        long_managed.state = PluginState::Running;
+        long_managed.child = Some(spawn_trapping_child(&long_sentinel));
+        thread::sleep(Duration::from_millis(50));
+        stop_managed_plugin(&root, &mut long_managed, Duration::from_secs(2));
+        assert_eq!(
+            fs::read_to_string(&long_sentinel).expect("read long sentinel"),
+            "flushed"
+        );
+        assert!(
+            !plugin_log_path(&root, "long-plug").exists(),
+            "clean exit must not log SIGKILL warning"
+        );
     }
 
     #[test]
