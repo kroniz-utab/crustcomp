@@ -26,6 +26,68 @@ pub fn parse_shm_uri(uri: &str) -> Result<PathBuf, IpcError> {
     Ok(PathBuf::from(rest))
 }
 
+/// Resolve a `shm://` URI against `shm_dir`.
+///
+/// - Absolute URIs (`shm:///abs/path/ring.shm`) preserve the exact path untouched.
+/// - Logical ring names (`shm://waveforms.shm`) resolve under `shm_dir` as a single safe filename
+///   segment; traversal (`..`, `.`), multi-segment relative paths, empty names, and NUL bytes are
+///   rejected.
+pub fn resolve_shm_uri(uri: &str, shm_dir: &Path) -> Result<PathBuf, IpcError> {
+    let Some(rest) = uri.strip_prefix("shm://") else {
+        return Err(IpcError::InvalidShmUri(uri.to_string()));
+    };
+    if rest.is_empty() || rest.contains('\0') {
+        return Err(IpcError::InvalidShmUri(uri.to_string()));
+    }
+    if rest.starts_with('/') {
+        return Ok(PathBuf::from(rest));
+    }
+    if rest == "." || rest == ".." || rest.contains('/') || rest.contains('\\') {
+        return Err(IpcError::InvalidShmUri(uri.to_string()));
+    }
+    Ok(shm_dir.join(rest))
+}
+
+fn allocate_shm_file(file: &File, total_size: u64, path: &Path) -> Result<(), IpcError> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+
+        let len = libc::off_t::try_from(total_size).map_err(|_| IpcError::CorruptShm {
+            path: path.to_path_buf(),
+            reason: "SHM total size overflows off_t".to_string(),
+        })?;
+        // Use raw fallocate(2) rather than posix_fallocate(3), whose glibc fallback loops
+        // zero-writing pwrite() calls on EOPNOTSUPP/ENOSYS.
+        loop {
+            // SAFETY: `file` owns a valid open fd; `offset = 0`, `len` fits `off_t`.
+            let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) };
+            if rc == 0 {
+                if file.metadata()?.len() != total_size {
+                    file.set_len(total_size)?;
+                }
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EOPNOTSUPP | libc::ENOSYS) => {
+                    file.set_len(total_size)?;
+                    return Ok(());
+                }
+                _ => return Err(IpcError::Io(err)),
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = path;
+        file.set_len(total_size)?;
+        Ok(())
+    }
+}
+
 /// Result of a lock-free non-blocking read from [`ShmRingReader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadOutcome {
@@ -162,21 +224,27 @@ impl ShmRingWriter {
             reason: "SHM total size overflows u64".to_string(),
         })?;
 
-        // Initialize and sync a fresh temp file in the target directory, then atomically
-        // rename it over `path` so active readers keep their existing inode without SIGBUS.
+        // Initialize a fresh temp file in the target directory, then atomically rename it over
+        // `path` so active readers keep their existing inode without SIGBUS.
         let tmp = NamedTempFile::new_in(parent)?;
-        tmp.as_file().set_len(total_size_u64)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        allocate_shm_file(tmp.as_file(), total_size_u64, &path)?;
 
-        // SAFETY: `tmp` was just resized to `total_size` and is exclusively initialized here
+        // SAFETY: `tmp` was just allocated to `total_size` and is exclusively initialized here
         // before being atomically persisted to `path`.
         let mut mmap = unsafe { MmapOptions::new().len(total_size).map_mut(tmp.as_file())? };
-        mmap.fill(0);
+        // Fresh file pages beyond the header already read as zero (tag 0 is never valid);
+        // zero only the 64-byte header without msync/fsync startup write amplification.
+        mmap[0..HEADER_SIZE].fill(0);
         mmap[0..4].copy_from_slice(&SHM_MAGIC);
         mmap[4..8].copy_from_slice(&SHM_VERSION.to_le_bytes());
         mmap[8..12].copy_from_slice(&slot_count.to_le_bytes());
         mmap[12..16].copy_from_slice(&slot_data_capacity.to_le_bytes());
-        mmap.flush()?;
-        tmp.as_file().sync_all()?;
         tmp.persist(&path).map_err(|err| err.error)?;
 
         Ok(Self {
@@ -471,5 +539,140 @@ mod tests {
             }
         }
         assert_eq!(reader.try_read().expect("caught up"), ReadOutcome::Empty);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_proc_self_io_write_bytes() -> Option<u64> {
+        let content = fs::read_to_string("/proc/self/io").ok()?;
+        for line in content.lines() {
+            if let Some(val) = line.strip_prefix("write_bytes:") {
+                return val.trim().parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_tmpfs_path(path: &Path) -> bool {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
+            return false;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        {
+            (st.f_type as u64) == (libc::TMPFS_MAGIC as u64)
+        }
+    }
+
+    #[test]
+    fn shm_create_avoids_startup_write_amplification_and_reserves_clean_ring() {
+        // Place temp dir next to the test binary (typically ext4 in target/) when possible
+        // so write_bytes amplification on disk-backed filesystems is exercised directly.
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(tempfile::tempdir_in))
+            .and_then(Result::ok)
+            .unwrap_or_else(|| TempDir::new().expect("tempdir"));
+        let shm_path = dir.path().join("startup_16mib.shm");
+
+        let slot_count = 4096u32;
+        let slot_cap = 4096u32;
+        let expected_stride = slot_stride_for(slot_cap, &shm_path).expect("stride");
+        let expected_len = expected_shm_len(slot_count, expected_stride, &shm_path).expect("len");
+
+        #[cfg(target_os = "linux")]
+        let write_bytes_before = read_proc_self_io_write_bytes();
+
+        let mut writer =
+            ShmRingWriter::create(&shm_path, slot_count, slot_cap).expect("create 16 MiB ring");
+
+        #[cfg(target_os = "linux")]
+        if let (Some(before), Some(after)) = (write_bytes_before, read_proc_self_io_write_bytes()) {
+            let delta = after.saturating_sub(before);
+            if !is_tmpfs_path(dir.path()) {
+                assert!(
+                    delta < 1024 * 1024,
+                    "creating a ~16 MiB SHM ring triggered {delta} write_bytes (startup write amplification)"
+                );
+            }
+        }
+
+        let meta = fs::metadata(&shm_path).expect("metadata");
+        assert_eq!(meta.len(), expected_len as u64);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            #[cfg(target_os = "linux")]
+            assert!(
+                meta.blocks().saturating_mul(512) >= expected_len as u64,
+                "expected fallocate to reserve backing blocks (st_blocks={}, expected_len={expected_len})",
+                meta.blocks()
+            );
+        }
+
+        // Unwritten slot tags must read as 0.
+        for idx in [0usize, 1, 2048, 4095] {
+            let off = slot_offset(idx, writer.slot_stride, &shm_path).expect("slot off");
+            let tag = atomic_u64_ref(&writer.mmap, off, &shm_path)
+                .expect("tag ref")
+                .load(Ordering::Acquire);
+            assert_eq!(tag, 0, "unwritten slot {idx} tag must be 0");
+        }
+
+        let mut reader = ShmRingReader::open(&shm_path).expect("open reader");
+        assert_eq!(reader.try_read().expect("empty"), ReadOutcome::Empty);
+
+        writer
+            .write_frame(&Frame {
+                topic_id: TOPIC_WAVEFORM,
+                flags: FLAG_NONE,
+                payload: b"hello-shm".to_vec(),
+            })
+            .expect("write frame");
+        match reader.try_read().expect("read frame") {
+            ReadOutcome::Frame(f) => assert_eq!(f.payload, b"hello-shm"),
+            other => panic!("expected frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_shm_uri_handles_absolute_logical_and_rejects_unsafe_paths() {
+        let shm_dir = Path::new("/dev/shm/crustcomp-1000-0123456789abcdef");
+
+        assert_eq!(
+            resolve_shm_uri("shm:///opt/crustcomp/var/run/waveforms.shm", shm_dir)
+                .expect("absolute uri"),
+            PathBuf::from("/opt/crustcomp/var/run/waveforms.shm")
+        );
+        assert_eq!(
+            resolve_shm_uri("shm://waveforms.shm", shm_dir).expect("logical ring"),
+            shm_dir.join("waveforms.shm")
+        );
+
+        for bad in [
+            "uds:///tmp/a.sock",
+            "shm://",
+            "shm://.",
+            "shm://..",
+            "shm://../escape",
+            "shm://sub/file.shm",
+            "shm://sub\\file.shm",
+            "shm://ring\0name.shm",
+            "shm:///abs/bad\0.shm",
+        ] {
+            let err = resolve_shm_uri(bad, shm_dir)
+                .expect_err(&format!("expected InvalidShmUri for {bad:?}"));
+            assert!(
+                matches!(err, IpcError::InvalidShmUri(_)),
+                "expected InvalidShmUri for {bad:?}, got {err:?}"
+            );
+        }
     }
 }
