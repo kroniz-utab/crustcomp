@@ -345,18 +345,29 @@ fn parse_stop_grace_secs(table: &toml::Table, context: &str) -> Option<Duration>
     Some(Duration::from_secs(secs_u64))
 }
 
-fn supervisor_section<'a>(table: &'a toml::Table, path: &Path) -> Option<&'a toml::Table> {
-    let val = table.get("supervisor")?;
+fn child_table<'a>(
+    table: &'a toml::Table,
+    key: &str,
+    path: &Path,
+    section_label: &str,
+) -> Option<&'a toml::Table> {
+    let val = table.get(key)?;
     match val.as_table() {
         Some(section) => Some(section),
         None => {
             eprintln!(
-                "WARN: {}: [supervisor] must be a table; ignoring layer",
+                "WARN: {}: [{section_label}] must be a table; ignoring layer",
                 path.display()
             );
             None
         }
     }
+}
+
+fn load_file_supervisor_grace(path: &Path) -> Option<Duration> {
+    let table = load_toml_table(path)?;
+    let sup = child_table(&table, "supervisor", path, "supervisor")?;
+    parse_stop_grace_secs(sup, &format!("{} [supervisor]", path.display()))
 }
 
 fn resolve_stop_grace_timeout(root: &CrustRoot, plugin: &str) -> Duration {
@@ -369,65 +380,36 @@ fn resolve_stop_grace_timeout(root: &CrustRoot, plugin: &str) -> Duration {
         return grace;
     }
 
-    let defaults_path = root.plugin_defaults_path(plugin);
-    if let Some(table) = load_toml_table(&defaults_path)
-        && let Some(sup) = supervisor_section(&table, &defaults_path)
-        && let Some(d) =
-            parse_stop_grace_secs(sup, &format!("{} [supervisor]", defaults_path.display()))
-    {
+    if let Some(d) = load_file_supervisor_grace(&root.plugin_defaults_path(plugin)) {
         grace = d;
     }
 
     let global_path = root.global_config_path();
     if let Some(table) = load_toml_table(&global_path)
-        && let Some(sup) = supervisor_section(&table, &global_path)
+        && let Some(sup) = child_table(&table, "supervisor", &global_path, "supervisor")
     {
         if let Some(d) =
             parse_stop_grace_secs(sup, &format!("{} [supervisor]", global_path.display()))
         {
             grace = d;
         }
-        if let Some(plugins_val) = sup.get("plugins") {
-            match plugins_val.as_table() {
-                Some(plugins_table) => {
-                    if let Some(plugin_val) = plugins_table.get(plugin) {
-                        match plugin_val.as_table() {
-                            Some(plugin_table) => {
-                                if let Some(d) = parse_stop_grace_secs(
-                                    plugin_table,
-                                    &format!(
-                                        "{} [supervisor.plugins.{plugin}]",
-                                        global_path.display()
-                                    ),
-                                ) {
-                                    grace = d;
-                                }
-                            }
-                            None => {
-                                eprintln!(
-                                    "WARN: {}: [supervisor.plugins.{plugin}] must be a table; ignoring layer",
-                                    global_path.display()
-                                );
-                            }
-                        }
-                    }
-                }
-                None => {
-                    eprintln!(
-                        "WARN: {}: [supervisor.plugins] must be a table; ignoring layer",
-                        global_path.display()
-                    );
-                }
-            }
+        if let Some(plugins_table) = child_table(sup, "plugins", &global_path, "supervisor.plugins")
+            && let Some(plugin_table) = child_table(
+                plugins_table,
+                plugin,
+                &global_path,
+                &format!("supervisor.plugins.{plugin}"),
+            )
+            && let Some(d) = parse_stop_grace_secs(
+                plugin_table,
+                &format!("{} [supervisor.plugins.{plugin}]", global_path.display()),
+            )
+        {
+            grace = d;
         }
     }
 
-    let override_path = root.plugin_override_path(plugin);
-    if let Some(table) = load_toml_table(&override_path)
-        && let Some(sup) = supervisor_section(&table, &override_path)
-        && let Some(d) =
-            parse_stop_grace_secs(sup, &format!("{} [supervisor]", override_path.display()))
-    {
+    if let Some(d) = load_file_supervisor_grace(&root.plugin_override_path(plugin)) {
         grace = d;
     }
 
@@ -1489,6 +1471,9 @@ impl Supervisor {
     fn serve_loop(&mut self) -> Result<(), String> {
         while !self.stopping && !DAEMON_SIGNAL_STOP.load(Ordering::Relaxed) {
             self.accept_pending_clients();
+            if self.stopping || DAEMON_SIGNAL_STOP.load(Ordering::Relaxed) {
+                break;
+            }
             self.tick_plugins();
             thread::sleep(Duration::from_millis(25));
         }
@@ -1648,7 +1633,11 @@ impl Supervisor {
     fn stop_selected(&mut self, names: &[String]) {
         for idx in (0..self.plugins.len()).rev() {
             if names.contains(&self.plugins[idx].record.name) {
-                let grace = resolve_stop_grace_timeout(&self.root, &self.plugins[idx].record.name);
+                let grace = if self.plugins[idx].child.is_some() {
+                    resolve_stop_grace_timeout(&self.root, &self.plugins[idx].record.name)
+                } else {
+                    Duration::ZERO
+                };
                 stop_managed_plugin(&self.root, &mut self.plugins[idx], grace);
             }
         }
@@ -1656,7 +1645,11 @@ impl Supervisor {
 
     fn stop_all_reverse(&mut self) {
         for idx in (0..self.plugins.len()).rev() {
-            let grace = resolve_stop_grace_timeout(&self.root, &self.plugins[idx].record.name);
+            let grace = if self.plugins[idx].child.is_some() {
+                resolve_stop_grace_timeout(&self.root, &self.plugins[idx].record.name)
+            } else {
+                Duration::ZERO
+            };
             stop_managed_plugin(&self.root, &mut self.plugins[idx], grace);
         }
     }
@@ -1691,6 +1684,9 @@ fn stop_managed_plugin(root: &CrustRoot, managed: &mut ManagedPlugin, grace_time
             return;
         }
         thread::sleep(Duration::from_millis(25));
+    }
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
     }
 
     let line = append_plugin_log_line(

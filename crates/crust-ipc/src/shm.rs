@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::mem::align_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -184,7 +184,7 @@ fn atomic_u64_ref<'a>(
     Ok(unsafe { &*(ptr as *const AtomicU64) })
 }
 
-/// Single-writer `mmap`-backed circular ringbuffer under `var/run/`.
+/// Single-writer `mmap`-backed circular ringbuffer (typically under `CrustRoot::shm_dir()` or `var/run/`).
 ///
 /// Writers never block on slow or crashed readers; slot generation tags (`AtomicU64`)
 /// let readers detect overwrites lock-free.
@@ -327,8 +327,19 @@ pub struct ShmRingReader {
 
 impl ShmRingReader {
     /// Open an existing `mmap` ringbuffer file read-only (`PROT_READ | MAP_SHARED`).
+    ///
+    /// On Unix, opens with `O_NOFOLLOW` so symlinks at the ringbuffer path are rejected atomically.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IpcError> {
         let path = path.as_ref().to_path_buf();
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?
+        };
+        #[cfg(not(unix))]
         let file = File::open(&path)?;
         // SAFETY: Reader opens the backing file read-only and synchronizes all slot accesses
         // via atomic release/acquire sequence tags.
@@ -817,6 +828,38 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn dir_supports_fallocate(dir: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        let Ok(probe) = NamedTempFile::new_in(dir) else {
+            return false;
+        };
+        // SAFETY: `probe` holds an open temporary file descriptor.
+        let rc = unsafe { libc::fallocate(probe.as_file().as_raw_fd(), 0, 0, 4096) };
+        rc == 0
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_reader_open_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("tempdir");
+        let shm_path = dir.path().join("real.shm");
+        let _writer = ShmRingWriter::create(&shm_path, 4, 64).expect("create");
+        let link_path = dir.path().join("link.shm");
+        symlink(&shm_path, &link_path).expect("create symlink");
+
+        let err = match ShmRingReader::open(&link_path) {
+            Ok(_) => panic!("ShmRingReader::open must reject symlink"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, IpcError::Io(ref io_err) if io_err.raw_os_error() == Some(libc::ELOOP)),
+            "expected ELOOP on symlink open, got {err:?}"
+        );
+    }
+
     #[test]
     fn shm_create_avoids_startup_write_amplification_and_reserves_clean_ring() {
         // Place temp dir next to the test binary (typically ext4 in target/) when possible
@@ -858,11 +901,13 @@ mod tests {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
             #[cfg(target_os = "linux")]
-            assert!(
-                meta.blocks().saturating_mul(512) >= expected_len as u64,
-                "expected fallocate to reserve backing blocks (st_blocks={}, expected_len={expected_len})",
-                meta.blocks()
-            );
+            if dir_supports_fallocate(dir.path()) {
+                assert!(
+                    meta.blocks().saturating_mul(512) >= expected_len as u64,
+                    "expected fallocate to reserve backing blocks (st_blocks={}, expected_len={expected_len})",
+                    meta.blocks()
+                );
+            }
         }
 
         // Unwritten slot tags must read as 0.

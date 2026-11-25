@@ -262,9 +262,10 @@ impl CrustRoot {
             // SAFETY: `geteuid()` has no failure mode.
             let uid = unsafe { libc::geteuid() };
             let hash = root_path_hash_hex(&self.root);
-            return ShmDirCandidate::AutoTmpfs {
-                dir: shm_base.join(format!("crustcomp-{uid}-{hash}")),
-            };
+            let dir = shm_base.join(format!("crustcomp-{uid}-{hash}"));
+            if is_valid_existing_or_absent_auto_dir(&dir, require_tmpfs) {
+                return ShmDirCandidate::AutoTmpfs { dir };
+            }
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -410,71 +411,52 @@ fn create_dir_all_0700(dir: &Path) -> Result<(), ConfigError> {
 }
 
 #[cfg(target_os = "linux")]
-fn is_writable_tmpfs_base(base: &Path, require_tmpfs: bool) -> bool {
+fn open_dir_fd(path: &Path, nofollow: bool) -> Result<std::os::fd::OwnedFd, std::io::Error> {
     use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
-    if !base.is_dir() {
-        return false;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
     }
-    let Ok(c_path) = CString::new(base.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `st` is valid writable memory.
-    if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
+    // SAFETY: `c_path` is NUL-terminated; flags only open a directory read-only.
+    let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a newly opened valid file descriptor owned solely by this scope.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn is_writable_tmpfs_fd(fd_num: std::os::fd::RawFd, require_tmpfs: bool) -> bool {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd_num` is an open directory fd and `sfs` is valid writable memory.
+    if unsafe { libc::fstatfs(fd_num, &mut sfs) } != 0 {
         return false;
     }
     #[allow(clippy::unnecessary_cast)]
-    let is_tmpfs = (st.f_type as u64) == (libc::TMPFS_MAGIC as u64);
+    let is_tmpfs = (sfs.f_type as u64) == (libc::TMPFS_MAGIC as u64);
     if require_tmpfs && !is_tmpfs {
         return false;
     }
+    // Note: `libc::statfs` on x86_64-unknown-linux-gnu omits `f_flags` (kept in private `f_spare`),
+    // so read-only mount detection uses portable POSIX `fstatvfs` (`f_flag & ST_RDONLY`).
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `vfs` is valid writable memory.
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
+    // SAFETY: `fd_num` is an open directory fd and `vfs` is valid writable memory.
+    if unsafe { libc::fstatvfs(fd_num, &mut vfs) } != 0 {
         return false;
     }
     #[allow(clippy::unnecessary_cast)]
     let is_ro = ((vfs.f_flag as u64) & (libc::ST_RDONLY as u64)) != 0;
-    if is_ro {
-        return false;
-    }
-    // SAFETY: `c_path` is a valid NUL-terminated path.
-    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    !is_ro
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_auto_tmpfs_dir(dir: &Path, require_tmpfs: bool) -> bool {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::DirBuilderExt;
-
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-        Err(_) => return false,
-    }
-
-    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c_path` is NUL-terminated; O_DIRECTORY | O_NOFOLLOW rejects symlinks and
-    // non-directories atomically without TOCTOU.
-    let raw_fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return false;
-    }
-    // SAFETY: `raw_fd` is a newly opened valid file descriptor owned solely by this scope.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let fd_num = fd.as_raw_fd();
-
+fn validate_owned_tmpfs_dir_fd(fd_num: std::os::fd::RawFd, require_tmpfs: bool) -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd_num` is an open directory fd and `st` is valid writable memory.
     if unsafe { libc::fstat(fd_num, &mut st) } != 0 {
@@ -487,25 +469,55 @@ fn ensure_auto_tmpfs_dir(dir: &Path, require_tmpfs: bool) -> bool {
     if st.st_uid != unsafe { libc::geteuid() } {
         return false;
     }
+    is_writable_tmpfs_fd(fd_num, require_tmpfs)
+}
 
-    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd_num` is an open directory fd and `sfs` is valid writable memory.
-    if unsafe { libc::fstatfs(fd_num, &mut sfs) } != 0 {
+#[cfg(target_os = "linux")]
+fn is_writable_tmpfs_base(base: &Path, require_tmpfs: bool) -> bool {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(fd) = open_dir_fd(base, false) else {
+        return false;
+    };
+    if !is_writable_tmpfs_fd(fd.as_raw_fd(), require_tmpfs) {
         return false;
     }
-    #[allow(clippy::unnecessary_cast)]
-    let is_tmpfs = (sfs.f_type as u64) == (libc::TMPFS_MAGIC as u64);
-    if require_tmpfs && !is_tmpfs {
+    let Ok(c_path) = CString::new(base.as_os_str().as_bytes()) else {
         return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn is_valid_existing_or_absent_auto_dir(dir: &Path, require_tmpfs: bool) -> bool {
+    use std::os::fd::AsRawFd;
+
+    match open_dir_fd(dir, true) {
+        Ok(fd) => validate_owned_tmpfs_dir_fd(fd.as_raw_fd(), require_tmpfs),
+        Err(err) if err.kind() == ErrorKind::NotFound => true,
+        Err(_) => false,
     }
-    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd_num` is an open directory fd and `vfs` is valid writable memory.
-    if unsafe { libc::fstatvfs(fd_num, &mut vfs) } != 0 {
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_auto_tmpfs_dir(dir: &Path, require_tmpfs: bool) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::DirBuilderExt;
+
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(_) => return false,
+    }
+
+    let Ok(fd) = open_dir_fd(dir, true) else {
         return false;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let is_ro = ((vfs.f_flag as u64) & (libc::ST_RDONLY as u64)) != 0;
-    if is_ro {
+    };
+    let fd_num = fd.as_raw_fd();
+    if !validate_owned_tmpfs_dir_fd(fd_num, require_tmpfs) {
         return false;
     }
 
@@ -793,15 +805,37 @@ mod tests {
             "re-ensured auto shm dir must be tightened to 0o700, got {tightened_mode:o}"
         );
 
-        // Pre-created symlink at the target path triggers safe fallback to var/run/ (0o700).
+        // Pre-created symlink at the target path triggers safe fallback to var/run/ (0o700)
+        // in BOTH read-only `shm_dir()` resolution and `ensure_shm_dir()`.
         fs::remove_dir(&created).expect("remove dir");
         let decoy = tempfile::TempDir::new().expect("decoy");
         symlink(decoy.path(), &created).expect("create squatting symlink");
 
+        assert_eq!(
+            root.resolve_shm_dir_from(None, mock_shm_base.path(), false)
+                .into_path(),
+            root.var_run_dir(),
+            "shm_dir() must fall back to var/run on squatting symlink"
+        );
         let fallback = root
             .ensure_shm_dir_from(None, mock_shm_base.path(), false)
             .expect("fallback on symlink squatting");
         assert_eq!(fallback, root.var_run_dir());
+
+        // Pre-created regular file at the target path also falls back in both paths.
+        fs::remove_file(&created).expect("remove symlink");
+        fs::write(&created, b"squat").expect("write squatting file");
+        assert_eq!(
+            root.resolve_shm_dir_from(None, mock_shm_base.path(), false)
+                .into_path(),
+            root.var_run_dir(),
+            "shm_dir() must fall back to var/run on squatting file"
+        );
+        assert_eq!(
+            root.ensure_shm_dir_from(None, mock_shm_base.path(), false)
+                .expect("fallback on squatting file"),
+            root.var_run_dir()
+        );
         let fallback_mode = fs::metadata(&fallback)
             .expect("stat fallback")
             .permissions()
