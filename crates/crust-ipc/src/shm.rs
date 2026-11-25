@@ -322,6 +322,7 @@ pub struct ShmRingReader {
     slot_data_capacity: u32,
     slot_stride: usize,
     next_seq: u64,
+    overrun_headroom: u32,
 }
 
 impl ShmRingReader {
@@ -381,16 +382,57 @@ impl ShmRingReader {
             slot_data_capacity,
             slot_stride,
             next_seq: start_seq,
+            overrun_headroom: 0,
         })
     }
 
-    fn recover_overrun(&mut self) -> Result<ReadOutcome, IpcError> {
-        let head_atomic = atomic_u64_ref(&self.mmap, HEADER_WRITE_SEQ_OFFSET, &self.path)?;
-        let seq = self.next_seq;
+    /// Configure overrun recovery headroom in slots (clamped to [`Self::slot_count`]).
+    pub fn with_overrun_headroom(mut self, slots: u32) -> Self {
+        self.set_overrun_headroom(slots);
+        self
+    }
+
+    /// Update overrun recovery headroom in slots (clamped to [`Self::slot_count`]).
+    pub fn set_overrun_headroom(&mut self, slots: u32) {
+        self.overrun_headroom = slots.min(self.slot_count);
+    }
+
+    /// Configured overrun recovery headroom in slots.
+    pub fn overrun_headroom(&self) -> u32 {
+        self.overrun_headroom
+    }
+
+    /// Total number of slots in the backing ringbuffer.
+    pub fn slot_count(&self) -> u32 {
+        self.slot_count
+    }
+
+    /// Atomically load the writer's committed head sequence number.
+    pub fn head_seq(&self) -> Result<u64, IpcError> {
+        Ok(
+            atomic_u64_ref(&self.mmap, HEADER_WRITE_SEQ_OFFSET, &self.path)?
+                .load(Ordering::Acquire),
+        )
+    }
+
+    /// Advance the reader cursor monotonically to the writer's current head sequence.
+    pub fn seek_to_head(&mut self) -> Result<u64, IpcError> {
+        let head = self.head_seq()?;
+        self.next_seq = head.max(self.next_seq);
+        Ok(self.next_seq)
+    }
+
+    fn overrun_reset_seq(&self, head: u64) -> u64 {
         let cap = u64::from(self.slot_count);
-        let new_head = head_atomic.load(Ordering::Acquire);
-        let new_next = new_head.saturating_sub(cap).max(seq.saturating_add(1));
-        let missed = new_next.saturating_sub(seq);
+        let retain = cap.saturating_sub(u64::from(self.overrun_headroom).min(cap));
+        head.saturating_sub(retain)
+            .max(self.next_seq.saturating_add(1))
+    }
+
+    fn recover_overrun(&mut self) -> Result<ReadOutcome, IpcError> {
+        let new_head = self.head_seq()?;
+        let new_next = self.overrun_reset_seq(new_head);
+        let missed = new_next.saturating_sub(self.next_seq);
         self.next_seq = new_next;
         Ok(ReadOutcome::OverrunGap { missed })
     }
@@ -414,16 +456,15 @@ impl ShmRingReader {
 
     /// Attempt to read the next frame without blocking or acquiring locks.
     pub fn try_read(&mut self) -> Result<ReadOutcome, IpcError> {
-        let head_atomic = atomic_u64_ref(&self.mmap, HEADER_WRITE_SEQ_OFFSET, &self.path)?;
-        let head = head_atomic.load(Ordering::Acquire);
+        let head = self.head_seq()?;
         if self.next_seq >= head {
             return Ok(ReadOutcome::Empty);
         }
 
         let cap = u64::from(self.slot_count);
         if head - self.next_seq > cap {
-            let new_next = head - cap;
-            let missed = new_next - self.next_seq;
+            let new_next = self.overrun_reset_seq(head);
+            let missed = new_next.saturating_sub(self.next_seq);
             self.next_seq = new_next;
             return Ok(ReadOutcome::OverrunGap { missed });
         }
@@ -537,6 +578,213 @@ mod tests {
                 }
                 other => panic!("expected pkt-{i}, got {other:?}"),
             }
+        }
+        assert_eq!(reader.try_read().expect("caught up"), ReadOutcome::Empty);
+    }
+
+    #[test]
+    fn overrun_headroom_prevents_zero_slack_thrashing() {
+        let dir = TempDir::new().expect("tempdir");
+        let shm_path = dir.path().join("thrash.shm");
+        let mut writer = ShmRingWriter::create(&shm_path, 8, 64).expect("create");
+        let mut zero_slack_reader = ShmRingReader::open(&shm_path).expect("open zero-slack");
+        let mut headroom_reader = ShmRingReader::open(&shm_path)
+            .expect("open headroom")
+            .with_overrun_headroom(4);
+
+        for i in 0..12u32 {
+            writer
+                .write_frame(&Frame {
+                    topic_id: TOPIC_WAVEFORM,
+                    flags: FLAG_NONE,
+                    payload: format!("pkt-{i}").into_bytes(),
+                })
+                .expect("write");
+        }
+
+        assert_eq!(
+            zero_slack_reader.try_read().expect("zero-slack overrun"),
+            ReadOutcome::OverrunGap { missed: 4 }
+        );
+        assert_eq!(
+            headroom_reader.try_read().expect("headroom overrun"),
+            ReadOutcome::OverrunGap { missed: 8 }
+        );
+
+        // 1 concurrent write immediately re-triggers OverrunGap on headroom=0.
+        writer
+            .write_frame(&Frame {
+                topic_id: TOPIC_WAVEFORM,
+                flags: FLAG_NONE,
+                payload: b"pkt-12".to_vec(),
+            })
+            .expect("concurrent write 12");
+        assert_eq!(
+            zero_slack_reader
+                .try_read()
+                .expect("zero-slack thrashes immediately"),
+            ReadOutcome::OverrunGap { missed: 1 }
+        );
+
+        // Up to 4 concurrent writes (12..16) are absorbed cleanly with headroom=4.
+        for i in 13..16u32 {
+            writer
+                .write_frame(&Frame {
+                    topic_id: TOPIC_WAVEFORM,
+                    flags: FLAG_NONE,
+                    payload: format!("pkt-{i}").into_bytes(),
+                })
+                .expect("concurrent write");
+        }
+
+        for i in 8..16u32 {
+            match headroom_reader.try_read().expect("read surviving frame") {
+                ReadOutcome::Frame(f) => assert_eq!(f.payload, format!("pkt-{i}").as_bytes()),
+                other => panic!("expected pkt-{i}, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            headroom_reader.try_read().expect("caught up"),
+            ReadOutcome::Empty
+        );
+    }
+
+    #[test]
+    fn overrun_headroom_clamps_to_slot_count_and_skips_to_head() {
+        let dir = TempDir::new().expect("tempdir");
+        let shm_path = dir.path().join("clamp.shm");
+        let mut writer = ShmRingWriter::create(&shm_path, 8, 64).expect("create");
+
+        let mut reader = ShmRingReader::open(&shm_path)
+            .expect("open")
+            .with_overrun_headroom(100);
+        assert_eq!(reader.slot_count(), 8);
+        assert_eq!(reader.overrun_headroom(), 8);
+
+        reader.set_overrun_headroom(3);
+        assert_eq!(reader.overrun_headroom(), 3);
+        reader.set_overrun_headroom(8);
+        assert_eq!(reader.overrun_headroom(), 8);
+
+        for i in 0..12u32 {
+            writer
+                .write_frame(&Frame {
+                    topic_id: TOPIC_WAVEFORM,
+                    flags: FLAG_NONE,
+                    payload: format!("pkt-{i}").into_bytes(),
+                })
+                .expect("write");
+        }
+
+        assert_eq!(
+            reader.try_read().expect("clamped overrun"),
+            ReadOutcome::OverrunGap { missed: 12 }
+        );
+        assert_eq!(reader.next_seq(), 12);
+        assert_eq!(
+            reader.try_read().expect("empty at head"),
+            ReadOutcome::Empty
+        );
+
+        writer
+            .write_frame(&Frame {
+                topic_id: TOPIC_WAVEFORM,
+                flags: FLAG_NONE,
+                payload: b"pkt-12".to_vec(),
+            })
+            .expect("write post-overrun");
+        match reader.try_read().expect("read post-overrun") {
+            ReadOutcome::Frame(f) => assert_eq!(f.payload, b"pkt-12"),
+            other => panic!("expected pkt-12, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recover_overrun_honors_nonzero_overrun_headroom() {
+        let dir = TempDir::new().expect("tempdir");
+        let shm_path = dir.path().join("recover_headroom.shm");
+        let mut writer = ShmRingWriter::create(&shm_path, 8, 64).expect("create");
+        for i in 0..8u32 {
+            writer
+                .write_frame(&Frame {
+                    topic_id: TOPIC_WAVEFORM,
+                    flags: FLAG_NONE,
+                    payload: format!("pkt-{i}").into_bytes(),
+                })
+                .expect("write");
+        }
+
+        let mut reader = ShmRingReader::open(&shm_path)
+            .expect("open")
+            .with_overrun_headroom(4);
+
+        // Simulate writer beginning to overwrite slot 0 (seq = 8) before header head advances.
+        let slot0_off = slot_offset(0, writer.slot_stride, &shm_path).expect("slot 0 offset");
+        atomic_u64_ref(&writer.mmap, slot0_off, &shm_path)
+            .expect("slot 0 atomic")
+            .store(writing_tag(8), Ordering::Release);
+
+        assert_eq!(
+            reader.try_read().expect("recover overrun"),
+            ReadOutcome::OverrunGap { missed: 4 }
+        );
+        assert_eq!(reader.next_seq(), 4);
+
+        for i in 4..8u32 {
+            match reader.try_read().expect("read surviving slot") {
+                ReadOutcome::Frame(frame) => {
+                    assert_eq!(frame.payload, format!("pkt-{i}").as_bytes());
+                }
+                other => panic!("expected pkt-{i}, got {other:?}"),
+            }
+        }
+        assert_eq!(reader.try_read().expect("caught up"), ReadOutcome::Empty);
+    }
+
+    #[test]
+    fn head_seq_and_seek_to_head_advance_monotonically() {
+        let dir = TempDir::new().expect("tempdir");
+        let shm_path = dir.path().join("seek.shm");
+        let mut writer = ShmRingWriter::create(&shm_path, 8, 64).expect("create");
+        let mut reader = ShmRingReader::open(&shm_path).expect("open");
+
+        assert_eq!(reader.slot_count(), 8);
+        assert_eq!(reader.overrun_headroom(), 0);
+        assert_eq!(reader.head_seq().expect("initial head"), 0);
+        assert_eq!(reader.seek_to_head().expect("seek empty"), 0);
+
+        for i in 0..5u32 {
+            writer
+                .write_frame(&Frame {
+                    topic_id: TOPIC_WAVEFORM,
+                    flags: FLAG_NONE,
+                    payload: format!("pkt-{i}").into_bytes(),
+                })
+                .expect("write");
+        }
+        assert_eq!(reader.head_seq().expect("head after 5"), 5);
+        assert_eq!(reader.next_seq(), 0);
+
+        assert_eq!(reader.seek_to_head().expect("seek to 5"), 5);
+        assert_eq!(reader.next_seq(), 5);
+        assert_eq!(
+            reader.try_read().expect("empty after seek"),
+            ReadOutcome::Empty
+        );
+        // Repeating seek_to_head with no new writes stays monotonic at 5.
+        assert_eq!(reader.seek_to_head().expect("monotonic seek"), 5);
+
+        writer
+            .write_frame(&Frame {
+                topic_id: TOPIC_WAVEFORM,
+                flags: FLAG_NONE,
+                payload: b"pkt-5".to_vec(),
+            })
+            .expect("write pkt-5");
+        assert_eq!(reader.head_seq().expect("head after 6"), 6);
+        match reader.try_read().expect("read pkt-5") {
+            ReadOutcome::Frame(f) => assert_eq!(f.payload, b"pkt-5"),
+            other => panic!("expected pkt-5, got {other:?}"),
         }
         assert_eq!(reader.try_read().expect("caught up"), ReadOutcome::Empty);
     }
