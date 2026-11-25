@@ -492,3 +492,75 @@ fn start_scales_timeout_for_multiple_slow_plugins_on_running_daemon() {
 
     assert!(run_cli(&root, &["stop"]).status.success());
 }
+
+#[test]
+fn stop_honors_global_and_per_plugin_grace_timeout_overrides() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    let _guard = SupervisorGuard::new(&root);
+
+    assert!(run_cli(&root, &["init"]).status.success());
+
+    // Configure global [supervisor] grace = 5s (> old 3s default) and per-plugin override for grace-fast = 1s.
+    fs::write(
+        root.join("etc/global.toml"),
+        "[supervisor]\nstop_grace_timeout_secs = 5\n",
+    )
+    .expect("write global.toml");
+    fs::write(
+        root.join("etc/plugins/grace-fast.toml"),
+        "[supervisor]\nstop_grace_timeout_secs = 1\n",
+    )
+    .expect("write grace-fast.toml");
+
+    let defaults = "shutdown_delay_ms = 3500\n";
+    for name in ["grace-fast", "grace-slow"] {
+        let archive = build_plugin_tarball(tmp.path(), name, vec![], Some(defaults));
+        assert!(
+            run_cli(
+                &root,
+                &["plugin", "install", archive.to_str().expect("utf8")]
+            )
+            .status
+            .success()
+        );
+        assert!(run_cli(&root, &["enable", name]).status.success());
+    }
+
+    let start = run_cli(&root, &["start"]);
+    assert!(
+        start.status.success(),
+        "start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start.stdout),
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    // Selective stop of grace-fast (1s grace < 3.5s shutdown delay) triggers SIGKILL and logs WARN.
+    let stop_fast = run_cli(&root, &["stop", "grace-fast"]);
+    assert!(
+        stop_fast.status.success(),
+        "stop grace-fast failed: {}",
+        String::from_utf8_lossy(&stop_fast.stderr)
+    );
+    let fast_log = fs::read_to_string(root.join("var/log/grace-fast.log")).expect("read fast log");
+    assert!(
+        fast_log.contains("sending SIGKILL"),
+        "expected SIGKILL warning for grace-fast, got: {fast_log}"
+    );
+
+    // Stop-all waits for grace-slow (5s grace from etc/global.toml > 3.5s shutdown delay) to exit cleanly.
+    let stop_all = run_cli(&root, &["stop"]);
+    assert!(
+        stop_all.status.success(),
+        "stop all failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_all.stdout),
+        String::from_utf8_lossy(&stop_all.stderr)
+    );
+    let slow_log = fs::read_to_string(root.join("var/log/grace-slow.log")).unwrap_or_default();
+    assert!(
+        !slow_log.contains("sending SIGKILL"),
+        "grace-slow should exit cleanly within 5s grace timeout without SIGKILL: {slow_log}"
+    );
+    assert!(!root.join("var/run/crustcompd.pid").exists());
+    assert!(!root.join("var/run/crustcompd.sock").exists());
+}
