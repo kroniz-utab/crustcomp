@@ -1,0 +1,17 @@
+[package]
+name = "crust-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crust-config = { path = "../crust-config" }
+crust-inventory = { path = "../crust-inventory" }
+crust-ipc = { path = "../crust-ipc" }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

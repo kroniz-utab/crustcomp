@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# CrustComP one-line installer for Linux x86_64.
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch stable
+
+REPO="kroniz-utab/crustcomp"
+GITHUB_URL="https://github.com/${REPO}"
+GITHUB_API_URL="https://api.github.com/repos/${REPO}"
+
+BRANCH="${CRUSTCOMP_BRANCH:-development}"
+VERSION="${CRUSTCOMP_VERSION:-}"
+CRUSTCOMP_ROOT_DIR="${CRUSTCOMP_ROOT:-${HOME}/.crustcomp}"
+FROM_SOURCE=0
+SOURCE_DIR="${CRUSTCOMP_SRC_DIR:-}"
+NO_INIT=0
+NO_MODIFY_PATH=0
+NO_RUSTUP=0
+
+if [ "$(id -u)" -eq 0 ]; then
+    DEFAULT_BIN_DIR="/usr/local/bin"
+else
+    DEFAULT_BIN_DIR="${HOME}/.local/bin"
+fi
+BIN_DIR="${CRUSTCOMP_BIN_DIR:-${DEFAULT_BIN_DIR}}"
+
+usage() {
+    cat <<'EOF'
+CrustComP Installer
+
+Options:
+  --branch <name>       Git branch to build from source (default: development)
+  --version <tag>       Install a specific release tag (falls back to source tag if unavailable)
+  --from-source         Skip release check and build directly from source
+  --source-dir <path>   Build and install from an existing local crustcomp checkout
+  --root <path>         Target $CRUSTCOMP_ROOT directory (default: ~/.crustcomp)
+  --bin-dir <path>      Target directory for the crustcomp command (default: ~/.local/bin, or /usr/local/bin as root)
+  --no-init             Skip running `crustcomp init` after install
+  --no-modify-path      Do not append $BIN_DIR to shell profile files when missing from PATH
+  --no-rustup           Do not install Rust automatically if cargo is missing
+  -h, --help            Show this help message
+EOF
+}
+
+log() {
+    printf '[crustcomp-install] %s\n' "$*"
+}
+
+die() {
+    printf '[crustcomp-install] error: %s\n' "$*" >&2
+    exit 1
+}
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command '$1' not found"
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --branch)
+            [ "$#" -ge 2 ] || die "--branch requires an argument"
+            BRANCH="$2"
+            shift 2
+            ;;
+        --version)
+            [ "$#" -ge 2 ] || die "--version requires an argument"
+            VERSION="$2"
+            shift 2
+            ;;
+        --from-source)
+            FROM_SOURCE=1
+            shift
+            ;;
+        --source-dir)
+            [ "$#" -ge 2 ] || die "--source-dir requires an argument"
+            SOURCE_DIR="$2"
+            FROM_SOURCE=1
+            shift 2
+            ;;
+        --root)
+            [ "$#" -ge 2 ] || die "--root requires an argument"
+            CRUSTCOMP_ROOT_DIR="$2"
+            shift 2
+            ;;
+        --bin-dir)
+            [ "$#" -ge 2 ] || die "--bin-dir requires an argument"
+            BIN_DIR="$2"
+            shift 2
+            ;;
+        --no-init)
+            NO_INIT=1
+            shift
+            ;;
+        --no-modify-path)
+            NO_MODIFY_PATH=1
+            shift
+            ;;
+        --no-rustup)
+            NO_RUSTUP=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "unknown argument: $1 (run with --help for usage)"
+            ;;
+    esac
+done
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+if [ "${OS}" != "Linux" ]; then
+    die "unsupported OS '${OS}'; CrustComP currently supports Linux x86_64"
+fi
+case "${ARCH}" in
+    x86_64|amd64)
+        TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+        ;;
+    *)
+        die "unsupported architecture '${ARCH}'; CrustComP currently supports Linux x86_64"
+        ;;
+esac
+
+need_cmd curl
+need_cmd tar
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crustcomp-install.XXXXXX")"
+cleanup() {
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+curl_https() {
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "$@"
+}
+
+resolve_github_token() {
+    if [ -n "${CRUSTCOMP_GITHUB_TOKEN:-}" ]; then
+        printf '%s' "${CRUSTCOMP_GITHUB_TOKEN}"
+    elif [ -n "${GITHUB_TOKEN:-}" ]; then
+        printf '%s' "${GITHUB_TOKEN}"
+    elif [ -n "${GH_TOKEN:-}" ]; then
+        printf '%s' "${GH_TOKEN}"
+    elif command -v gh >/dev/null 2>&1; then
+        gh auth token 2>/dev/null || true
+    fi
+}
+
+curl_github() {
+    token="$(resolve_github_token)"
+    if [ -n "${token}" ]; then
+        curl_https -H "Authorization: Bearer ${token}" "$@"
+    else
+        curl_https "$@"
+    fi
+}
+
+install_binary_atomic() {
+    src_bin="$1"
+    dest_bin="$2"
+    dest_dir="$(dirname "${dest_bin}")"
+    mkdir -p "${dest_dir}"
+    tmp_dest="$(mktemp "${dest_dir}/.crustcomp.XXXXXX")"
+    cp "${src_bin}" "${tmp_dest}"
+    chmod 0755 "${tmp_dest}"
+    mv -f "${tmp_dest}" "${dest_bin}"
+}
+
+ensure_cargo() {
+    if [ -f "${HOME}/.cargo/env" ]; then
+        # shellcheck source=/dev/null
+        . "${HOME}/.cargo/env"
+    fi
+
+    if ! command -v cargo >/dev/null 2>&1; then
+        if [ "${NO_RUSTUP}" -eq 1 ]; then
+            die "cargo not found and --no-rustup was specified; install Rust from https://rustup.rs first"
+        fi
+        log "cargo not found; installing minimal Rust toolchain via rustup..."
+        curl_https https://sh.rustup.rs | sh -s -- -y --profile minimal
+        if [ -f "${HOME}/.cargo/env" ]; then
+            # shellcheck source=/dev/null
+            . "${HOME}/.cargo/env"
+        fi
+        command -v cargo >/dev/null 2>&1 || die "rustup finished but cargo is still not in PATH"
+    fi
+
+    if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
+        die "no C linker (cc/gcc/clang) found; install build-essential (Debian/Ubuntu) or gcc (RHEL/Fedora)"
+    fi
+}
+
+try_install_release() {
+    tag="${VERSION}"
+    if [ -z "${tag}" ]; then
+        release_json="$(curl_github -H 'Accept: application/vnd.github+json' "${GITHUB_API_URL}/releases/latest" 2>/dev/null || true)"
+        if [ -n "${release_json}" ]; then
+            tag="$(printf '%s\n' "${release_json}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        fi
+    fi
+
+    [ -n "${tag}" ] || return 1
+
+    asset="crustcomp-${tag}-${TARGET_TRIPLE}.tar.gz"
+    asset_url="${GITHUB_URL}/releases/download/${tag}/${asset}"
+    sha_url="${asset_url}.sha256"
+    archive_path="${WORK_DIR}/${asset}"
+
+    log "checking prebuilt release ${tag} (${TARGET_TRIPLE})..."
+    if ! curl_github "${asset_url}" -o "${archive_path}" 2>/dev/null; then
+        return 1
+    fi
+
+    if curl_github "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            (
+                cd "${WORK_DIR}"
+                sha256sum -c "$(basename "${archive_path}.sha256")"
+            )
+        fi
+    fi
+
+    extract_dir="${WORK_DIR}/release"
+    mkdir -p "${extract_dir}"
+    tar -xzf "${archive_path}" -C "${extract_dir}"
+    found_bin="$(find "${extract_dir}" -type f -name crustcomp -perm -111 | head -n 1 || true)"
+    [ -n "${found_bin}" ] || return 1
+
+    STAGED_BIN="${found_bin}"
+    log "downloaded prebuilt crustcomp ${tag}"
+    return 0
+}
+
+build_from_source() {
+    ensure_cargo
+
+    if [ -n "${SOURCE_DIR}" ]; then
+        [ -f "${SOURCE_DIR}/Cargo.toml" ] || die "invalid --source-dir '${SOURCE_DIR}': Cargo.toml not found"
+        src_root="${SOURCE_DIR}"
+        log "building crustcomp from local source ${src_root}..."
+    else
+        if [ -n "${VERSION}" ]; then
+            ref="${VERSION}"
+            tarball_url="${GITHUB_URL}/archive/refs/tags/${VERSION}.tar.gz"
+            api_tarball_url="${GITHUB_API_URL}/tarball/refs/tags/${VERSION}"
+            ref_label="tag ${VERSION}"
+        else
+            ref="${BRANCH}"
+            tarball_url="${GITHUB_URL}/archive/refs/heads/${BRANCH}.tar.gz"
+            api_tarball_url="${GITHUB_API_URL}/tarball/refs/heads/${BRANCH}"
+            ref_label="branch ${BRANCH}"
+        fi
+        src_tar="${WORK_DIR}/crustcomp-src.tar.gz"
+        src_extract="${WORK_DIR}/src"
+        mkdir -p "${src_extract}"
+        log "downloading source archive (${ref_label}) from ${GITHUB_URL}..."
+        token="$(resolve_github_token)"
+        downloaded=0
+        if [ -n "${token}" ] && curl_github -H 'Accept: application/vnd.github+json' "${api_tarball_url}" -o "${src_tar}" 2>/dev/null; then
+            downloaded=1
+        elif curl_https "${tarball_url}" -o "${src_tar}" 2>/dev/null; then
+            downloaded=1
+        fi
+
+        if [ "${downloaded}" -eq 1 ]; then
+            tar -xzf "${src_tar}" -C "${src_extract}"
+            src_root="$(find "${src_extract}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+        elif command -v git >/dev/null 2>&1; then
+            log "archive download unavailable (private repo?); cloning ${ref_label} via git..."
+            git_dir="${WORK_DIR}/repo"
+            if ! git clone --depth 1 --branch "${ref}" "${GITHUB_URL}.git" "${git_dir}" 2>/dev/null; then
+                git clone --depth 1 --branch "${ref}" "git@github.com:${REPO}.git" "${git_dir}"
+            fi
+            src_root="${git_dir}"
+        else
+            die "failed to download ${tarball_url} (if the repo is private, export GITHUB_TOKEN/GH_TOKEN or install gh/git)"
+        fi
+        [ -n "${src_root}" ] && [ -f "${src_root}/Cargo.toml" ] || die "source checkout did not contain Cargo.toml"
+        log "building crustcomp (release)..."
+    fi
+
+    target_dir="${CARGO_TARGET_DIR:-}"
+    if [ -z "${SOURCE_DIR}" ] && [ -z "${target_dir}" ]; then
+        target_dir="${WORK_DIR}/target"
+    fi
+
+    if [ -n "${target_dir}" ]; then
+        CARGO_TARGET_DIR="${target_dir}" cargo build --release --locked --bin crustcomp --manifest-path "${src_root}/Cargo.toml"
+        STAGED_BIN="${target_dir}/release/crustcomp"
+    else
+        cargo build --release --locked --bin crustcomp --manifest-path "${src_root}/Cargo.toml"
+        STAGED_BIN="${src_root}/target/release/crustcomp"
+    fi
+
+    [ -x "${STAGED_BIN}" ] || die "build succeeded but binary not found at ${STAGED_BIN}"
+}
+
+append_path_if_missing() {
+    rc_file="$1"
+    marker="# Added by crustcomp installer"
+    export_line="export PATH=\"${BIN_DIR}:\$PATH\""
+
+    if [ -f "${rc_file}" ] && grep -Fq "${BIN_DIR}" "${rc_file}" 2>/dev/null; then
+        return 0
+    fi
+    touch "${rc_file}"
+    printf '\n%s\n%s\n' "${marker}" "${export_line}" >> "${rc_file}"
+    UPDATED_PROFILES="${UPDATED_PROFILES} ${rc_file}"
+}
+
+STAGED_BIN=""
+if [ "${FROM_SOURCE}" -eq 0 ] && try_install_release; then
+    :
+else
+    build_from_source
+fi
+
+ROOT_BIN="${CRUSTCOMP_ROOT_DIR}/bin/crustcomp"
+CMD_BIN="${BIN_DIR}/crustcomp"
+
+install_binary_atomic "${STAGED_BIN}" "${ROOT_BIN}"
+if [ "${CMD_BIN}" != "${ROOT_BIN}" ]; then
+    install_binary_atomic "${STAGED_BIN}" "${CMD_BIN}"
+fi
+
+log "installed binary to ${ROOT_BIN}"
+if [ "${CMD_BIN}" != "${ROOT_BIN}" ]; then
+    log "installed command to ${CMD_BIN}"
+fi
+
+if [ "${NO_INIT}" -eq 0 ]; then
+    "${CMD_BIN}" --root "${CRUSTCOMP_ROOT_DIR}" init
+fi
+
+UPDATED_PROFILES=""
+IN_PATH=0
+case ":${PATH}:" in
+    *":${BIN_DIR}:"*)
+        IN_PATH=1
+        ;;
+esac
+
+if [ "${IN_PATH}" -eq 0 ] && [ "${NO_MODIFY_PATH}" -eq 0 ]; then
+    append_path_if_missing "${HOME}/.profile"
+    if [ -f "${HOME}/.bashrc" ] || [ "$(basename "${SHELL:-}")" = "bash" ]; then
+        append_path_if_missing "${HOME}/.bashrc"
+    fi
+    if [ -f "${HOME}/.zshrc" ] || [ "$(basename "${SHELL:-}")" = "zsh" ]; then
+        append_path_if_missing "${HOME}/.zshrc"
+    fi
+fi
+
+log "verifying installation..."
+"${CMD_BIN}" version
+"${CMD_BIN}" help >/dev/null
+
+log "CrustComP installation complete."
+if [ "${IN_PATH}" -eq 0 ]; then
+    if [ -n "${UPDATED_PROFILES}" ]; then
+        log "Added ${BIN_DIR} to PATH in:${UPDATED_PROFILES}"
+    fi
+    log "Run 'export PATH=\"${BIN_DIR}:\$PATH\"' (or open a new shell), then test:"
+else
+    log "Run from any directory:"
+fi
+log "  crustcomp version"
+log "  crustcomp help"
