@@ -216,6 +216,122 @@ impl CrustRoot {
         self.root.join("var").join("run")
     }
 
+    /// Resolve the preferred shared-memory ringbuffer directory without creating it.
+    ///
+    /// Precedence:
+    /// 1. `CRUSTCOMP_SHM_DIR` environment variable (if set and non-empty).
+    /// 2. `[ipc].shm_dir` in `$CRUSTCOMP_ROOT/etc/global.toml` (relative paths resolve against root).
+    /// 3. Auto-detected `/dev/shm/crustcomp-<uid>-<fnv1a64_hex>` when `/dev/shm` is a writable `tmpfs`.
+    /// 4. Fallback to `$CRUSTCOMP_ROOT/var/run`.
+    pub fn shm_dir(&self) -> PathBuf {
+        let env_shm_dir = std::env::var_os("CRUSTCOMP_SHM_DIR");
+        self.resolve_shm_dir_from(env_shm_dir.as_deref(), Path::new("/dev/shm"), true)
+            .into_path()
+    }
+
+    /// Resolve and create/validate the shared-memory ringbuffer directory.
+    ///
+    /// Explicit `CRUSTCOMP_SHM_DIR` / `[ipc].shm_dir` failures propagate as [`ConfigError::Io`].
+    /// Auto-detected `/dev/shm` candidates are validated with `O_NOFOLLOW | O_DIRECTORY`,
+    /// `fstat` (`S_ISDIR`, `st_uid == geteuid()`), `fstatfs` (`TMPFS_MAGIC`, writable), and
+    /// `fchmod(..., 0o700)`; on creation or security validation failure, falls back safely to
+    /// `$CRUSTCOMP_ROOT/var/run` (`0o700`).
+    pub fn ensure_shm_dir(&self) -> Result<PathBuf, ConfigError> {
+        let env_shm_dir = std::env::var_os("CRUSTCOMP_SHM_DIR");
+        self.ensure_shm_dir_from(env_shm_dir.as_deref(), Path::new("/dev/shm"), true)
+    }
+
+    fn resolve_shm_dir_from(
+        &self,
+        env_shm_dir: Option<&OsStr>,
+        shm_base: &Path,
+        require_tmpfs: bool,
+    ) -> ShmDirCandidate {
+        if let Some(val) = env_shm_dir
+            && !val.is_empty()
+        {
+            return ShmDirCandidate::Explicit(PathBuf::from(val));
+        }
+
+        if let Some(configured) = self.read_global_ipc_shm_dir() {
+            return ShmDirCandidate::Explicit(configured);
+        }
+
+        #[cfg(target_os = "linux")]
+        if is_writable_tmpfs_base(shm_base, require_tmpfs) {
+            // SAFETY: `geteuid()` has no failure mode.
+            let uid = unsafe { libc::geteuid() };
+            let hash = root_path_hash_hex(&self.root);
+            let dir = shm_base.join(format!("crustcomp-{uid}-{hash}"));
+            if is_valid_existing_or_absent_auto_dir(&dir, require_tmpfs) {
+                return ShmDirCandidate::AutoTmpfs { dir };
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        let _ = (shm_base, require_tmpfs);
+
+        ShmDirCandidate::VarRunFallback(self.var_run_dir())
+    }
+
+    fn ensure_shm_dir_from(
+        &self,
+        env_shm_dir: Option<&OsStr>,
+        shm_base: &Path,
+        require_tmpfs: bool,
+    ) -> Result<PathBuf, ConfigError> {
+        match self.resolve_shm_dir_from(env_shm_dir, shm_base, require_tmpfs) {
+            ShmDirCandidate::Explicit(dir) => {
+                create_dir_all_0700(&dir)?;
+                Ok(dir)
+            }
+            #[cfg(target_os = "linux")]
+            ShmDirCandidate::AutoTmpfs { dir } => {
+                if ensure_auto_tmpfs_dir(&dir, require_tmpfs) {
+                    Ok(dir)
+                } else {
+                    self.ensure_var_run_fallback()
+                }
+            }
+            ShmDirCandidate::VarRunFallback(_) => self.ensure_var_run_fallback(),
+        }
+    }
+
+    fn ensure_var_run_fallback(&self) -> Result<PathBuf, ConfigError> {
+        let dir = self.var_run_dir();
+        create_dir_all_0700(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+                ConfigError::Io {
+                    path: dir.clone(),
+                    source,
+                }
+            })?;
+        }
+        Ok(dir)
+    }
+
+    fn read_global_ipc_shm_dir(&self) -> Option<PathBuf> {
+        let raw = fs::read_to_string(self.global_config_path()).ok()?;
+        let table: toml::Table = toml::from_str(&raw).ok()?;
+        let val = table
+            .get("ipc")
+            .and_then(toml::Value::as_table)
+            .and_then(|ipc| ipc.get("shm_dir"))
+            .and_then(toml::Value::as_str)?;
+        if val.is_empty() {
+            return None;
+        }
+        let configured = Path::new(val);
+        if configured.is_absolute() {
+            Some(configured.to_path_buf())
+        } else {
+            Some(self.root.join(configured))
+        }
+    }
+
     /// `$CRUSTCOMP_ROOT/var/data`.
     pub fn var_data_dir(&self) -> PathBuf {
         self.root.join("var").join("data")
@@ -230,6 +346,183 @@ impl CrustRoot {
     pub fn var_log_dir(&self) -> PathBuf {
         self.root.join("var").join("log")
     }
+}
+
+enum ShmDirCandidate {
+    Explicit(PathBuf),
+    #[cfg(target_os = "linux")]
+    AutoTmpfs {
+        dir: PathBuf,
+    },
+    VarRunFallback(PathBuf),
+}
+
+impl ShmDirCandidate {
+    fn into_path(self) -> PathBuf {
+        match self {
+            Self::Explicit(p) | Self::VarRunFallback(p) => p,
+            #[cfg(target_os = "linux")]
+            Self::AutoTmpfs { dir } => dir,
+        }
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn normalize_root_for_hash(root: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(root) {
+        return canonical;
+    }
+    let normalized: PathBuf = root.components().collect();
+    if normalized.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        normalized
+    }
+}
+
+fn root_path_hash_hex(root: &Path) -> String {
+    let normalized = normalize_root_for_hash(root);
+    let hash = fnv1a64(normalized.as_os_str().as_encoded_bytes());
+    format!("{hash:016x}")
+}
+
+fn create_dir_all_0700(dir: &Path) -> Result<(), ConfigError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|source| ConfigError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn open_dir_fd(path: &Path, nofollow: bool) -> Result<std::os::fd::OwnedFd, std::io::Error> {
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+    let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    // SAFETY: `c_path` is NUL-terminated; flags only open a directory read-only.
+    let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a newly opened valid file descriptor owned solely by this scope.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn is_writable_tmpfs_fd(fd_num: std::os::fd::RawFd, require_tmpfs: bool) -> bool {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd_num` is an open directory fd and `sfs` is valid writable memory.
+    if unsafe { libc::fstatfs(fd_num, &mut sfs) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let is_tmpfs = (sfs.f_type as u64) == (libc::TMPFS_MAGIC as u64);
+    if require_tmpfs && !is_tmpfs {
+        return false;
+    }
+    // Note: `libc::statfs` on x86_64-unknown-linux-gnu omits `f_flags` (kept in private `f_spare`),
+    // so read-only mount detection uses portable POSIX `fstatvfs` (`f_flag & ST_RDONLY`).
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd_num` is an open directory fd and `vfs` is valid writable memory.
+    if unsafe { libc::fstatvfs(fd_num, &mut vfs) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let is_ro = ((vfs.f_flag as u64) & (libc::ST_RDONLY as u64)) != 0;
+    !is_ro
+}
+
+#[cfg(target_os = "linux")]
+fn validate_owned_tmpfs_dir_fd(fd_num: std::os::fd::RawFd, require_tmpfs: bool) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd_num` is an open directory fd and `st` is valid writable memory.
+    if unsafe { libc::fstat(fd_num, &mut st) } != 0 {
+        return false;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return false;
+    }
+    // SAFETY: `geteuid()` has no failure mode.
+    if st.st_uid != unsafe { libc::geteuid() } {
+        return false;
+    }
+    is_writable_tmpfs_fd(fd_num, require_tmpfs)
+}
+
+#[cfg(target_os = "linux")]
+fn is_writable_tmpfs_base(base: &Path, require_tmpfs: bool) -> bool {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(fd) = open_dir_fd(base, false) else {
+        return false;
+    };
+    if !is_writable_tmpfs_fd(fd.as_raw_fd(), require_tmpfs) {
+        return false;
+    }
+    let Ok(c_path) = CString::new(base.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn is_valid_existing_or_absent_auto_dir(dir: &Path, require_tmpfs: bool) -> bool {
+    use std::os::fd::AsRawFd;
+
+    match open_dir_fd(dir, true) {
+        Ok(fd) => validate_owned_tmpfs_dir_fd(fd.as_raw_fd(), require_tmpfs),
+        Err(err) if err.kind() == ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_auto_tmpfs_dir(dir: &Path, require_tmpfs: bool) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::DirBuilderExt;
+
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(_) => return false,
+    }
+
+    let Ok(fd) = open_dir_fd(dir, true) else {
+        return false;
+    };
+    let fd_num = fd.as_raw_fd();
+    if !validate_owned_tmpfs_dir_fd(fd_num, require_tmpfs) {
+        return false;
+    }
+
+    // SAFETY: `fd_num` is validated as a non-symlink directory owned by our euid.
+    unsafe { libc::fchmod(fd_num, 0o700) == 0 }
 }
 
 /// Summary returned by [`init_root`].
@@ -374,5 +667,194 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700, "var/run must be 0o700, got {mode:o}");
+    }
+
+    #[test]
+    fn shm_dir_fnv1a_hash_is_deterministic_across_trailing_slashes() {
+        let h1 = root_path_hash_hex(Path::new("/nonexistent/crustcomp/node-a"));
+        let h2 = root_path_hash_hex(Path::new("/nonexistent/crustcomp/node-a/"));
+        let h3 = root_path_hash_hex(Path::new("/nonexistent/crustcomp/node-a///"));
+        assert_eq!(h1.len(), 16);
+        assert!(
+            h1.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(h1, h2);
+        assert_eq!(h1, h3);
+
+        // Root path "/" must stay distinct and preserve "/".
+        assert_eq!(
+            root_path_hash_hex(Path::new("/")),
+            root_path_hash_hex(Path::new("///"))
+        );
+        assert_ne!(h1, root_path_hash_hex(Path::new("/")));
+
+        // Existing path canonicalization agrees with trailing-slash variant.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let with_slash = PathBuf::from(format!("{}/", tmp.path().display()));
+        assert_eq!(
+            root_path_hash_hex(tmp.path()),
+            root_path_hash_hex(&with_slash)
+        );
+    }
+
+    #[test]
+    fn shm_dir_resolution_follows_strict_precedence() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        let mock_shm_base = tempfile::TempDir::new().expect("mock shm base");
+        let missing_shm_base = tmp.path().join("no-such-dev-shm");
+
+        fs::create_dir_all(root.etc_dir()).expect("mkdir etc");
+        fs::write(
+            root.global_config_path(),
+            "[ipc]\nshm_dir = \"custom/shm\"\n",
+        )
+        .expect("write global.toml");
+
+        // 1. CRUSTCOMP_SHM_DIR overrides [ipc].shm_dir and auto-detect.
+        assert_eq!(
+            root.resolve_shm_dir_from(
+                Some(OsStr::new("/override/shm")),
+                mock_shm_base.path(),
+                false,
+            )
+            .into_path(),
+            PathBuf::from("/override/shm")
+        );
+
+        // 2a. Empty env var falls through to relative [ipc].shm_dir (resolved against root).
+        assert_eq!(
+            root.resolve_shm_dir_from(Some(OsStr::new("")), mock_shm_base.path(), false)
+                .into_path(),
+            root.path().join("custom/shm")
+        );
+
+        // 2b. Absolute [ipc].shm_dir is used as-is.
+        fs::write(
+            root.global_config_path(),
+            "[ipc]\nshm_dir = \"/abs/configured/shm\"\n",
+        )
+        .expect("write abs global.toml");
+        assert_eq!(
+            root.resolve_shm_dir_from(None, mock_shm_base.path(), false)
+                .into_path(),
+            PathBuf::from("/abs/configured/shm")
+        );
+
+        // Malformed global.toml falls through cleanly without panicking.
+        fs::write(root.global_config_path(), "[ipc\nnot valid toml =").expect("write malformed");
+
+        // 3. Auto-detected <shm_base>/crustcomp-<uid>-<hash> when shm_base is available.
+        #[cfg(target_os = "linux")]
+        {
+            let uid = unsafe { libc::geteuid() };
+            let expected_auto = mock_shm_base.path().join(format!(
+                "crustcomp-{uid}-{}",
+                root_path_hash_hex(root.path())
+            ));
+            assert_eq!(
+                root.resolve_shm_dir_from(None, mock_shm_base.path(), false)
+                    .into_path(),
+                expected_auto
+            );
+        }
+
+        // 4. Fallback to var/run/ when shm_base is unavailable.
+        assert_eq!(
+            root.resolve_shm_dir_from(None, &missing_shm_base, true)
+                .into_path(),
+            root.var_run_dir()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_shm_dir_enforces_0700_and_falls_back_on_symlink_squatting() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        let mock_shm_base = tempfile::TempDir::new().expect("mock shm base");
+
+        // Auto-detected dir is created with 0o700 permissions.
+        let created = root
+            .ensure_shm_dir_from(None, mock_shm_base.path(), false)
+            .expect("ensure auto shm dir");
+        assert_eq!(created.parent(), Some(mock_shm_base.path()));
+        let mode = fs::metadata(&created)
+            .expect("stat created")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "auto shm dir must be 0o700, got {mode:o}");
+
+        // Overly broad permissions on an existing owned subdir are tightened via fchmod.
+        fs::set_permissions(&created, fs::Permissions::from_mode(0o755)).expect("loosen");
+        let tightened = root
+            .ensure_shm_dir_from(None, mock_shm_base.path(), false)
+            .expect("re-ensure auto shm dir");
+        assert_eq!(tightened, created);
+        let tightened_mode = fs::metadata(&tightened)
+            .expect("stat tightened")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            tightened_mode, 0o700,
+            "re-ensured auto shm dir must be tightened to 0o700, got {tightened_mode:o}"
+        );
+
+        // Pre-created symlink at the target path triggers safe fallback to var/run/ (0o700)
+        // in BOTH read-only `shm_dir()` resolution and `ensure_shm_dir()`.
+        fs::remove_dir(&created).expect("remove dir");
+        let decoy = tempfile::TempDir::new().expect("decoy");
+        symlink(decoy.path(), &created).expect("create squatting symlink");
+
+        assert_eq!(
+            root.resolve_shm_dir_from(None, mock_shm_base.path(), false)
+                .into_path(),
+            root.var_run_dir(),
+            "shm_dir() must fall back to var/run on squatting symlink"
+        );
+        let fallback = root
+            .ensure_shm_dir_from(None, mock_shm_base.path(), false)
+            .expect("fallback on symlink squatting");
+        assert_eq!(fallback, root.var_run_dir());
+
+        // Pre-created regular file at the target path also falls back in both paths.
+        fs::remove_file(&created).expect("remove symlink");
+        fs::write(&created, b"squat").expect("write squatting file");
+        assert_eq!(
+            root.resolve_shm_dir_from(None, mock_shm_base.path(), false)
+                .into_path(),
+            root.var_run_dir(),
+            "shm_dir() must fall back to var/run on squatting file"
+        );
+        assert_eq!(
+            root.ensure_shm_dir_from(None, mock_shm_base.path(), false)
+                .expect("fallback on squatting file"),
+            root.var_run_dir()
+        );
+        let fallback_mode = fs::metadata(&fallback)
+            .expect("stat fallback")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            fallback_mode, 0o700,
+            "var/run fallback must be 0o700, got {fallback_mode:o}"
+        );
+
+        // Explicit configuration errors must propagate (never silently ignored).
+        let blocking_file = tmp.path().join("not-a-dir");
+        fs::write(&blocking_file, b"x").expect("write file");
+        let err = root
+            .ensure_shm_dir_from(Some(blocking_file.as_os_str()), mock_shm_base.path(), false)
+            .expect_err("explicit shm_dir pointing to file must fail");
+        assert!(
+            matches!(err, ConfigError::Io { .. }),
+            "expected ConfigError::Io, got {err:?}"
+        );
     }
 }
