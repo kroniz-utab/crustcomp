@@ -42,6 +42,7 @@ What the importer reads and writes (never mutating `/opt/seiscomp`):
   - Converts `etc/key/<module>/profile_<name>` into `etc/bindings/profiles/<module>_<name>.toml`.
   - Converts `etc/key/station_<NET>_<STA>` index files and per-module `etc/key/<module>/station_<NET>_<STA>` overrides into `etc/bindings/stations/<NET>_<STA>.toml`.
   - `global` binding entries stay at the top level of the profile/station TOML so all Plugins inherit them; module-specific entries are scoped under `[plugins.<module>]`.
+  - When a SeisComP prefix key has both a scalar/list value and nested dotted child keys (for example `sources = RPSR` together with `sources.RPSR.address = ...`, or `routes = ...` with `routes.<name>.*`), it is promoted into a TOML table with the prefix value preserved under `_value` alongside the nested child tables.
   - Skips symlinks in `etc/`, `etc/key/`, and `etc/inventory/`, emitting warnings instead of following external links.
 - **Inventory (`etc/inventory/`):**
   - Recursively copies files with extensions `.xml`, `.sc3ml`, `.scml`, `.stationxml`, `.dataless`, `.seed`, and `.dlsv` into `$CRUSTCOMP_ROOT/etc/inventory/` (skipping symlinks and non-inventory files).

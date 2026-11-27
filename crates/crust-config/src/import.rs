@@ -1499,14 +1499,28 @@ fn parse_clean_f64(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Reserved TOML key used to preserve a SeisComP prefix's scalar/list value
+/// when the same prefix also has nested dotted child keys (e.g. `sources = RPSR`
+/// together with `sources.RPSR.address = ...`).
+const PROMOTED_SCALAR_KEY: &str = "_value";
+
 fn symbols_to_toml_table(
     path: &Path,
     symbols: Vec<(String, toml::Value, usize)>,
     warnings: &mut Vec<ImportWarning>,
 ) -> toml::Table {
     let mut root = toml::Table::new();
+    let mut promoted_scalar_paths: BTreeSet<Vec<String>> = BTreeSet::new();
     for (key, value, line_no) in symbols {
-        insert_dotted_symbol(&mut root, &key, value, line_no, path, warnings);
+        insert_dotted_symbol(
+            &mut root,
+            &key,
+            value,
+            line_no,
+            path,
+            warnings,
+            &mut promoted_scalar_paths,
+        );
     }
     root
 }
@@ -1518,6 +1532,7 @@ fn insert_dotted_symbol(
     line_no: usize,
     path: &Path,
     warnings: &mut Vec<ImportWarning>,
+    promoted_scalar_paths: &mut BTreeSet<Vec<String>>,
 ) {
     let segments: Vec<&str> = key.split('.').filter(|s| !s.is_empty()).collect();
     let Some((leaf, parents)) = segments.split_last() else {
@@ -1525,22 +1540,21 @@ fn insert_dotted_symbol(
     };
 
     let mut cursor = root;
+    let mut current_path: Vec<String> = Vec::with_capacity(parents.len());
     for segment in parents {
+        current_path.push((*segment).to_string());
         if cursor
             .get(*segment)
             .is_some_and(|existing| !existing.is_table())
         {
-            warnings.push(ImportWarning {
-                source: path.to_path_buf(),
-                line: Some(line_no),
-                key: Some(key.to_string()),
-                message: format!(
-                    "key '{key}' conflicts with existing non-table value at '{segment}'; skipped"
-                ),
-            });
-            return;
-        }
-        if !cursor.contains_key(*segment) {
+            let existing_val = cursor.remove(*segment);
+            let mut promoted_tbl = toml::Table::new();
+            if let Some(prev) = existing_val {
+                promoted_tbl.insert(PROMOTED_SCALAR_KEY.to_string(), prev);
+                promoted_scalar_paths.insert(current_path.clone());
+            }
+            cursor.insert((*segment).to_string(), toml::Value::Table(promoted_tbl));
+        } else if !cursor.contains_key(*segment) {
             cursor.insert(
                 (*segment).to_string(),
                 toml::Value::Table(toml::Table::new()),
@@ -1552,13 +1566,38 @@ fn insert_dotted_symbol(
         cursor = next;
     }
 
-    if cursor.get(*leaf).is_some_and(toml::Value::is_table) {
+    if *leaf == PROMOTED_SCALAR_KEY && promoted_scalar_paths.contains(&current_path) {
         warnings.push(ImportWarning {
             source: path.to_path_buf(),
             line: Some(line_no),
             key: Some(key.to_string()),
-            message: "scalar key conflicts with existing sub-table; skipped".to_string(),
+            message: format!(
+                "key '{key}' conflicts with promoted scalar value at '{}'; skipped",
+                current_path.join(".")
+            ),
         });
+        return;
+    }
+
+    if cursor.get(*leaf).is_some_and(toml::Value::is_table) {
+        let Some(toml::Value::Table(existing_tbl)) = cursor.get_mut(*leaf) else {
+            return;
+        };
+        if existing_tbl.contains_key(PROMOTED_SCALAR_KEY) {
+            warnings.push(ImportWarning {
+                source: path.to_path_buf(),
+                line: Some(line_no),
+                key: Some(key.to_string()),
+                message: format!(
+                    "scalar key '{key}' conflicts with existing '{key}.{PROMOTED_SCALAR_KEY}'; skipped"
+                ),
+            });
+            return;
+        }
+        existing_tbl.insert(PROMOTED_SCALAR_KEY.to_string(), value);
+        let mut leaf_path = current_path;
+        leaf_path.push((*leaf).to_string());
+        promoted_scalar_paths.insert(leaf_path);
         return;
     }
     cursor.insert((*leaf).to_string(), value);
@@ -2014,5 +2053,142 @@ list =   first item  ,  second  item , "  quoted  "  ,  true
                     .any(|w| w.message.contains("skipped symlink"))
             );
         }
+    }
+
+    #[test]
+    fn promotes_scalar_and_list_prefixes_with_dotted_children_without_data_loss() {
+        // 1. Scalar prefix before dotted children
+        let raw_scalar = r#"
+sources = RPSR
+sources.RPSR.address = 10.0.0.1
+sources.RPSR.group = grp
+plain = ok
+"#;
+        let (tbl, warnings) =
+            parse_cfg_str(raw_scalar, Path::new("profile_BBJR")).expect("parse scalar prefix");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(tbl["plain"], toml::Value::String("ok".to_string()));
+        assert_eq!(
+            tbl["sources"]["_value"],
+            toml::Value::String("RPSR".to_string())
+        );
+        assert_eq!(
+            tbl["sources"]["RPSR"]["address"],
+            toml::Value::String("10.0.0.1".to_string())
+        );
+        assert_eq!(
+            tbl["sources"]["RPSR"]["group"],
+            toml::Value::String("grp".to_string())
+        );
+
+        // 2. Comma list prefix before dotted children
+        let raw_list = r#"
+sources = RPSR, chain
+sources.RPSR.address = 10.0.0.1
+sources.chain.port = 18000
+sources.chain.selectors = BHZ
+"#;
+        let (list_tbl, list_warnings) =
+            parse_cfg_str(raw_list, Path::new("profile_list")).expect("parse list prefix");
+        assert!(
+            list_warnings.is_empty(),
+            "unexpected warnings: {list_warnings:?}"
+        );
+        assert_eq!(
+            list_tbl["sources"]["_value"],
+            toml::Value::Array(vec![
+                toml::Value::String("RPSR".to_string()),
+                toml::Value::String("chain".to_string()),
+            ])
+        );
+        assert_eq!(
+            list_tbl["sources"]["RPSR"]["address"],
+            toml::Value::String("10.0.0.1".to_string())
+        );
+        assert_eq!(
+            list_tbl["sources"]["chain"]["port"],
+            toml::Value::Integer(18000)
+        );
+        assert_eq!(
+            list_tbl["sources"]["chain"]["selectors"],
+            toml::Value::String("BHZ".to_string())
+        );
+
+        // 3. Dotted children before scalar prefix
+        let raw_reverse = r#"
+sources.RPSR.address = 10.0.0.1
+sources = RPSR
+"#;
+        let (rev_tbl, rev_warnings) =
+            parse_cfg_str(raw_reverse, Path::new("profile_reverse")).expect("parse reverse order");
+        assert!(
+            rev_warnings.is_empty(),
+            "unexpected warnings: {rev_warnings:?}"
+        );
+        assert_eq!(
+            rev_tbl["sources"]["_value"],
+            toml::Value::String("RPSR".to_string())
+        );
+        assert_eq!(
+            rev_tbl["sources"]["RPSR"]["address"],
+            toml::Value::String("10.0.0.1".to_string())
+        );
+
+        // 4. Multi-level conflicts (routes -> consolidatedserver -> arclink.*)
+        let raw_multi = r#"
+routes = consolidatedserver
+routes.consolidatedserver = arclink
+routes.consolidatedserver.arclink.address = arclink.example:18001
+routes.consolidatedserver.arclink.priority = 1
+"#;
+        let (multi_tbl, multi_warnings) =
+            parse_cfg_str(raw_multi, Path::new("profile_arclink")).expect("parse multi-level");
+        assert!(
+            multi_warnings.is_empty(),
+            "unexpected warnings: {multi_warnings:?}"
+        );
+        assert_eq!(
+            multi_tbl["routes"]["_value"],
+            toml::Value::String("consolidatedserver".to_string())
+        );
+        assert_eq!(
+            multi_tbl["routes"]["consolidatedserver"]["_value"],
+            toml::Value::String("arclink".to_string())
+        );
+        assert_eq!(
+            multi_tbl["routes"]["consolidatedserver"]["arclink"]["address"],
+            toml::Value::String("arclink.example:18001".to_string())
+        );
+        assert_eq!(
+            multi_tbl["routes"]["consolidatedserver"]["arclink"]["priority"],
+            toml::Value::Integer(1)
+        );
+
+        // 5. Explicit `_value` collision in both orders warns and preserves first entry
+        let raw_col_a = r#"
+foo = bar
+foo._value = explicit
+"#;
+        let (col_a_tbl, col_a_warnings) =
+            parse_cfg_str(raw_col_a, Path::new("col_a.cfg")).expect("parse collision A");
+        assert_eq!(
+            col_a_tbl["foo"]["_value"],
+            toml::Value::String("bar".to_string())
+        );
+        assert_eq!(col_a_warnings.len(), 1);
+        assert!(col_a_warnings[0].message.contains("promoted scalar value"));
+
+        let raw_col_b = r#"
+foo._value = explicit
+foo = bar
+"#;
+        let (col_b_tbl, col_b_warnings) =
+            parse_cfg_str(raw_col_b, Path::new("col_b.cfg")).expect("parse collision B");
+        assert_eq!(
+            col_b_tbl["foo"]["_value"],
+            toml::Value::String("explicit".to_string())
+        );
+        assert_eq!(col_b_warnings.len(), 1);
+        assert!(col_b_warnings[0].message.contains("foo._value"));
     }
 }

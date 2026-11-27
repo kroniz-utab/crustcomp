@@ -522,3 +522,125 @@ fn import_seiscomp_preserves_internal_spaces_and_blocks_escapes_and_symlinks() {
         "expected out-of-tree include to fail"
     );
 }
+
+#[test]
+fn import_seiscomp_preserves_seedlink_sources_and_arclink_routes_profiles() {
+    let temp = TempDir::new().expect("tempdir");
+    let sc_root = temp.path().join("seiscomp");
+    let crust_root = temp.path().join("crust");
+
+    write_file(
+        &sc_root.join("etc/key/seedlink/profile_BBJR"),
+        b"sources = RPSR\nsources.RPSR.address = 10.1.1.10\nsources.RPSR.group = rpsr\n",
+    );
+    write_file(
+        &sc_root.join("etc/key/seedlink/profile_DJA"),
+        b"sources = chain\nsources.chain.address = 10.1.1.20\nsources.chain.port = 18000\nsources.chain.selectors = BHZ\n",
+    );
+    write_file(
+        &sc_root.join("etc/key/arclink/profile_arclink-server"),
+        b"routes = consolidatedserver\nroutes.consolidatedserver.arclink.address = arclink.example:18001\nroutes.consolidatedserver.arclink.priority = 1\n",
+    );
+    write_file(
+        &sc_root.join("etc/key/station_IA_BBJR"),
+        b"seedlink:BBJR\narclink:arclink-server\n",
+    );
+    write_file(&sc_root.join("etc/key/station_IA_DJA"), b"seedlink:DJA\n");
+
+    let import_out = Command::new(crustcomp_bin())
+        .args([
+            "import",
+            "seiscomp",
+            sc_root.to_str().expect("utf8"),
+            "--root",
+            crust_root.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run import seiscomp");
+    assert!(
+        import_out.status.success(),
+        "import seiscomp failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&import_out.stdout),
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&import_out.stdout),
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    assert!(
+        !combined.contains("conflicts with existing non-table") && !combined.contains("skipped"),
+        "unexpected conflict/skipped warnings:\n{combined}"
+    );
+
+    let show_bbjr_sl = Command::new(crustcomp_bin())
+        .args([
+            "config",
+            "show",
+            "seedlink",
+            "--root",
+            crust_root.to_str().expect("utf8"),
+            "--station",
+            "IA.BBJR",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("config show seedlink IA.BBJR");
+    assert!(show_bbjr_sl.status.success());
+    let bbjr_sl: serde_json::Value =
+        serde_json::from_slice(&show_bbjr_sl.stdout).expect("bbjr seedlink json");
+    assert_eq!(bbjr_sl["sources"]["_value"], "RPSR");
+    assert_eq!(bbjr_sl["sources"]["RPSR"]["address"], "10.1.1.10");
+    assert_eq!(bbjr_sl["sources"]["RPSR"]["group"], "rpsr");
+
+    let show_dja_sl = Command::new(crustcomp_bin())
+        .args([
+            "config",
+            "show",
+            "seedlink",
+            "--root",
+            crust_root.to_str().expect("utf8"),
+            "--station",
+            "IA.DJA",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("config show seedlink IA.DJA");
+    assert!(show_dja_sl.status.success());
+    let dja_sl: serde_json::Value =
+        serde_json::from_slice(&show_dja_sl.stdout).expect("dja seedlink json");
+    assert_eq!(dja_sl["sources"]["_value"], "chain");
+    assert_eq!(dja_sl["sources"]["chain"]["address"], "10.1.1.20");
+    assert_eq!(dja_sl["sources"]["chain"]["port"], 18000);
+    assert_eq!(dja_sl["sources"]["chain"]["selectors"], "BHZ");
+
+    let show_bbjr_al = Command::new(crustcomp_bin())
+        .args([
+            "config",
+            "show",
+            "arclink",
+            "--root",
+            crust_root.to_str().expect("utf8"),
+            "--station",
+            "IA.BBJR",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("config show arclink IA.BBJR");
+    assert!(show_bbjr_al.status.success());
+    let bbjr_al: serde_json::Value =
+        serde_json::from_slice(&show_bbjr_al.stdout).expect("bbjr arclink json");
+    assert_eq!(bbjr_al["routes"]["_value"], "consolidatedserver");
+    assert_eq!(
+        bbjr_al["routes"]["consolidatedserver"]["arclink"]["address"],
+        "arclink.example:18001"
+    );
+    assert_eq!(
+        bbjr_al["routes"]["consolidatedserver"]["arclink"]["priority"],
+        1
+    );
+}
