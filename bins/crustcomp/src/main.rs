@@ -15,8 +15,13 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use crust_config::{CliOverride, CrustRoot, ResolveRequest, StationId, init_root, resolve_config};
 
+const DISPLAY_VERSION: &str = match option_env!("CRUSTCOMP_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, Parser)]
-#[command(name = "crustcomp", version, about = "CrustComP core platform CLI")]
+#[command(name = "crustcomp", version = DISPLAY_VERSION, about = "CrustComP core platform CLI")]
 struct Cli {
     /// Override $CRUSTCOMP_ROOT directory (defaults to $CRUSTCOMP_ROOT or ~/.crustcomp)
     #[arg(long, global = true, value_name = "PATH")]
@@ -150,7 +155,7 @@ enum OutputFormat {
 
 fn run(cli: Cli) -> Result<(), String> {
     if matches!(cli.command, Commands::Version) {
-        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        println!("{} {}", env!("CARGO_PKG_NAME"), DISPLAY_VERSION);
         return Ok(());
     }
 
