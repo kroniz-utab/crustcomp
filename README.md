@@ -143,6 +143,7 @@ cargo test --workspace
 
 ## Documentation
 
+- [Core Guides](docs/guides/README.md): Installation from zero, folder architecture, TOML configuration, SeisComP migration, and configuration recommendations
 - [Migrating from SeisComP](docs/migration-from-seiscomp.md) — Converting `.cfg`, `etc/key/`, and `etc/inventory/` into CrustComP
 - [Glossary](GLOSSARY.md) — Canonical domain terms (`Plugin`, `Marketplace`, `Bundle`, `Supervisor`, `Inventory`, `Station Binding`, `Binding Profile`, `Orchestrator`, `Assignment`, `Scope`)
 - [Architecture & Roadmap](docs/PLAN.md) — Core workspace design and phased plan
