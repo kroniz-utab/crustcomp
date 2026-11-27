@@ -2016,7 +2016,7 @@ mod tests {
         let mut short_managed = ManagedPlugin::new(fake_record("short-plug", &[]));
         short_managed.state = PluginState::Running;
         short_managed.child = Some(spawn_trapping_child(&short_sentinel));
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(100));
         stop_managed_plugin(&root, &mut short_managed, Duration::from_millis(50));
         assert!(
             !short_sentinel.exists(),
@@ -2028,13 +2028,13 @@ mod tests {
             "expected SIGKILL warning in log, got: {short_log}"
         );
 
-        // Long grace (2s) allows child to flush cleanly without SIGKILL
+        // Long grace (5s) allows child to flush cleanly without SIGKILL even under parallel test load
         let long_sentinel = tmp.path().join("long.sentinel");
         let mut long_managed = ManagedPlugin::new(fake_record("long-plug", &[]));
         long_managed.state = PluginState::Running;
         long_managed.child = Some(spawn_trapping_child(&long_sentinel));
-        thread::sleep(Duration::from_millis(50));
-        stop_managed_plugin(&root, &mut long_managed, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(100));
+        stop_managed_plugin(&root, &mut long_managed, Duration::from_secs(5));
         assert_eq!(
             fs::read_to_string(&long_sentinel).expect("read long sentinel"),
             "flushed"

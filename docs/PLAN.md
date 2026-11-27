@@ -2,7 +2,7 @@
 
 ## 1. Vision & Scope of This Repository
 
-**CrustComP** is a clean-room, Apache-2.0, ultra-lightweight modular seismological platform written in Rust for Linux `x86_64` (see [ADR-0001](file:///home/utabdev/seis-project/crustcomp/docs/adr/0001-out-of-process-static-plugins.md) through [ADR-0008](file:///home/utabdev/seis-project/crustcomp/docs/adr/0008-separate-repositories-for-plugins.md)).
+**CrustComP** is a clean-room, Apache-2.0, ultra-lightweight modular seismological platform written in Rust for Linux `x86_64` (see [ADR-0001](file:///home/utabdev/seis-project/crustcomp/docs/adr/0001-out-of-process-static-plugins.md) through [ADR-0009](file:///home/utabdev/seis-project/crustcomp/docs/adr/0009-marketplace-plugin-distribution.md)).
 
 Per **ADR-0009**, **this repository (`kroniz-utab/crustcomp`) contains strictly the agnostic CrustComP core platform and Plugin SDK**. Functional Plugins (`seedcrust`, `crustarc`, `crust-watcher`, `crust-bus`, `crust-coord`, `crust-scope`, processing Plugins) are published through **Marketplaces** (single-plugin or multi-plugin repositories with `marketplace.toml`) and selectively installed into `$CRUSTCOMP_ROOT/plugins/<name>/` via `crustcomp marketplace add` and `crustcomp plugin install <plugin>@<marketplace>`.
 

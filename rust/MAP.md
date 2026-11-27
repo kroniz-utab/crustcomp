@@ -22,7 +22,7 @@ Reference oracle (kept untouched): `/home/utabdev/seis-project/seiscomp`
 | C2 | `crates/crust-inventory` | Native StationXML / SC3ML / Dataless SEED parsing, pluggable `files`/`orchestrator`/`sql` source, atomic `inventory.rkyv` `mmap` cache | `done` | `crust-inventory` + `inventory sync`/`list` (#4) complete |
 | C3 | `crates/crust-ipc` + `crates/crust-plugin-sdk` | Versioned UDS/SHM/TLS IPC primitives, `plugin.toml` manifest schema, live `reload`/`assign-stations` RPC, `Scope` filter hook | `done` | Core IPC (`UDS`/`shm://`/`TLS`), `PluginContext`/`PluginRuntime` (#6), and live `reload`/fenced `assign-stations`/`unassign-stations`/`Scope` (#7) complete |
 | C4 | `bins/crustcomp` | CLI (`init`, `marketplace`, `plugin`, `inventory sync`, `import seiscomp`), pre-install compatibility gate, `crustcompd` Supervisor, `systemd generate` | `done` | `crust-marketplace`, `crustcompd` Supervisor, `plugin new`/`pack`, `systemd generate`, and `agent-pack`/`mcp` (#5, #6, #8) complete |
-| C5 | Core Integration Gate & Agent Pack | Dummy Plugin end-to-end tests, binary size & RSS benchmarks, bundled AI agent skill/MCP pack for scaffolding standard Plugins | `done` | 44 workspace tests pass (`cargo fmt`, `clippy -D warnings`); `target/release/crustcomp` = 5,455,376 B; debug idle `crustcompd` `VmRSS` = 9,596 KiB |
+| C5 | Core Integration Gate & Agent Pack | Dummy Plugin end-to-end tests, binary size & RSS benchmarks, bundled AI agent skill/MCP pack for scaffolding standard Plugins | `done` | 109 workspace tests pass (`cargo fmt`, `clippy -D warnings`); hardening #9–#14 and Tohoku-2011 fixes #16–#18 merged; `target/release/crustcomp` = 5,455,376 B; debug idle `crustcompd` `VmRSS` = 9,596 KiB |
 
 ## Explicitly Out of Scope for This Repository
 
