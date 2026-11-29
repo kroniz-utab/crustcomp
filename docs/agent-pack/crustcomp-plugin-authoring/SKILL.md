@@ -5,7 +5,7 @@ description: Author, package, and verify out-of-process CrustComP Plugins and Ma
 
 # CrustComP Plugin Authoring Contract
 
-Use this guide when building or validating an out-of-process CrustComP **Plugin** or **Marketplace** repository (ADR-0001 through ADR-0009).
+Use this guide when building or validating an out-of-process CrustComP **Plugin** or **Marketplace** repository (ADR-0001 through ADR-0011).
 
 ## 1. Quick Scaffolding
 
@@ -38,8 +38,8 @@ ipc_proto = "1.0"
 os = "linux"
 arch = "x86_64"
 dependencies = []
-provides = []
-consumes = []
+provides = []       # e.g. ["event-store"] for event/catalog providers
+consumes = []       # e.g. ["event-store"] for event/catalog consumers
 ```
 
 Pre-install compatibility gate enforced by `crustcomp plugin install`:
@@ -47,6 +47,7 @@ Pre-install compatibility gate enforced by `crustcomp plugin install`:
 - `crustcomp_api` is a `semver` requirement matched against Core API version `0.1.0`.
 - `ipc_proto` (`"<major>.<minor>"`) major version must match `IPC_PROTO_MAJOR` (`1`).
 - Every entry in `dependencies` must already be installed or in the same Bundle transaction.
+- Canonical event/catalog capability token: `CAPABILITY_EVENT_STORE` (`"event-store"`).
 
 ### `marketplace.toml`
 
@@ -89,9 +90,10 @@ Key SDK primitives (`crust_plugin_sdk`):
 - **`PluginContext`**:
   - `PluginContext::load(plugin_name)` / `PluginContext::load_with_root(root, plugin_name)` resolves `$CRUSTCOMP_ROOT` (default `~/.crustcomp`), merges the 6-layer TOML config (`plugins/<name>/defaults.toml` -> `etc/global.toml` -> `etc/plugins/<name>.toml` -> `Binding Profile`s -> `Station Binding` -> CLI `--set`), and maps `var/cache/inventory.rkyv` read-only via `MmapInventory` if present.
   - `ctx.config()` returns the resolved `ResolvedConfig` (`as_value()`, `deserialize::<T>()`, `tags()`).
-  - `ctx.inventory()` returns `Option<&MmapInventory>`.
+  - `ctx.inventory()` returns `Option<&MmapInventory>` for lightweight station/channel metadata (`var/cache/inventory.rkyv`).
+  - `ctx.open_response_inventory()` returns `Result<Option<MmapResponseInventory>, PluginSdkError>` to open the opt-in Tier 2 response cache (`var/cache/inventory-responses.rkyv`, schema v1) on demand for full instrument-response cascades and `restrictedStatus` (`Ok(None)` when absent). Populate it with `crustcomp inventory sync --with-responses` or `[inventory].sync_responses = true` in `etc/global.toml`, and inspect it with `crustcomp inventory list --with-responses`.
   - `ctx.cached_station_tags(network, station)` and `ctx.station_tags(&StationId)` expose generic station `tags`.
-  - `ctx.reload()` re-resolves config layers and atomically remaps `inventory.rkyv`.
+  - `ctx.reload()` re-resolves config layers and atomically remaps `inventory.rkyv`; subsequent `ctx.open_response_inventory()` calls read the latest `inventory-responses.rkyv`.
 - **`PluginHooks`**:
   - `on_reload(&mut self, ctx: &PluginContext) -> Result<(), String>`
   - `on_assign_stations(&mut self, generation: u64, stations: &[String]) -> Result<(), String>`
@@ -101,12 +103,18 @@ Key SDK primitives (`crust_plugin_sdk`):
   - `on_shutdown(&mut self)`
 - **`PluginRuntime`**:
   - `PluginRuntime::with_hooks(ctx, Box::new(hooks))` binds `$CRUSTCOMP_ROOT/var/run/<plugin>.sock` and services `ControlRequest` RPCs (`Ping`, `Health`, `Status`, `InventoryStats`, `Reload`, `AssignStations`, `UnassignStations`, `SetScope`, `VisibleStations`, `Shutdown`) plus `SIGTERM`/`SIGINT`.
+  - `runtime.with_event_handler(Box::new(handler))` / `runtime.set_event_handler(...)` handles single-frame `TOPIC_EVENT = 4` `EventStoreHandler` RPCs on `var/run/<plugin>.sock` alongside control RPCs (use `serve_event_connection` for streaming `Subscribe` connections).
   - `runtime.visible_stations()` intersects `Inventory` with active `assigned_stations` (when non-empty) and active `Scope` rules.
 - **`ScopeFilter` / `ScopeProvider`**:
   - Built-in generic rules: `tag:<tag>`, `net:<NET>`, `station:<NET.STA>`, and `<NET.STA>` wildcards (`*`, `?`).
   - Replaceable via `runtime.with_scope_provider(...)` or `runtime.set_scope_provider(...)`.
 - **`log_structured(level, plugin, msg)`**:
   - Emits structured JSON lines to stdout, captured by `crustcompd` into `var/log/<plugin>.log`.
+- **Canonical Event/Catalog Contract (`crust_plugin_sdk::event`)**:
+  - Capability token: `CAPABILITY_EVENT_STORE = "event-store"`; discovery via `discover_event_store_providers(&root)`.
+  - Data model: `EventRecord`, `OriginRecord`, `MagnitudeRecord`, `ArrivalRecord`.
+  - Query & pub/sub envelopes over `TOPIC_EVENT = 4`: `EventQuery` (0-based `offset`, `EventGeoFilter`, `EventOrderBy`, `validate()`), `EventSubscriptionFilter`, `EventStoreRequest`, `EventStoreResponse`, `EventBusNotification`, `EventIpcError`.
+  - Server/client helpers: `EventStoreHandler` trait, `handle_event_connection` / `serve_event_connection` / `dispatch_event_request`, `send_event_request`, `send_event_request_uds`, `send_event_response`, `send_event_error`, `send_event_notification`, `recv_event_notification`.
 
 ## 4. IPC Protocol & Versioning (`crust-ipc`)
 
@@ -114,8 +122,9 @@ Key SDK primitives (`crust_plugin_sdk`):
 - Protocol version constants: `IPC_PROTO_MAJOR = 1`, `IPC_PROTO_MINOR = 0`.
   - Major version mismatch fails fast (`IpcError::IncompatibleProtocol`).
   - Minor version differences within the same major version are backward compatible.
+- Topic constants: `TOPIC_CONTROL_REQ = 1`, `TOPIC_CONTROL_RESP = 2`, `TOPIC_WAVEFORM = 3`, `TOPIC_EVENT = 4`, `TOPIC_HEARTBEAT = 5` (JSON RPCs/notifications use `FLAG_JSON` and `FLAG_ERROR`).
 - Transports:
-  - Control & low-rate events: Unix Domain Sockets (`var/run/<plugin>.sock`, `connect_uds` / `accept_uds`).
+  - Control & event/catalog RPCs/pub-sub: Unix Domain Sockets (`var/run/<plugin>.sock`, `connect_uds` / `accept_uds`).
   - High-throughput waveforms: lock-free `mmap` ringbuffer (`shm://<path>`, `ShmRingWriter` / `ShmRingReader`).
   - Remote peers: TLS framing (`connect_tls` / `accept_tls`) sharing `FrameConn`.
 

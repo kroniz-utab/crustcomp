@@ -56,6 +56,11 @@ impl<S: Read + Write> FrameConn<S> {
         Frame::read_from(&mut self.stream)
     }
 
+    /// Read the next binary [`Frame`], returning `Ok(None)` on clean EOF at a frame boundary.
+    pub fn try_recv_frame(&mut self) -> Result<Option<Frame>, IpcError> {
+        Frame::try_read_from(&mut self.stream)
+    }
+
     /// Serialize `value` as JSON and send it with `FLAG_JSON`.
     pub fn send_json<T: Serialize>(&mut self, topic_id: u16, value: &T) -> Result<(), IpcError> {
         let payload = serde_json::to_vec(value)?;
@@ -489,4 +494,32 @@ pub fn accept_tls_with_timeout(
 > {
     configure_tcp_timeouts(&tcp, timeout)?;
     accept_tls_inner(tcp, config, local)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{FLAG_JSON, TOPIC_EVENT};
+    use std::net::Shutdown;
+
+    #[test]
+    fn frame_conn_try_recv_frame_returns_none_on_clean_eof() {
+        let (writer_stream, reader_stream) = UnixStream::pair().expect("unix pair");
+        let mut writer = FrameConn::new(writer_stream);
+        let mut reader = FrameConn::new(reader_stream);
+
+        let frame = Frame {
+            topic_id: TOPIC_EVENT,
+            flags: FLAG_JSON,
+            payload: br#"{"op":"list_catalogs"}"#.to_vec(),
+        };
+        writer.send_frame(&frame).expect("send frame");
+        writer
+            .get_ref()
+            .shutdown(Shutdown::Write)
+            .expect("shutdown write");
+
+        assert_eq!(reader.try_recv_frame().expect("first frame"), Some(frame));
+        assert_eq!(reader.try_recv_frame().expect("clean eof"), None);
+    }
 }

@@ -65,6 +65,7 @@ level = "info"
 | `read_mode` | String | `"rkyv"` | Local read path: `"rkyv"` (zero-copy `mmap` cache at `var/cache/inventory.rkyv`) or `"sql"` (direct SQL query path for `sqlite` / `postgres` sources). |
 | `endpoint` | String | _(none)_ | Optional endpoint URL when `source = "orchestrator"`. |
 | `dsn` | String | _(none)_ | Optional SQLite path or PostgreSQL DSN when `source = "sqlite"` or `"postgres"`. |
+| `sync_responses` | Boolean | `false` | When `true`, `crustcomp inventory sync` also compiles the opt-in Tier 2 response cache at `var/cache/inventory-responses.rkyv` (full response cascades and `restrictedStatus`). Leave `false` for lightweight `inventory.rkyv`-only acquisition nodes, or pass `--with-responses` per run. |
 
 #### `[logging]`
 
@@ -101,6 +102,8 @@ id = "acq-node-01"
 [inventory]
 source = "files"
 read_mode = "rkyv"
+# Opt-in Tier 2 full-response & restrictedStatus cache (`var/cache/inventory-responses.rkyv`):
+# sync_responses = false
 # Optional when using external sources:
 # endpoint = "https://coord.example.org:8443"
 # dsn = "var/data/inventory.sqlite"
@@ -328,7 +331,7 @@ crustcomp config show <NAME> [--station NET.STA] [--format toml|json] [--set KEY
 
 ### Live Reload vs Restart
 
-- Run `crustcomp reload [--json] [names...]` after editing TOML files or running `crustcomp inventory sync` to apply configuration and `inventory.rkyv` updates without restarting running processes.
+- Run `crustcomp reload [--json] [names...]` after editing TOML files or running `crustcomp inventory sync` (with or without `--with-responses`) to apply configuration, `inventory.rkyv`, and `inventory-responses.rkyv` updates without restarting running processes.
 - Changes to `[ipc].shm_dir` or `[supervisor]` stop grace timeouts take effect on next **Supervisor** start/stop lifecycle (`crustcomp stop` followed by `crustcomp start`).
 
 ---

@@ -10,7 +10,8 @@ CrustComP includes a built-in, non-destructive importer (`crustcomp import seisc
 | `etc/<module>.cfg` | `etc/plugins/<module>.toml` | One TOML file per non-symlink `.cfg` file |
 | `etc/key/<module>/profile_<name>` | `etc/bindings/profiles/<module>_<name>.toml` | Reusable **Binding Profiles**; `global` keys stay top-level, module keys nest under `[plugins.<module>]` |
 | `etc/key/station_<NET>_<STA>` + `etc/key/<module>/station_<NET>_<STA>` | `etc/bindings/stations/<NET>_<STA>.toml` | **Station Bindings** with ordered `profiles = [...]` (`global_*` profiles ordered first) |
-| `etc/inventory/` + SQL DB / `scxmldump` | `etc/inventory/` + `var/cache/inventory.rkyv` | Native StationXML, SC3ML, and Dataless SEED compiled into a shared zero-copy `mmap` cache |
+| `etc/inventory/` + SQL DB / `scxmldump` | `etc/inventory/` + `var/cache/inventory.rkyv` (and opt-in `inventory-responses.rkyv`) | Native StationXML, SC3ML, and Dataless SEED compiled into shared zero-copy `mmap` caches (`--with-responses` for FDSN response cascades) |
+| `scmaster` XML `Notifier` (`scmp://`) | `"event-store"` capability over `TOPIC_EVENT` (`4`) | Canonical `EventRecord` / `EventQuery` / `EventBusNotification` JSON IPC over UDS or mTLS `FrameConn` |
 | `seiscomp update-config` | _(eliminated)_ | CrustComP reads TOML directly at startup and on `crustcomp reload` |
 | `seiscomp` CLI / startup scripts | `crustcomp` CLI + `crustcompd` **Supervisor** + `systemd` | Single static binary (`crustcomp`) and generated `crustcompd.service` unit |
 
@@ -166,15 +167,18 @@ Review every line printed under `Warnings (...)` before putting the configuratio
 
    ```bash
    crustcomp --root /srv/crustcomp inventory sync
+   # Or, if running FDSN/response-consuming Plugins such as crust-fdsnws:
+   crustcomp --root /srv/crustcomp inventory sync --with-responses
    ```
 
-   `inventory sync` parses every file in `etc/inventory/` and writes `var/cache/inventory.rkyv` atomically. If any XML or SEED file has malformed syntax, `inventory sync` reports the exact file and reason and aborts without writing a broken cache.
+   `inventory sync` parses every file in `etc/inventory/` and writes `var/cache/inventory.rkyv` atomically. Passing `--with-responses` (or setting `[inventory].sync_responses = true` in `etc/global.toml`) also compiles `var/cache/inventory-responses.rkyv` with full instrument-response cascades and `restrictedStatus`. If any XML or SEED file has malformed syntax, `inventory sync` reports the exact file and reason and aborts without writing a broken cache.
 
 3. **Verify parsed networks, stations, and channels:**
 
    ```bash
    crustcomp --root /srv/crustcomp inventory list
    crustcomp --root /srv/crustcomp inventory list --station GE.MORC
+   crustcomp --root /srv/crustcomp inventory list --with-responses --station GE.MORC
    ```
 
    You can also compare `--read-mode rkyv` and `--read-mode direct` or inspect JSON output with `--json`.
@@ -208,7 +212,7 @@ Verify:
    ```bash
    crustcomp --root /srv/crustcomp systemd generate --out /etc/systemd/system
    ```
-2. Verify that `crustcomp inventory sync` and `crustcomp config show` succeed cleanly with zero errors.
+2. Verify that `crustcomp inventory sync` (add `--with-responses` if serving response metadata) and `crustcomp config show` succeed cleanly with zero errors.
 3. On a staging host or maintenance window, start `crustcompd`, inspect `crustcomp status`, and tail `crustcomp logs <name>`.
 4. Stop legacy SeisComP services once the CrustComP node is validated.
 

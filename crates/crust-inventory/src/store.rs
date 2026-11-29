@@ -391,12 +391,7 @@ pub struct SyncReport {
     pub bytes_written: usize,
 }
 
-/// Validate all files in `$CRUSTCOMP_ROOT/etc/inventory/` and atomically compile `var/cache/inventory.rkyv`.
-///
-/// Writes to a unique temporary file in `var/cache/`, syncs to disk, and atomically persists
-/// over `var/cache/inventory.rkyv` so any validation failure preserves the previous valid cache.
-pub fn sync_inventory(root: &CrustRoot) -> Result<SyncReport, InventoryError> {
-    let config = InventoryConfig::load_from_root(root)?;
+fn ensure_files_source(config: &InventoryConfig) -> Result<(), InventoryError> {
     if config.source != InventorySourceConfig::Files {
         return Err(InventoryError::UnsupportedSource {
             source_kind: config.source.as_str(),
@@ -405,10 +400,14 @@ pub fn sync_inventory(root: &CrustRoot) -> Result<SyncReport, InventoryError> {
                     .to_string(),
         });
     }
+    Ok(())
+}
 
-    let (snapshot, files_parsed) =
-        compile_snapshot_from_dir(&root.inventory_dir(), config.source.as_str())?;
-
+fn compile_tier1_bytes(
+    root: &CrustRoot,
+    source_label: &str,
+) -> Result<(SyncReport, impl AsRef<[u8]>), InventoryError> {
+    let (snapshot, files_parsed) = compile_snapshot_from_dir(&root.inventory_dir(), source_label)?;
     let networks = snapshot.networks.len();
     let stations: usize = snapshot.networks.iter().map(|n| n.stations.len()).sum();
     let channels: usize = snapshot
@@ -417,27 +416,64 @@ pub fn sync_inventory(root: &CrustRoot) -> Result<SyncReport, InventoryError> {
         .flat_map(|n| n.stations.iter())
         .map(|s| s.channels.len())
         .sum();
-
     let encoded = rkyv::to_bytes::<RkyvError>(&snapshot)
         .map_err(|err| InventoryError::Serialize(err.to_string()))?;
-
-    let final_path = root.var_cache_dir().join(CACHE_FILE_NAME);
-    write_file_atomic(&final_path, &encoded).map_err(|err| match err {
-        ConfigError::Io { path, source } => InventoryError::Io { path, source },
-        other => InventoryError::Io {
-            path: final_path.clone(),
-            source: std::io::Error::other(other.to_string()),
-        },
-    })?;
-
-    Ok(SyncReport {
+    let report = SyncReport {
         files_parsed,
         networks,
         stations,
         channels,
-        cache_path: final_path,
+        cache_path: root.var_cache_dir().join(CACHE_FILE_NAME),
         bytes_written: encoded.len(),
+    };
+    Ok((report, encoded))
+}
+
+fn write_tier1_bytes(final_path: &Path, encoded: &[u8]) -> Result<(), InventoryError> {
+    write_file_atomic(final_path, encoded).map_err(|err| match err {
+        ConfigError::Io { path, source } => InventoryError::Io { path, source },
+        other => InventoryError::Io {
+            path: final_path.to_path_buf(),
+            source: std::io::Error::other(other.to_string()),
+        },
     })
+}
+
+fn sync_both_for_files(
+    root: &CrustRoot,
+    source_label: &str,
+) -> Result<(SyncReport, crate::response::ResponseSyncReport), InventoryError> {
+    let (report, encoded) = compile_tier1_bytes(root, source_label)?;
+    let (resp_bytes, resp_report) = crate::response::compile_response_bytes(root, source_label)?;
+    write_tier1_bytes(&report.cache_path, encoded.as_ref())?;
+    crate::response::write_response_bytes(&resp_report.cache_path, &resp_bytes)?;
+    Ok((report, resp_report))
+}
+
+/// Validate all files in `$CRUSTCOMP_ROOT/etc/inventory/` and atomically compile `var/cache/inventory.rkyv`
+/// (and `var/cache/inventory-responses.rkyv` when `inventory.sync_responses = true`).
+///
+/// Writes to unique temporary files in `var/cache/`, syncs to disk, and atomically persists
+/// so any validation failure preserves the previous valid caches.
+pub fn sync_inventory(root: &CrustRoot) -> Result<SyncReport, InventoryError> {
+    let config = InventoryConfig::load_from_root(root)?;
+    ensure_files_source(&config)?;
+    if config.sync_responses {
+        return sync_both_for_files(root, config.source.as_str()).map(|(report, _)| report);
+    }
+    let (report, encoded) = compile_tier1_bytes(root, config.source.as_str())?;
+    write_tier1_bytes(&report.cache_path, encoded.as_ref())?;
+    Ok(report)
+}
+
+/// Validate all files in `$CRUSTCOMP_ROOT/etc/inventory/` and atomically compile both
+/// `var/cache/inventory.rkyv` and `var/cache/inventory-responses.rkyv` in a single pass.
+pub fn sync_inventory_with_responses(
+    root: &CrustRoot,
+) -> Result<(SyncReport, crate::response::ResponseSyncReport), InventoryError> {
+    let config = InventoryConfig::load_from_root(root)?;
+    ensure_files_source(&config)?;
+    sync_both_for_files(root, config.source.as_str())
 }
 
 fn compile_snapshot_from_dir(
@@ -473,7 +509,7 @@ fn compile_snapshot_from_dir(
     Ok((combined, files.len()))
 }
 
-fn collect_inventory_files(
+pub(crate) fn collect_inventory_files(
     dir: &Path,
     visited_dirs: &mut HashSet<PathBuf>,
     visited_files: &mut HashSet<PathBuf>,

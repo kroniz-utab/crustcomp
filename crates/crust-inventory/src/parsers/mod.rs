@@ -3,7 +3,10 @@ use std::path::Path;
 
 use crate::error::InventoryError;
 use crate::model::InventorySnapshot;
+use crate::parsers::xml_util::format_system_time_iso;
+use crate::response::ResponseInventorySnapshot;
 
+mod response_xml;
 mod sc3ml;
 mod seed;
 mod stationxml;
@@ -66,7 +69,11 @@ pub fn detect_format(path: Option<&Path>, bytes: &[u8]) -> Result<InventoryForma
 }
 
 fn contains_tag(xml: &str, tag: &str) -> bool {
-    let prefix = xml.get(..xml.len().min(4096)).unwrap_or(xml);
+    let mut end = xml.len().min(4096);
+    while end > 0 && !xml.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &xml[..end];
     prefix.contains(&format!("<{tag}")) || prefix.contains(&format!(":{tag}"))
 }
 
@@ -105,4 +112,57 @@ pub fn parse_inventory_file(path: &Path) -> Result<InventorySnapshot, InventoryE
         source,
     })?;
     parse_inventory_bytes(Some(path), &bytes)
+}
+
+fn parse_response_inventory_bytes_with_updated(
+    path: Option<&Path>,
+    bytes: &[u8],
+    updated: Option<&str>,
+) -> Result<ResponseInventorySnapshot, InventoryError> {
+    let display_path = path.unwrap_or_else(|| Path::new("<memory>"));
+    let format = detect_format(path, bytes)?;
+    match format {
+        InventoryFormat::StationXml => {
+            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
+                format: format.as_str(),
+                path: display_path.to_path_buf(),
+                reason: format!("invalid UTF-8: {err}"),
+            })?;
+            stationxml::parse_stationxml_responses(text, display_path, updated)
+        }
+        InventoryFormat::Sc3ml => {
+            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
+                format: format.as_str(),
+                path: display_path.to_path_buf(),
+                reason: format!("invalid UTF-8: {err}"),
+            })?;
+            sc3ml::parse_sc3ml_responses(text, display_path, updated)
+        }
+        InventoryFormat::DatalessSeed => {
+            seed::parse_dataless_seed_responses(bytes, display_path, updated)
+        }
+    }
+}
+
+/// Parse full metadata and response cascades from raw bytes, auto-detecting the native format.
+pub fn parse_response_inventory_bytes(
+    path: Option<&Path>,
+    bytes: &[u8],
+) -> Result<ResponseInventorySnapshot, InventoryError> {
+    parse_response_inventory_bytes_with_updated(path, bytes, None)
+}
+
+/// Read and parse full metadata and response cascades from disk, auto-detecting its native format.
+pub fn parse_response_inventory_file(
+    path: &Path,
+) -> Result<ResponseInventorySnapshot, InventoryError> {
+    let bytes = fs::read(path).map_err(|source| InventoryError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let updated = fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(format_system_time_iso);
+    parse_response_inventory_bytes_with_updated(Some(path), &bytes, updated.as_deref())
 }

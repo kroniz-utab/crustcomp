@@ -20,4 +20,5 @@ toml = { workspace = true }
 [dev-dependencies]
 crust-marketplace = { path = "../../crates/crust-marketplace" }
 crust-plugin-sdk = { path = "../../crates/crust-plugin-sdk" }
+rcgen = "0.13"
 serde_json = { workspace = true }

@@ -11,3 +11,5 @@ All accepted Architectural Decision Records for CrustComP live in `docs/adr/` (p
 - [ADR-0007](file:///home/utabdev/seis-project/crustcomp/docs/adr/0007-agnostic-core-and-optional-scope-plugin.md) — Agnostic minimal core with optional Scope and Orchestrator Plugins (`accepted`)
 - [ADR-0008](file:///home/utabdev/seis-project/crustcomp/docs/adr/0008-separate-repositories-for-plugins.md) — Separate repositories for Plugins outside CrustComP core (`superseded by ADR-0009`)
 - [ADR-0009](file:///home/utabdev/seis-project/crustcomp/docs/adr/0009-marketplace-plugin-distribution.md) — Marketplace-based multi-plugin distribution (`accepted`)
+- [ADR-0010](file:///home/utabdev/seis-project/crustcomp/docs/adr/0010-opt-in-tier2-response-inventory-cache.md) — Opt-in Tier 2 instrument-response and `restrictedStatus` Inventory cache (`accepted`)
+- [ADR-0011](file:///home/utabdev/seis-project/crustcomp/docs/adr/0011-canonical-event-store-ipc-contract.md) — Canonical `"event-store"` capability and `TOPIC_EVENT` IPC contract (`accepted`)

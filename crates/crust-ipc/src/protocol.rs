@@ -178,6 +178,25 @@ impl Frame {
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self, IpcError> {
         let mut len_buf = [0u8; 4];
         reader.read_exact(&mut len_buf)?;
+        Self::read_frame_body(reader, len_buf)
+    }
+
+    /// Read the next frame, returning `Ok(None)` on clean EOF at a frame boundary.
+    pub fn try_read_from<R: Read>(reader: &mut R) -> Result<Option<Self>, IpcError> {
+        let mut len_buf = [0u8; 4];
+        loop {
+            match reader.read(&mut len_buf[..1]) {
+                Ok(0) => return Ok(None),
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(IpcError::Io(err)),
+            }
+        }
+        reader.read_exact(&mut len_buf[1..])?;
+        Self::read_frame_body(reader, len_buf).map(Some)
+    }
+
+    fn read_frame_body<R: Read>(reader: &mut R, len_buf: [u8; 4]) -> Result<Self, IpcError> {
         let body_len = usize::try_from(u32::from_be_bytes(len_buf))
             .map_err(|_| IpcError::MalformedFrame("frame length overflows usize".to_string()))?;
         if body_len < 3 {
@@ -203,5 +222,39 @@ impl Frame {
             flags,
             payload,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, ErrorKind};
+
+    #[test]
+    fn try_read_from_distinguishes_clean_eof_from_truncated_frame() {
+        let frame = Frame {
+            topic_id: TOPIC_EVENT,
+            flags: FLAG_JSON,
+            payload: br#"{"ok":true}"#.to_vec(),
+        };
+        let mut wire = Vec::new();
+        frame.write_to(&mut wire).expect("write frame");
+
+        let mut cursor = Cursor::new(wire.as_slice());
+        assert_eq!(
+            Frame::try_read_from(&mut cursor).expect("first frame"),
+            Some(frame)
+        );
+        assert_eq!(Frame::try_read_from(&mut cursor).expect("clean eof"), None);
+
+        for truncated_len in [1usize, 3, 4, 6, wire.len() - 1] {
+            let mut truncated = Cursor::new(&wire[..truncated_len]);
+            let err = Frame::try_read_from(&mut truncated)
+                .expect_err("truncated frame must fail with UnexpectedEof");
+            assert!(
+                matches!(err, IpcError::Io(ref io_err) if io_err.kind() == ErrorKind::UnexpectedEof),
+                "len={truncated_len}: expected UnexpectedEof, got {err:?}"
+            );
+        }
     }
 }

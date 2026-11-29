@@ -4,8 +4,15 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use crust_config::CrustRoot;
-use crust_ipc::{IPC_MAGIC, IPC_PROTO_MAJOR, IPC_PROTO_MINOR};
+use crust_inventory::{
+    INVENTORY_SCHEMA_VERSION, RESPONSE_CACHE_FILE_NAME, RESPONSE_INVENTORY_SCHEMA_VERSION,
+};
+use crust_ipc::{
+    IPC_MAGIC, IPC_PROTO_MAJOR, IPC_PROTO_MINOR, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
+    TOPIC_EVENT, TOPIC_HEARTBEAT, TOPIC_WAVEFORM,
+};
 use crust_marketplace::{CORE_API_VERSION, SUPPORTED_IPC_MAJOR, TARGET_ARCH, TARGET_OS};
+use crust_plugin_sdk::CAPABILITY_EVENT_STORE;
 use serde_json::json;
 
 /// Embedded AI agent skill guide for authoring CrustComP Plugins and Marketplaces.
@@ -127,6 +134,46 @@ pub fn plugin_contract_json() -> serde_json::Value {
         "supported_ipc_major": SUPPORTED_IPC_MAJOR,
         "target_os": TARGET_OS,
         "target_arch": TARGET_ARCH,
+        "capabilities": {
+            "event_store": CAPABILITY_EVENT_STORE
+        },
+        "ipc_topics": {
+            "TOPIC_CONTROL_REQ": TOPIC_CONTROL_REQ,
+            "TOPIC_CONTROL_RESP": TOPIC_CONTROL_RESP,
+            "TOPIC_WAVEFORM": TOPIC_WAVEFORM,
+            "TOPIC_EVENT": TOPIC_EVENT,
+            "TOPIC_HEARTBEAT": TOPIC_HEARTBEAT
+        },
+        "inventory_caches": {
+            "primary": {
+                "file": "inventory.rkyv",
+                "schema_version": INVENTORY_SCHEMA_VERSION,
+                "sdk_accessor": "PluginContext::inventory",
+                "reader": "MmapInventory",
+                "cli_sync": "crustcomp inventory sync"
+            },
+            "response": {
+                "opt_in": true,
+                "file": RESPONSE_CACHE_FILE_NAME,
+                "schema_version": RESPONSE_INVENTORY_SCHEMA_VERSION,
+                "config_key": "inventory.sync_responses",
+                "sdk_accessor": "PluginContext::open_response_inventory",
+                "reader": "MmapResponseInventory",
+                "cli_flags": ["--with-responses"]
+            }
+        },
+        "event_contract": {
+            "capability": CAPABILITY_EVENT_STORE,
+            "topic_name": "TOPIC_EVENT",
+            "topic_id": TOPIC_EVENT,
+            "sdk_module": "crust_plugin_sdk::event",
+            "handler_trait": "EventStoreHandler",
+            "runtime_hook": "PluginRuntime::with_event_handler",
+            "discovery_fn": "discover_event_store_providers",
+            "request_enum": "EventStoreRequest",
+            "response_enum": "EventStoreResponse",
+            "notification_enum": "EventBusNotification"
+        },
         "plugin_manifest_fields": [
             "name",
             "version",
@@ -142,7 +189,9 @@ pub fn plugin_contract_json() -> serde_json::Value {
         ],
         "sdk_primitives": [
             "PluginContext",
+            "PluginContext::open_response_inventory",
             "PluginRuntime",
+            "PluginRuntime::with_event_handler",
             "PluginHooks",
             "ScopeFilter",
             "ScopeProvider",
@@ -150,12 +199,46 @@ pub fn plugin_contract_json() -> serde_json::Value {
             "ScopedStation",
             "ControlRequest",
             "ControlResponse",
+            "MmapInventory",
+            "MmapResponseInventory",
+            "DirectResponseInventory",
+            "ResponseInventoryReader",
+            "CAPABILITY_EVENT_STORE",
+            "crust_plugin_sdk::event",
+            "EventStoreProvider",
+            "EventErrorCode",
+            "EventRecord",
+            "OriginRecord",
+            "MagnitudeRecord",
+            "ArrivalRecord",
+            "EventQuery",
+            "EventQueryPage",
+            "EventGeoFilter",
+            "EventOrderBy",
+            "EventSubscriptionFilter",
+            "EventStoreRequest",
+            "EventStoreResponse",
+            "EventBusNotification",
+            "EventIpcError",
+            "EventStoreHandler",
+            "PluginRuntime::set_event_handler",
+            "dispatch_event_request",
+            "discover_event_store_providers",
+            "send_event_request",
+            "send_event_request_uds",
+            "send_event_response",
+            "send_event_error",
+            "send_event_notification",
+            "recv_event_notification",
+            "handle_event_connection",
+            "serve_event_connection",
             "log_structured"
         ],
         "verification_commands": [
             "cargo fmt --check",
             "cargo clippy --all-targets -- -D warnings",
             "cargo test",
+            "crustcomp inventory sync --with-responses",
             "crustcomp plugin pack <plugin_dir>",
             "crustcomp plugin install <archive.tar.zst>"
         ]
