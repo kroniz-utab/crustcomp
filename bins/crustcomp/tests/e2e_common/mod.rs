@@ -395,8 +395,11 @@ fn find_sibling_seedcrust() -> Option<(PathBuf, PathBuf)> {
     if main_repo.join("Cargo.toml").is_file() && main_bin.is_file() {
         return Some((main_repo, main_bin));
     }
-    let worktree_root = Path::new("/home/utabdev/.t3/worktrees/seedcrust");
-    if let Ok(entries) = fs::read_dir(worktree_root) {
+    let worktree_root =
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(".t3/worktrees/seedcrust"));
+    if let Some(worktree_root) = worktree_root
+        && let Ok(entries) = fs::read_dir(&worktree_root)
+    {
         let mut candidates: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())

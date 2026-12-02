@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crust_config::{CrustRoot, StationId};
@@ -35,30 +36,85 @@ macro_rules! require_seedcrust_or_skip {
     };
 }
 
-fn assert_git_clean(repo_dir: &Path) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitRepoSnapshot {
+    head: String,
+    status_porcelain: String,
+    diff_unstaged: Vec<u8>,
+    diff_staged: Vec<u8>,
+}
+
+fn run_git_capture(repo_dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = Command::new("git")
-        .args([
-            "-C",
-            repo_dir.to_str().expect("utf8 repo"),
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-        ])
+        .arg("-C")
+        .arg(repo_dir)
+        .args(args)
         .output()
-        .expect("run git status on seedcrust");
+        .unwrap_or_else(|e| panic!("run git {args:?} in {}: {e}", repo_dir.display()));
     assert!(
         out.status.success(),
-        "git status failed in {}: {}",
+        "git {:?} failed in {}: {}",
+        args,
         repo_dir.display(),
         String::from_utf8_lossy(&out.stderr)
     );
-    let dirty = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        dirty.trim().is_empty(),
-        "seedcrust tracked/staged tree is dirty in {}:\n{}",
+    out.stdout
+}
+
+fn capture_git_snapshot(repo_dir: &Path) -> GitRepoSnapshot {
+    GitRepoSnapshot {
+        head: String::from_utf8_lossy(&run_git_capture(repo_dir, &["rev-parse", "HEAD"]))
+            .trim()
+            .to_string(),
+        status_porcelain: String::from_utf8_lossy(&run_git_capture(
+            repo_dir,
+            &["status", "--porcelain=v1", "--untracked-files=all"],
+        ))
+        .into_owned(),
+        diff_unstaged: run_git_capture(repo_dir, &["diff", "--binary"]),
+        diff_staged: run_git_capture(repo_dir, &["diff", "--cached", "--binary"]),
+    }
+}
+
+fn verify_git_unmodified(repo_dir: &Path, before: &GitRepoSnapshot) -> Result<(), String> {
+    let after = capture_git_snapshot(repo_dir);
+    if &after == before {
+        return Ok(());
+    }
+    Err(format!(
+        "git repository mutated in {}:\nHEAD before: {}\nHEAD after: {}\nstatus before:\n{}\nstatus after:\n{}\nunstaged diff changed: {}\nstaged diff changed: {}",
         repo_dir.display(),
-        dirty
-    );
+        before.head,
+        after.head,
+        before.status_porcelain,
+        after.status_porcelain,
+        before.diff_unstaged != after.diff_unstaged,
+        before.diff_staged != after.diff_staged,
+    ))
+}
+
+fn assert_git_unmodified(repo_dir: &Path, before: &GitRepoSnapshot) {
+    if let Err(err) = verify_git_unmodified(repo_dir, before) {
+        panic!("{err}");
+    }
+}
+
+fn cached_crust_fdsnws_archive_bytes(seed: &SeedcrustPaths) -> &'static [u8] {
+    static ARCHIVE_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    ARCHIVE_BYTES.get_or_init(|| {
+        let defaults =
+            fs::read_to_string(&seed.defaults_toml).expect("read seedcrust defaults.toml");
+        let stage = TempDir::new().expect("stage tempdir for crust-fdsnws archive");
+        let archive = build_plugin_tarball(
+            stage.path(),
+            "crust-fdsnws",
+            &seed.fdsnws_bin,
+            vec!["fdsnws"],
+            vec![CAPABILITY_EVENT_STORE],
+            Some(&defaults),
+        );
+        fs::read(&archive).expect("read staged crust-fdsnws archive")
+    })
 }
 
 fn setup_crust_fdsnws(
@@ -67,15 +123,9 @@ fn setup_crust_fdsnws(
     seed: &SeedcrustPaths,
     extra_override_toml: Option<&str>,
 ) {
-    let defaults = fs::read_to_string(&seed.defaults_toml).expect("read seedcrust defaults.toml");
-    let archive = build_plugin_tarball(
-        tmp_dir,
-        "crust-fdsnws",
-        &seed.fdsnws_bin,
-        vec!["fdsnws"],
-        vec![CAPABILITY_EVENT_STORE],
-        Some(&defaults),
-    );
+    let archive = tmp_dir.join("crust-fdsnws-0.1.0.tar.zst");
+    fs::write(&archive, cached_crust_fdsnws_archive_bytes(seed))
+        .expect("write cached crust-fdsnws archive");
     let inst = run_cli(
         Some(root),
         &["plugin", "install", archive.to_str().expect("utf8 archive")],
@@ -156,16 +206,36 @@ fn import_quakeml_fixture(seed: &SeedcrustPaths, root: &Path, xml: &str, name: &
 #[test]
 fn t1_f01_04_seedcrust_worktrees_unmodified() {
     let seed = require_seedcrust_or_skip!();
-    assert_git_clean(&seed.repo_dir);
+    let before_seed = capture_git_snapshot(&seed.repo_dir);
     let sibling_main = e2e_common::workspace_root().join("../seedcrust");
-    if sibling_main.join(".git").exists() {
-        assert_git_clean(&sibling_main);
+    let before_sibling = sibling_main
+        .join(".git")
+        .exists()
+        .then(|| capture_git_snapshot(&sibling_main));
+
+    let defaults = fs::read_to_string(&seed.defaults_toml).expect("read seedcrust defaults.toml");
+    assert!(
+        !defaults.trim().is_empty(),
+        "seedcrust defaults.toml must be non-empty"
+    );
+    assert!(
+        fs::metadata(&seed.fdsnws_bin)
+            .expect("stat crust-fdsnws binary")
+            .len()
+            > 0,
+        "crust-fdsnws binary must be non-empty"
+    );
+
+    assert_git_unmodified(&seed.repo_dir, &before_seed);
+    if let Some(before) = before_sibling.as_ref() {
+        assert_git_unmodified(&sibling_main, before);
     }
 }
 
 #[test]
 fn t1_f12_01_crust_fdsnws_compiles_locked_against_updated_crustcomp_sdk() {
     let seed = require_seedcrust_or_skip!();
+    let before = capture_git_snapshot(&seed.repo_dir);
     let scratch = tempfile::Builder::new()
         .prefix("cc-sc-")
         .tempdir_in("/tmp")
@@ -192,7 +262,7 @@ fn t1_f12_01_crust_fdsnws_compiles_locked_against_updated_crustcomp_sdk() {
         String::from_utf8_lossy(&out.stderr)
     );
     drop(scratch);
-    assert_git_clean(&seed.repo_dir);
+    assert_git_unmodified(&seed.repo_dir, &before);
 }
 
 #[test]
@@ -355,18 +425,50 @@ fn t1_f12_05_crust_fdsnws_reload_and_clean_stop_under_supervisor() {
 
 #[test]
 fn t2_f01_01_dirty_seedcrust_abort_guard() {
-    let seed = require_seedcrust_or_skip!();
-    assert_git_clean(&seed.repo_dir);
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path();
+    run_git_capture(repo, &["init"]);
+    fs::write(repo.join("Cargo.toml"), "[workspace]\n").expect("write Cargo.toml");
+    run_git_capture(repo, &["add", "Cargo.toml"]);
+    run_git_capture(
+        repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    );
 
-    let check_dirty = |porcelain_output: &str| -> Result<(), String> {
-        if porcelain_output.trim().is_empty() {
-            Ok(())
-        } else {
-            Err(format!("dirty seedcrust tree: {porcelain_output}"))
-        }
-    };
-    assert!(check_dirty("").is_ok());
-    assert!(check_dirty(" M Cargo.toml\n").is_err());
+    let clean_snap = capture_git_snapshot(repo);
+    assert!(verify_git_unmodified(repo, &clean_snap).is_ok());
+
+    fs::write(repo.join("Cargo.toml"), "[workspace]\n# pre-existing wip\n")
+        .expect("write pre-existing wip");
+    let dirty_snap = capture_git_snapshot(repo);
+    assert!(verify_git_unmodified(repo, &dirty_snap).is_ok());
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\n# mutated during test\n",
+    )
+    .expect("mutate tracked file");
+    assert!(verify_git_unmodified(repo, &dirty_snap).is_err());
+
+    fs::write(repo.join("Cargo.toml"), "[workspace]\n# pre-existing wip\n").expect("restore wip");
+    assert!(verify_git_unmodified(repo, &dirty_snap).is_ok());
+
+    let untracked = repo.join("leaked_artifact.tmp");
+    fs::write(&untracked, "leak\n").expect("write untracked");
+    assert!(verify_git_unmodified(repo, &dirty_snap).is_err());
+    fs::remove_file(&untracked).expect("remove untracked");
+    assert!(verify_git_unmodified(repo, &dirty_snap).is_ok());
+
+    run_git_capture(repo, &["add", "Cargo.toml"]);
+    assert!(verify_git_unmodified(repo, &dirty_snap).is_err());
 }
 
 #[test]
@@ -612,6 +714,7 @@ fn t3_03_event_store_ipc_scope_filter_and_crustcompd_reload() {
 #[test]
 fn t3_08_crust_fdsnws_control_plane_scope_assign_reload_stop() {
     let seed = require_seedcrust_or_skip!();
+    let before = capture_git_snapshot(&seed.repo_dir);
     let (tmp, root) = short_temp_root();
     let _guard = SupervisorGuard::new(&root);
     assert!(run_cli(Some(&root), &["init"]).status.success());
@@ -660,7 +763,7 @@ fn t3_08_crust_fdsnws_control_plane_scope_assign_reload_stop() {
     assert!(rel.status.success());
     let stop = run_cli(Some(&root), &["stop"]);
     assert!(stop.status.success());
-    assert_git_clean(&seed.repo_dir);
+    assert_git_unmodified(&seed.repo_dir, &before);
 }
 
 #[test]
@@ -885,6 +988,7 @@ fn t4_01_full_fdsn_station_level_response_and_includerestricted_workflow() {
 #[test]
 fn t4_05_end_to_end_crust_fdsnws_crustcompd_lifecycle_and_readonly_check() {
     let seed = require_seedcrust_or_skip!();
+    let before = capture_git_snapshot(&seed.repo_dir);
     let scratch = tempfile::Builder::new()
         .prefix("cc-sc-")
         .tempdir_in("/tmp")
@@ -962,12 +1066,13 @@ fn t4_05_end_to_end_crust_fdsnws_crustcompd_lifecycle_and_readonly_check() {
             .success()
     );
     assert!(run_cli(Some(&root), &["stop"]).status.success());
-    assert_git_clean(&seed.repo_dir);
+    assert_git_unmodified(&seed.repo_dir, &before);
 }
 
 #[test]
 fn t4_06_full_operator_workflow_init_mcp_sync_binding_event_store_fdsnws_reload() {
     let seed = require_seedcrust_or_skip!();
+    let before = capture_git_snapshot(&seed.repo_dir);
     let (tmp, root) = short_temp_root();
     let _guard = SupervisorGuard::new(&root);
     assert!(run_cli(Some(&root), &["init"]).status.success());
@@ -1113,5 +1218,5 @@ fn t4_06_full_operator_workflow_init_mcp_sync_binding_event_store_fdsnws_reload(
         other => panic!("{other:?}"),
     }
 
-    assert_git_clean(&seed.repo_dir);
+    assert_git_unmodified(&seed.repo_dir, &before);
 }
