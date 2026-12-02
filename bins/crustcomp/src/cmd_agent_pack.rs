@@ -191,6 +191,8 @@ pub fn plugin_contract_json() -> serde_json::Value {
             "PluginContext",
             "PluginContext::open_response_inventory",
             "PluginRuntime",
+            "PluginRuntime::shutdown_handle",
+            "PluginShutdownHandle",
             "PluginRuntime::with_event_handler",
             "PluginHooks",
             "ScopeFilter",

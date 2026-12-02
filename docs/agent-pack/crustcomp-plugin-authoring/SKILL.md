@@ -103,6 +103,7 @@ Key SDK primitives (`crust_plugin_sdk`):
   - `on_shutdown(&mut self)`
 - **`PluginRuntime`**:
   - `PluginRuntime::with_hooks(ctx, Box::new(hooks))` binds `$CRUSTCOMP_ROOT/var/run/<plugin>.sock` and services `ControlRequest` RPCs (`Ping`, `Health`, `Status`, `InventoryStats`, `Reload`, `AssignStations`, `UnassignStations`, `SetScope`, `VisibleStations`, `Shutdown`) plus `SIGTERM`/`SIGINT`.
+  - `runtime.shutdown_handle()` returns a cloneable, `Send + Sync` `PluginShutdownHandle` (`request_shutdown()`, `is_shutdown()`) so multi-threaded daemons can stop `PluginRuntime::run()` cleanly when a worker thread exits.
   - `runtime.with_event_handler(Box::new(handler))` / `runtime.set_event_handler(...)` handles single-frame `TOPIC_EVENT = 4` `EventStoreHandler` RPCs on `var/run/<plugin>.sock` alongside control RPCs (use `serve_event_connection` for streaming `Subscribe` connections).
   - `runtime.visible_stations()` intersects `Inventory` with active `assigned_stations` (when non-empty) and active `Scope` rules.
 - **`ScopeFilter` / `ScopeProvider`**:

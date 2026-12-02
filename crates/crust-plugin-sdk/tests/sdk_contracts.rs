@@ -1,6 +1,8 @@
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use crust_config::{CrustRoot, init_root};
 use crust_inventory::{
@@ -9,8 +11,8 @@ use crust_inventory::{
 };
 use crust_plugin_sdk::{
     ControlRequest, MmapResponseInventory, PluginContext, PluginHooks, PluginRuntime,
-    PluginSdkError, ResponseInventoryReader, ScopeFilter, ScopeProvider, ScopedStation,
-    send_control_request,
+    PluginSdkError, PluginShutdownHandle, ResponseInventoryReader, ScopeFilter, ScopeProvider,
+    ScopedStation, send_control_request,
 };
 use tempfile::TempDir;
 
@@ -946,4 +948,295 @@ fn open_response_inventory_propagates_cache_validation_on_corrupt_archive() {
         ),
         "expected Inventory(CacheValidation), got {err:?}"
     );
+}
+
+struct ShutdownCountingHooks {
+    calls: Arc<AtomicUsize>,
+}
+
+impl PluginHooks for ShutdownCountingHooks {
+    fn on_shutdown(&mut self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn assert_shutdown_handle_traits<T: Clone + Send + Sync + std::fmt::Debug>() {}
+
+#[test]
+fn shutdown_handle_stops_background_run_and_cleans_up_socket() {
+    assert_shutdown_handle_traits::<PluginShutdownHandle>();
+
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ctx = PluginContext::load_with_root(root, "arc").expect("load ctx");
+    let sock_path = ctx.socket_path();
+    let mut runtime = PluginRuntime::with_hooks(
+        ctx,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls),
+        }),
+    )
+    .expect("runtime");
+    runtime.bind().expect("bind");
+
+    let handle = runtime.shutdown_handle();
+    let handle_clone = handle.clone();
+    assert!(!handle.is_shutdown());
+    assert!(!handle_clone.is_shutdown());
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let control_handle = thread::spawn(move || {
+        let res = runtime.run();
+        let _ = done_tx.send(res);
+    });
+
+    assert!(sock_path.exists());
+    let health = send_control_request(&sock_path, "health-probe", &ControlRequest::Health)
+        .expect("health probe while running");
+    assert!(health.ok);
+    assert_eq!(health.status, "healthy");
+
+    // Simulate independent worker exit without SIGTERM or UDS ControlRequest::Shutdown.
+    handle.request_shutdown();
+    handle_clone.request_shutdown();
+    assert!(handle.is_shutdown());
+    assert!(handle_clone.is_shutdown());
+
+    let run_res = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("PluginRuntime::run() must exit promptly after handle.request_shutdown()");
+    assert!(run_res.is_ok(), "expected Ok(()), got {run_res:?}");
+    control_handle.join().expect("control thread join");
+
+    assert!(!sock_path.exists(), "UDS socket should be removed on exit");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let after = send_control_request(&sock_path, "health-probe", &ControlRequest::Health);
+    assert!(
+        after.is_err(),
+        "health probe must fail after runtime exits: {after:?}"
+    );
+}
+
+#[test]
+fn shutdown_handle_before_run_and_step_once_is_idempotent() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    // Subcase A: bind() called, then handle.request_shutdown(), then run().
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let ctx_a = PluginContext::load_with_root(root.clone(), "pre-a").expect("ctx a");
+    let sock_a = ctx_a.socket_path();
+    let mut rt_a = PluginRuntime::with_hooks(
+        ctx_a,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_a),
+        }),
+    )
+    .expect("rt a");
+    rt_a.bind().expect("bind a");
+    assert!(sock_a.exists());
+    let handle_a = rt_a.shutdown_handle();
+    handle_a.request_shutdown();
+    handle_a.request_shutdown();
+    assert!(handle_a.is_shutdown());
+    rt_a.run().expect("run a should return Ok(()) immediately");
+    assert!(!sock_a.exists());
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    drop(rt_a);
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+
+    // Subcase B: bind() NOT called, handle.request_shutdown(), then run().
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let ctx_b = PluginContext::load_with_root(root.clone(), "pre-b").expect("ctx b");
+    let sock_b = ctx_b.socket_path();
+    let mut rt_b = PluginRuntime::with_hooks(
+        ctx_b,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_b),
+        }),
+    )
+    .expect("rt b");
+    let handle_b = rt_b.shutdown_handle();
+    handle_b.request_shutdown();
+    assert!(handle_b.is_shutdown());
+    rt_b.run().expect("run b should return Ok(()) immediately");
+    assert!(!sock_b.exists());
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+    drop(rt_b);
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+    // Subcase C: bind() called, handle.request_shutdown(), then step_once().
+    let calls_c = Arc::new(AtomicUsize::new(0));
+    let ctx_c = PluginContext::load_with_root(root, "pre-c").expect("ctx c");
+    let sock_c = ctx_c.socket_path();
+    let mut rt_c = PluginRuntime::with_hooks(
+        ctx_c,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_c),
+        }),
+    )
+    .expect("rt c");
+    rt_c.bind().expect("bind c");
+    assert!(sock_c.exists());
+    let handle_c = rt_c.shutdown_handle();
+    handle_c.request_shutdown();
+    assert!(!rt_c.step_once().expect("step_once returns Ok(false)"));
+    assert!(!sock_c.exists());
+    assert_eq!(calls_c.load(Ordering::SeqCst), 1);
+    drop(rt_c);
+    assert_eq!(calls_c.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shutdown_handle_observes_runtime_request_shutdown_and_rpc_shutdown() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    // 1) PluginRuntime::request_shutdown() flips handle.is_shutdown() and stops step_once().
+    let calls_direct = Arc::new(AtomicUsize::new(0));
+    let ctx_direct = PluginContext::load_with_root(root.clone(), "direct").expect("ctx direct");
+    let sock_direct = ctx_direct.socket_path();
+    let mut rt_direct = PluginRuntime::with_hooks(
+        ctx_direct,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_direct),
+        }),
+    )
+    .expect("rt direct");
+    rt_direct.bind().expect("bind direct");
+    let handle_direct = rt_direct.shutdown_handle();
+    assert!(!handle_direct.is_shutdown());
+    rt_direct.request_shutdown();
+    assert!(handle_direct.is_shutdown());
+    assert!(!rt_direct.step_once().expect("step_once direct"));
+    assert!(!sock_direct.exists());
+    assert_eq!(calls_direct.load(Ordering::SeqCst), 1);
+
+    // 2) ControlRequest::Shutdown over UDS flips handle.is_shutdown() and stops run().
+    let calls_rpc = Arc::new(AtomicUsize::new(0));
+    let ctx_rpc = PluginContext::load_with_root(root, "rpc").expect("ctx rpc");
+    let sock_rpc = ctx_rpc.socket_path();
+    let mut rt_rpc = PluginRuntime::with_hooks(
+        ctx_rpc,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_rpc),
+        }),
+    )
+    .expect("rt rpc");
+    rt_rpc.bind().expect("bind rpc");
+    let handle_rpc = rt_rpc.shutdown_handle();
+    assert!(!handle_rpc.is_shutdown());
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let control_handle = thread::spawn(move || {
+        let res = rt_rpc.run();
+        let _ = done_tx.send(res);
+    });
+
+    let shut = send_control_request(&sock_rpc, "test-cli", &ControlRequest::Shutdown)
+        .expect("rpc shutdown");
+    assert!(shut.ok);
+    assert_eq!(shut.status, "stopping");
+    assert!(handle_rpc.is_shutdown());
+
+    let run_res = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("run must exit after ControlRequest::Shutdown");
+    assert!(run_res.is_ok(), "expected Ok(()), got {run_res:?}");
+    control_handle.join().expect("control join");
+    assert!(!sock_rpc.exists());
+    assert_eq!(calls_rpc.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shutdown_handle_concurrent_clones_stop_run_cleanly() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ctx = PluginContext::load_with_root(root, "clones").expect("ctx");
+    let sock_path = ctx.socket_path();
+    let mut runtime = PluginRuntime::with_hooks(
+        ctx,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls),
+        }),
+    )
+    .expect("runtime");
+    runtime.bind().expect("bind");
+    let handle = runtime.shutdown_handle();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let control_handle = thread::spawn(move || {
+        let res = runtime.run();
+        let _ = done_tx.send(res);
+    });
+
+    let health = send_control_request(&sock_path, "probe", &ControlRequest::Health)
+        .expect("health before concurrent shutdown");
+    assert!(health.ok);
+
+    let mut signallers = Vec::new();
+    for _ in 0..4 {
+        let h = handle.clone();
+        signallers.push(thread::spawn(move || {
+            for _ in 0..10 {
+                h.request_shutdown();
+            }
+        }));
+    }
+    for s in signallers {
+        s.join().expect("signaller join");
+    }
+
+    assert!(handle.is_shutdown());
+    let run_res = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("run must exit promptly after concurrent handle shutdown");
+    assert!(run_res.is_ok(), "expected Ok(()), got {run_res:?}");
+    control_handle.join().expect("control join");
+    assert!(!sock_path.exists());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shutdown_handle_marks_cleanup_on_run_bind_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ctx = PluginContext::load_with_root(root, "binderr").expect("ctx");
+    let sock_path = ctx.socket_path();
+    fs::create_dir_all(&sock_path).expect("create blocking directory at socket path");
+
+    let mut runtime = PluginRuntime::with_hooks(
+        ctx,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls),
+        }),
+    )
+    .expect("runtime");
+    let handle = runtime.shutdown_handle();
+    assert!(!handle.is_shutdown());
+
+    let err = runtime
+        .run()
+        .expect_err("bind on directory socket path must return Err");
+    assert!(
+        matches!(err, PluginSdkError::Ipc(_)),
+        "expected IPC error, got {err:?}"
+    );
+    assert!(handle.is_shutdown());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    drop(runtime);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

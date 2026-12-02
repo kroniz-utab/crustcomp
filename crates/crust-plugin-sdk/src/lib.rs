@@ -12,6 +12,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -418,6 +419,26 @@ enum ScopeBackend {
     Custom(Box<dyn ScopeProvider>),
 }
 
+/// Cloneable, thread-safe handle for requesting a clean shutdown of a [`PluginRuntime`].
+#[derive(Clone, Debug)]
+pub struct PluginShutdownHandle {
+    shutdown: Arc<AtomicBool>,
+}
+
+impl PluginShutdownHandle {
+    /// Signal the associated [`PluginRuntime`] to stop cleanly.
+    ///
+    /// Idempotent and safe to call before [`PluginRuntime::run`] starts or from multiple clones.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Return `true` if shutdown has been requested or completed for this runtime.
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+}
+
 /// Out-of-process Plugin runtime binding `var/run/<plugin>.sock` and handling control RPCs & signals.
 pub struct PluginRuntime {
     ctx: PluginContext,
@@ -431,7 +452,7 @@ pub struct PluginRuntime {
     fencing_generation: u64,
     scope_rules: Vec<String>,
     cached_visible_stations: Vec<String>,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
     cleaned_up: bool,
 }
 
@@ -459,7 +480,7 @@ impl PluginRuntime {
             fencing_generation: 0,
             scope_rules: Vec::new(),
             cached_visible_stations: Vec::new(),
-            shutdown: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
             cleaned_up: false,
         };
         runtime.recompute_visible_stations();
@@ -615,21 +636,49 @@ impl PluginRuntime {
         Ok(true)
     }
 
-    /// Run the Plugin control loop until `SIGTERM`, `SIGINT`, or `ControlRequest::Shutdown`.
+    /// Run the Plugin control loop until `SIGTERM`, `SIGINT`, `ControlRequest::Shutdown`,
+    /// or [`PluginShutdownHandle::request_shutdown`].
     pub fn run(&mut self) -> Result<(), PluginSdkError> {
+        if self.shutdown.load(Ordering::Acquire) {
+            self.cleanup();
+            log_structured("INFO", self.ctx.plugin_name(), "plugin runtime stopped");
+            return Ok(());
+        }
         install_signal_handlers()?;
-        self.bind()?;
+        if self.should_stop() {
+            self.cleanup();
+            log_structured("INFO", self.ctx.plugin_name(), "plugin runtime stopped");
+            return Ok(());
+        }
+        if let Err(err) = self.bind() {
+            self.cleanup();
+            return Err(err);
+        }
         log_structured("INFO", self.ctx.plugin_name(), "plugin runtime started");
-        while self.step_once()? {
-            std::thread::sleep(Duration::from_millis(25));
+        loop {
+            match self.step_once() {
+                Ok(true) => std::thread::sleep(Duration::from_millis(25)),
+                Ok(false) => break,
+                Err(err) => {
+                    self.cleanup();
+                    return Err(err);
+                }
+            }
         }
         log_structured("INFO", self.ctx.plugin_name(), "plugin runtime stopped");
         Ok(())
     }
 
+    /// Return a cloneable, thread-safe handle to request shutdown from another thread.
+    pub fn shutdown_handle(&self) -> PluginShutdownHandle {
+        PluginShutdownHandle {
+            shutdown: Arc::clone(&self.shutdown),
+        }
+    }
+
     /// Signal the runtime loop to stop cleanly.
     pub fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.store(true, Ordering::Release);
     }
 
     /// Path to the bound control socket.
@@ -638,7 +687,7 @@ impl PluginRuntime {
     }
 
     fn should_stop(&self) -> bool {
-        self.shutdown.load(Ordering::Relaxed) || SIGNAL_SHUTDOWN.load(Ordering::Relaxed)
+        self.shutdown.load(Ordering::Acquire) || SIGNAL_SHUTDOWN.load(Ordering::Relaxed)
     }
 
     fn handle_connection(&mut self, stream: std::os::unix::net::UnixStream) {
@@ -877,6 +926,7 @@ impl PluginRuntime {
             return;
         }
         self.cleaned_up = true;
+        self.shutdown.store(true, Ordering::Release);
         self.hooks.on_shutdown();
         if self.listener.take().is_some() {
             let _ = fs::remove_file(&self.socket_path);
@@ -1021,7 +1071,6 @@ mod tests {
 
     #[test]
     fn on_shutdown_runs_once_across_shutdown_and_drop() {
-        use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
 
         struct CountingShutdownHooks {
