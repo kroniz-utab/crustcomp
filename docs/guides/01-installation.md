@@ -4,7 +4,7 @@ This guide walks through installing the CrustComP core platform (`crustcomp` CLI
 
 ## 1. System Requirements
 
-CrustComP core supports **Linux `x86_64`** (`x86_64` / `amd64`, target triple `x86_64-unknown-linux-gnu`). The installer exits with an error on other operating systems or CPU architectures.
+CrustComP core supports **Linux `x86_64`** (`x86_64` / `amd64`, target triple `x86_64-unknown-linux-musl`). The installer exits with an error on other operating systems or CPU architectures.
 
 ### Required for Prebuilt Binary Installation
 
@@ -35,8 +35,8 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/i
 
 By default, `install.sh`:
 
-1. Checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-gnu.tar.gz` archive (and verifies `.sha256` if `sha256sum` is available).
-2. Falls back to downloading source from the `development` branch and compiling `cargo build --release --locked --bin crustcomp` if no prebuilt release is found.
+1. When `--branch stable` or `--version <tag>` is selected (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive (and verifies `.sha256` if `sha256sum` is available).
+2. For non-`stable` branches (`development`, `nightly`) without `--version`, or when no prebuilt release is found, skips `/releases/latest` lookup on non-`stable` branches, downloads source from the selected branch/tag, and compiles `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set appropriately for the channel or tag.
 3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`.
 4. Runs `crustcomp --root "$CRUSTCOMP_ROOT" init`.
 5. Appends `$BIN_DIR` to `~/.profile`, `~/.bashrc`, and `~/.zshrc` when `$BIN_DIR` is not already in `PATH`.
@@ -64,8 +64,8 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/i
 
 | CLI Flag | Environment Variable | Default | Behavior |
 | :--- | :--- | :--- | :--- |
-| `--branch <name>` | `CRUSTCOMP_BRANCH` | `development` | Git branch used when building from source |
-| `--version <tag>` | `CRUSTCOMP_VERSION` | Latest release | Specific release tag to download or build from source |
+| `--branch <name>` | `CRUSTCOMP_BRANCH` | `development` | Git branch used when building from source (non-`stable` branches skip `/releases/latest` unless `--version` is passed) |
+| `--version <tag>` | `CRUSTCOMP_VERSION` | Latest release (on `stable`) | Specific release tag to download or build from source |
 | `--from-source` | _(none)_ | Off (`0`) | Skip release lookup and build `--release --locked` from source |
 | `--source-dir <path>` | `CRUSTCOMP_SRC_DIR` | _(unset)_ | Build and install from an existing local checkout (implies `--from-source`) |
 | `--root <path>` | `CRUSTCOMP_ROOT` | `~/.crustcomp` | Target `$CRUSTCOMP_ROOT` directory |
@@ -74,6 +74,8 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/i
 | `--no-modify-path` | _(none)_ | Off (`0`) | Do not append `$BIN_DIR` to `~/.profile`, `~/.bashrc`, or `~/.zshrc` |
 | `--no-rustup` | _(none)_ | Off (`0`) | Fail instead of installing Rust via `rustup` when `cargo` is missing |
 | `-h`, `--help` | _(none)_ | _(none)_ | Print usage help and exit |
+
+You can also export `CRUSTCOMP_BUILD_VERSION` before running `install.sh` (or `cargo build`) to pin an explicit display version string such as `0.1.0a-nightly`.
 
 If GitHub API rate limits apply or you are pulling from a private mirror, `install.sh` also checks `CRUSTCOMP_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token` (in that order) and attaches an `Authorization: Bearer` header to GitHub requests.
 
@@ -110,11 +112,11 @@ crustcomp init
 
 CrustComP build version strings follow the convention defined in [docs/agents/versioning.md](../agents/versioning.md):
 
-- `development` branch builds: `x.y.za-dev` (for example `0.1.0a-dev`)
-- `nightly` branch builds: `x.y.za-nightly` (for example `0.1.0a-nightly`)
-- `stable` branch builds: `x.y.z` (for example `0.1.0`)
+- `development` branch builds: `<x.y.z>-dev` (or experiment-tagged `x.y.za-dev`, e.g. `0.1.0-dev` / `0.1.0a-dev`)
+- `nightly` branch builds: `<x.y.z>-nightly` (or experiment-tagged `x.y.za-nightly`, e.g. `0.1.0-nightly` / `0.1.0a-nightly`)
+- `stable` branch builds: `<x.y.z>` (for example `0.1.0`)
 
-At compile time, setting `CRUSTCOMP_BUILD_VERSION` overrides the version string reported by `crustcomp version` (when unset, `CARGO_PKG_VERSION` from [Cargo.toml](../../Cargo.toml) is used).
+At compile time, setting `CRUSTCOMP_BUILD_VERSION` overrides the version string reported by `crustcomp version` (when unset, `CARGO_PKG_VERSION` from [Cargo.toml](../../Cargo.toml) is used). When `install.sh` builds from source, it preserves any non-empty caller-supplied `CRUSTCOMP_BUILD_VERSION`, otherwise derives the version from `--version <tag>` (stripping a leading `v`), or maps `--branch development` to `<x.y.z>-dev`, `--branch nightly` to `<x.y.z>-nightly`, and leaves `CRUSTCOMP_BUILD_VERSION` unset for `stable`.
 
 ---
 
