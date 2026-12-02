@@ -15,6 +15,9 @@ VERSION="${CRUSTCOMP_VERSION:-}"
 CRUSTCOMP_ROOT_DIR="${CRUSTCOMP_ROOT:-${HOME}/.crustcomp}"
 FROM_SOURCE=0
 SOURCE_DIR="${CRUSTCOMP_SRC_DIR:-}"
+if [ -n "${SOURCE_DIR}" ]; then
+    FROM_SOURCE=1
+fi
 NO_INIT=0
 NO_MODIFY_PATH=0
 NO_RUSTUP=0
@@ -205,28 +208,45 @@ try_install_release() {
 
     [ -n "${tag}" ] || return 1
 
-    asset="crustcomp-${tag}-${TARGET_TRIPLE}.tar.gz"
-    asset_url="${GITHUB_URL}/releases/download/${tag}/${asset}"
-    sha_url="${asset_url}.sha256"
-    archive_path="${WORK_DIR}/${asset}"
-
-    log "checking prebuilt release ${tag} (${TARGET_TRIPLE})..."
-    if ! curl_github "${asset_url}" -o "${archive_path}" 2>/dev/null; then
-        return 1
+    asset_versions=("${tag}")
+    stripped_tag="${tag#v}"
+    if [ "${stripped_tag}" != "${tag}" ] && [ -n "${stripped_tag}" ]; then
+        asset_versions+=("${stripped_tag}")
     fi
+
+    asset=""
+    asset_url=""
+    sha_url=""
+    archive_path=""
+    found_asset=0
+    log "checking prebuilt release ${tag} (${TARGET_TRIPLE})..."
+    for asset_ver in "${asset_versions[@]}"; do
+        candidate_asset="crustcomp-${asset_ver}-${TARGET_TRIPLE}.tar.gz"
+        candidate_url="${GITHUB_URL}/releases/download/${tag}/${candidate_asset}"
+        candidate_path="${WORK_DIR}/${candidate_asset}"
+        if curl_github "${candidate_url}" -o "${candidate_path}" 2>/dev/null; then
+            asset="${candidate_asset}"
+            asset_url="${candidate_url}"
+            sha_url="${asset_url}.sha256"
+            archive_path="${candidate_path}"
+            found_asset=1
+            break
+        fi
+    done
+    [ "${found_asset}" -eq 1 ] || return 1
 
     if curl_github "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null; then
         if command -v sha256sum >/dev/null 2>&1; then
             (
                 cd "${WORK_DIR}"
                 sha256sum -c "$(basename "${archive_path}.sha256")"
-            )
+            ) || die "SHA-256 checksum verification failed for ${asset}"
         fi
     fi
 
     extract_dir="${WORK_DIR}/release"
     mkdir -p "${extract_dir}"
-    tar -xzf "${archive_path}" -C "${extract_dir}"
+    tar -xzf "${archive_path}" -C "${extract_dir}" || return 1
     found_bin="$(find "${extract_dir}" -type f -name crustcomp -perm -111 | head -n 1 || true)"
     [ -n "${found_bin}" ] || return 1
 

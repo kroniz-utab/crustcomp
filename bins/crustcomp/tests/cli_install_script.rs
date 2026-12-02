@@ -717,3 +717,237 @@ fn installation_docs_align_with_musl_target_triple() {
         "01-installation.md must document CRUSTCOMP_BUILD_VERSION"
     );
 }
+
+#[test]
+fn install_script_aborts_on_release_sha256_mismatch_without_installing() {
+    let h = InstallHarness::new();
+    h.create_release_musl_tarball("0.1.0", "0.1.0");
+    fs::write(
+        h.releases_dir
+            .join("crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"),
+        "0000000000000000000000000000000000000000000000000000000000000000  crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz\n",
+    )
+    .expect("overwrite bad sha256");
+
+    let run_dir = TempDir::new().expect("run dir");
+    let root_dir = run_dir.path().join("root");
+    let bin_dir = run_dir.path().join("bin");
+
+    let out = h.run_install(
+        &[
+            "--version",
+            "0.1.0",
+            "--root",
+            root_dir.to_str().expect("root utf8"),
+            "--bin-dir",
+            bin_dir.to_str().expect("bin utf8"),
+            "--no-init",
+            "--no-modify-path",
+            "--no-rustup",
+        ],
+        &[],
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "install.sh must abort non-zero when release checksum verification fails; stdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    let stderr_lower = stderr.to_lowercase();
+    assert!(
+        stderr_lower.contains("checksum") || stderr.contains("FAILED"),
+        "expected checksum failure diagnostic on stderr, got:\n{stderr}"
+    );
+    assert!(
+        !bin_dir.join("crustcomp").exists(),
+        "tampered binary must not be installed to bin_dir"
+    );
+    assert!(
+        !root_dir.join("bin/crustcomp").exists(),
+        "tampered binary must not be installed to root_dir"
+    );
+    assert!(
+        h.read_cargo_log().is_empty(),
+        "checksum failure must abort instead of falling back to cargo: {}",
+        h.read_cargo_log()
+    );
+}
+
+#[test]
+fn install_script_resolves_versioning_musl_asset_for_v_prefixed_release_tag() {
+    let h = InstallHarness::new();
+    h.write_latest_tag("v0.1.0");
+    h.create_release_musl_tarball("0.1.0", "0.1.0");
+
+    for (label, extra_args) in [
+        ("branch-stable", vec!["--branch", "stable"]),
+        ("explicit-v-tag", vec!["--version", "v0.1.0"]),
+    ] {
+        let run_dir = TempDir::new().expect("run dir");
+        let root_dir = run_dir.path().join("root");
+        let bin_dir = run_dir.path().join("bin");
+
+        let mut args = extra_args;
+        args.extend([
+            "--root",
+            root_dir.to_str().expect("root utf8"),
+            "--bin-dir",
+            bin_dir.to_str().expect("bin utf8"),
+            "--no-init",
+            "--no-modify-path",
+            "--no-rustup",
+        ]);
+
+        let out = h.run_install(&args, &[]);
+        assert!(
+            out.status.success(),
+            "{label}: install.sh failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let curl_log = h.read_curl_log();
+        assert!(
+            curl_log.contains(
+                "releases/download/v0.1.0/crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz"
+            ),
+            "{label}: expected v-stripped musl asset download under tag v0.1.0, got:\n{curl_log}"
+        );
+        assert!(
+            curl_log.contains(
+                "releases/download/v0.1.0/crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"
+            ),
+            "{label}: expected v-stripped musl sha256 download under tag v0.1.0, got:\n{curl_log}"
+        );
+        assert!(
+            h.read_cargo_log().is_empty(),
+            "{label}: cargo should not run when prebuilt musl release succeeds: {}",
+            h.read_cargo_log()
+        );
+        assert_eq!(
+            run_installed_version(&bin_dir.join("crustcomp"), "version"),
+            "crustcomp 0.1.0",
+            "{label}: installed version mismatch"
+        );
+    }
+}
+
+#[test]
+fn install_script_honors_src_dir_branch_and_version_env_vars() {
+    let h = InstallHarness::new();
+    h.write_latest_tag("v9.9.9");
+    h.create_release_musl_tarball("v9.9.9", "9.9.9");
+    h.create_branch_archive("nightly", "0.1.0");
+    let src_dir = h.create_source_dir("src-env", "0.1.0");
+    let src_str = src_dir.to_str().expect("src utf8");
+
+    for (label, envs, expected_bv, expected_ver) in [
+        (
+            "src-dir-with-stable-branch-env",
+            vec![
+                ("CRUSTCOMP_SRC_DIR", Some(src_str)),
+                ("CRUSTCOMP_BRANCH", Some("stable")),
+            ],
+            "<UNSET>",
+            "crustcomp 0.1.0",
+        ),
+        (
+            "src-dir-with-nightly-branch-env",
+            vec![
+                ("CRUSTCOMP_SRC_DIR", Some(src_str)),
+                ("CRUSTCOMP_BRANCH", Some("nightly")),
+            ],
+            "0.1.0-nightly",
+            "crustcomp 0.1.0-nightly",
+        ),
+        (
+            "src-dir-with-version-env",
+            vec![
+                ("CRUSTCOMP_SRC_DIR", Some(src_str)),
+                ("CRUSTCOMP_VERSION", Some("v0.3.0")),
+            ],
+            "0.3.0",
+            "crustcomp 0.3.0",
+        ),
+    ] {
+        let run_dir = TempDir::new().expect("run dir");
+        let root_dir = run_dir.path().join("root");
+        let bin_dir = run_dir.path().join("bin");
+
+        let out = h.run_install(
+            &[
+                "--root",
+                root_dir.to_str().expect("root utf8"),
+                "--bin-dir",
+                bin_dir.to_str().expect("bin utf8"),
+                "--no-init",
+                "--no-modify-path",
+                "--no-rustup",
+            ],
+            &envs,
+        );
+        assert!(
+            out.status.success(),
+            "{label}: install.sh failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let curl_log = h.read_curl_log();
+        assert!(
+            curl_log.is_empty(),
+            "{label}: CRUSTCOMP_SRC_DIR must not touch GitHub Releases/network, got curl log:\n{curl_log}"
+        );
+        let cargo_log = h.read_cargo_log();
+        assert!(
+            cargo_log.contains(&format!("bv={expected_bv} ")),
+            "{label}: expected bv={expected_bv}, got:\n{cargo_log}"
+        );
+        assert_eq!(
+            run_installed_version(&bin_dir.join("crustcomp"), "version"),
+            expected_ver,
+            "{label}: installed version mismatch"
+        );
+    }
+
+    // CRUSTCOMP_BRANCH=nightly without CRUSTCOMP_SRC_DIR skips /releases/latest and builds nightly archive.
+    let run_dir = TempDir::new().expect("run dir");
+    let root_dir = run_dir.path().join("root");
+    let bin_dir = run_dir.path().join("bin");
+    let out = h.run_install(
+        &[
+            "--root",
+            root_dir.to_str().expect("root utf8"),
+            "--bin-dir",
+            bin_dir.to_str().expect("bin utf8"),
+            "--no-init",
+            "--no-modify-path",
+            "--no-rustup",
+        ],
+        &[("CRUSTCOMP_BRANCH", Some("nightly"))],
+    );
+    assert!(
+        out.status.success(),
+        "CRUSTCOMP_BRANCH=nightly failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let curl_log = h.read_curl_log();
+    assert!(
+        !curl_log.contains("/releases/latest"),
+        "CRUSTCOMP_BRANCH=nightly must skip /releases/latest, got:\n{curl_log}"
+    );
+    assert!(
+        curl_log.contains("/archive/refs/heads/nightly.tar.gz"),
+        "CRUSTCOMP_BRANCH=nightly must fetch nightly branch archive, got:\n{curl_log}"
+    );
+    let cargo_log = h.read_cargo_log();
+    assert!(
+        cargo_log.contains("bv=0.1.0-nightly "),
+        "CRUSTCOMP_BRANCH=nightly expected bv=0.1.0-nightly, got:\n{cargo_log}"
+    );
+    assert_eq!(
+        run_installed_version(&bin_dir.join("crustcomp"), "version"),
+        "crustcomp 0.1.0-nightly"
+    );
+}
