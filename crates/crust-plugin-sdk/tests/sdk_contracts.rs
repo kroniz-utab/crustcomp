@@ -1,6 +1,12 @@
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crust_config::{CrustRoot, init_root};
 use crust_inventory::{
@@ -9,8 +15,8 @@ use crust_inventory::{
 };
 use crust_plugin_sdk::{
     ControlRequest, MmapResponseInventory, PluginContext, PluginHooks, PluginRuntime,
-    PluginSdkError, ResponseInventoryReader, ScopeFilter, ScopeProvider, ScopedStation,
-    send_control_request,
+    PluginSdkError, PluginShutdownHandle, ResponseInventoryReader, ScopeFilter, ScopeProvider,
+    ScopedStation, send_control_request,
 };
 use tempfile::TempDir;
 
@@ -945,5 +951,512 @@ fn open_response_inventory_propagates_cache_validation_on_corrupt_archive() {
             PluginSdkError::Inventory(InventoryError::CacheValidation { .. })
         ),
         "expected Inventory(CacheValidation), got {err:?}"
+    );
+}
+
+struct ShutdownCountingHooks {
+    calls: Arc<AtomicUsize>,
+}
+
+impl PluginHooks for ShutdownCountingHooks {
+    fn on_shutdown(&mut self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn assert_shutdown_handle_traits<T: Clone + Send + Sync + std::fmt::Debug>() {}
+
+#[test]
+fn shutdown_handle_stops_background_run_and_cleans_up_socket() {
+    assert_shutdown_handle_traits::<PluginShutdownHandle>();
+
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ctx = PluginContext::load_with_root(root, "arc").expect("load ctx");
+    let sock_path = ctx.socket_path();
+    let mut runtime = PluginRuntime::with_hooks(
+        ctx,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls),
+        }),
+    )
+    .expect("runtime");
+    runtime.bind().expect("bind");
+
+    let handle = runtime.shutdown_handle();
+    let handle_clone = handle.clone();
+    assert!(!handle.is_shutdown());
+    assert!(!handle_clone.is_shutdown());
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let control_handle = thread::spawn(move || {
+        let res = runtime.run();
+        let _ = done_tx.send(res);
+    });
+
+    assert!(sock_path.exists());
+    let health = send_control_request(&sock_path, "health-probe", &ControlRequest::Health)
+        .expect("health probe while running");
+    assert!(health.ok);
+    assert_eq!(health.status, "healthy");
+
+    // Simulate independent worker exit without SIGTERM or UDS ControlRequest::Shutdown.
+    handle.request_shutdown();
+    handle_clone.request_shutdown();
+    assert!(handle.is_shutdown());
+    assert!(handle_clone.is_shutdown());
+
+    let run_res = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("PluginRuntime::run() must exit promptly after handle.request_shutdown()");
+    assert!(run_res.is_ok(), "expected Ok(()), got {run_res:?}");
+    control_handle.join().expect("control thread join");
+
+    assert!(!sock_path.exists(), "UDS socket should be removed on exit");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let after = send_control_request(&sock_path, "health-probe", &ControlRequest::Health);
+    assert!(
+        after.is_err(),
+        "health probe must fail after runtime exits: {after:?}"
+    );
+}
+
+#[test]
+fn shutdown_handle_before_run_and_step_once_is_idempotent() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    // Subcase A: bind() called, then handle.request_shutdown(), then run().
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let ctx_a = PluginContext::load_with_root(root.clone(), "pre-a").expect("ctx a");
+    let sock_a = ctx_a.socket_path();
+    let mut rt_a = PluginRuntime::with_hooks(
+        ctx_a,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_a),
+        }),
+    )
+    .expect("rt a");
+    rt_a.bind().expect("bind a");
+    assert!(sock_a.exists());
+    let handle_a = rt_a.shutdown_handle();
+    handle_a.request_shutdown();
+    handle_a.request_shutdown();
+    assert!(handle_a.is_shutdown());
+    rt_a.run().expect("run a should return Ok(()) immediately");
+    assert!(!sock_a.exists());
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    drop(rt_a);
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+
+    // Subcase B: bind() NOT called, handle.request_shutdown(), then run().
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let ctx_b = PluginContext::load_with_root(root.clone(), "pre-b").expect("ctx b");
+    let sock_b = ctx_b.socket_path();
+    let mut rt_b = PluginRuntime::with_hooks(
+        ctx_b,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_b),
+        }),
+    )
+    .expect("rt b");
+    let handle_b = rt_b.shutdown_handle();
+    handle_b.request_shutdown();
+    assert!(handle_b.is_shutdown());
+    rt_b.run().expect("run b should return Ok(()) immediately");
+    assert!(!sock_b.exists());
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+    drop(rt_b);
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+    // Subcase C: bind() called, handle.request_shutdown(), then step_once().
+    let calls_c = Arc::new(AtomicUsize::new(0));
+    let ctx_c = PluginContext::load_with_root(root, "pre-c").expect("ctx c");
+    let sock_c = ctx_c.socket_path();
+    let mut rt_c = PluginRuntime::with_hooks(
+        ctx_c,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_c),
+        }),
+    )
+    .expect("rt c");
+    rt_c.bind().expect("bind c");
+    assert!(sock_c.exists());
+    let handle_c = rt_c.shutdown_handle();
+    handle_c.request_shutdown();
+    assert!(!rt_c.step_once().expect("step_once returns Ok(false)"));
+    assert!(!sock_c.exists());
+    assert_eq!(calls_c.load(Ordering::SeqCst), 1);
+    drop(rt_c);
+    assert_eq!(calls_c.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shutdown_handle_observes_runtime_request_shutdown_and_rpc_shutdown() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    // 1) PluginRuntime::request_shutdown() flips handle.is_shutdown() and stops step_once().
+    let calls_direct = Arc::new(AtomicUsize::new(0));
+    let ctx_direct = PluginContext::load_with_root(root.clone(), "direct").expect("ctx direct");
+    let sock_direct = ctx_direct.socket_path();
+    let mut rt_direct = PluginRuntime::with_hooks(
+        ctx_direct,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_direct),
+        }),
+    )
+    .expect("rt direct");
+    rt_direct.bind().expect("bind direct");
+    let handle_direct = rt_direct.shutdown_handle();
+    assert!(!handle_direct.is_shutdown());
+    rt_direct.request_shutdown();
+    assert!(handle_direct.is_shutdown());
+    assert!(!rt_direct.step_once().expect("step_once direct"));
+    assert!(!sock_direct.exists());
+    assert_eq!(calls_direct.load(Ordering::SeqCst), 1);
+
+    // 2) ControlRequest::Shutdown over UDS flips handle.is_shutdown() and stops run().
+    let calls_rpc = Arc::new(AtomicUsize::new(0));
+    let ctx_rpc = PluginContext::load_with_root(root, "rpc").expect("ctx rpc");
+    let sock_rpc = ctx_rpc.socket_path();
+    let mut rt_rpc = PluginRuntime::with_hooks(
+        ctx_rpc,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls_rpc),
+        }),
+    )
+    .expect("rt rpc");
+    rt_rpc.bind().expect("bind rpc");
+    let handle_rpc = rt_rpc.shutdown_handle();
+    assert!(!handle_rpc.is_shutdown());
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let control_handle = thread::spawn(move || {
+        let res = rt_rpc.run();
+        let _ = done_tx.send(res);
+    });
+
+    let shut = send_control_request(&sock_rpc, "test-cli", &ControlRequest::Shutdown)
+        .expect("rpc shutdown");
+    assert!(shut.ok);
+    assert_eq!(shut.status, "stopping");
+    assert!(handle_rpc.is_shutdown());
+
+    let run_res = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("run must exit after ControlRequest::Shutdown");
+    assert!(run_res.is_ok(), "expected Ok(()), got {run_res:?}");
+    control_handle.join().expect("control join");
+    assert!(!sock_rpc.exists());
+    assert_eq!(calls_rpc.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shutdown_handle_concurrent_clones_stop_run_cleanly() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ctx = PluginContext::load_with_root(root, "clones").expect("ctx");
+    let sock_path = ctx.socket_path();
+    let mut runtime = PluginRuntime::with_hooks(
+        ctx,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls),
+        }),
+    )
+    .expect("runtime");
+    runtime.bind().expect("bind");
+    let handle = runtime.shutdown_handle();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let control_handle = thread::spawn(move || {
+        let res = runtime.run();
+        let _ = done_tx.send(res);
+    });
+
+    let health = send_control_request(&sock_path, "probe", &ControlRequest::Health)
+        .expect("health before concurrent shutdown");
+    assert!(health.ok);
+
+    let mut signallers = Vec::new();
+    for _ in 0..4 {
+        let h = handle.clone();
+        signallers.push(thread::spawn(move || {
+            for _ in 0..10 {
+                h.request_shutdown();
+            }
+        }));
+    }
+    for s in signallers {
+        s.join().expect("signaller join");
+    }
+
+    assert!(handle.is_shutdown());
+    let run_res = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("run must exit promptly after concurrent handle shutdown");
+    assert!(run_res.is_ok(), "expected Ok(()), got {run_res:?}");
+    control_handle.join().expect("control join");
+    assert!(!sock_path.exists());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shutdown_handle_marks_cleanup_on_run_bind_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ctx = PluginContext::load_with_root(root, "binderr").expect("ctx");
+    let sock_path = ctx.socket_path();
+    fs::create_dir_all(&sock_path).expect("create blocking directory at socket path");
+
+    let mut runtime = PluginRuntime::with_hooks(
+        ctx,
+        Box::new(ShutdownCountingHooks {
+            calls: Arc::clone(&calls),
+        }),
+    )
+    .expect("runtime");
+    let handle = runtime.shutdown_handle();
+    assert!(!handle.is_shutdown());
+
+    let err = runtime
+        .run()
+        .expect_err("bind on directory socket path must return Err");
+    assert!(
+        matches!(err, PluginSdkError::Ipc(_)),
+        "expected IPC error, got {err:?}"
+    );
+    assert!(handle.is_shutdown());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    drop(runtime);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+const SIGTERM_CHILD_ROOT_ENV: &str = "CRUST_SDK_SIGTERM_CHILD_ROOT";
+const SIGTERM_CHILD_REPORT_ENV: &str = "CRUST_SDK_SIGTERM_CHILD_REPORT";
+
+struct SigtermHooks {
+    calls: Arc<AtomicUsize>,
+    seen_shutdown_in_hook: Arc<AtomicBool>,
+    handle_slot: Arc<OnceLock<PluginShutdownHandle>>,
+}
+
+impl PluginHooks for SigtermHooks {
+    fn on_shutdown(&mut self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let seen = self
+            .handle_slot
+            .get()
+            .is_some_and(PluginShutdownHandle::is_shutdown);
+        self.seen_shutdown_in_hook.store(seen, Ordering::SeqCst);
+    }
+}
+
+struct ChildKillGuard(Option<Child>);
+
+impl ChildKillGuard {
+    fn pid(&self) -> libc::pid_t {
+        self.0.as_ref().expect("child still owned").id() as libc::pid_t
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.0.as_mut().expect("child still owned").try_wait()
+    }
+
+    fn take_reaped(&mut self) -> Child {
+        self.0.take().expect("child still owned")
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let pid = child.id() as libc::pid_t;
+            // SAFETY: `pid` belongs to the live `Child` owned by this guard and not yet reaped.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_child_streams(child: &mut Child) -> (String, String) {
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout);
+    }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    (stdout, stderr)
+}
+
+#[test]
+fn sigterm_stops_background_run_updates_shutdown_handle_and_cleans_up_socket() {
+    if let Ok(root_dir) = std::env::var(SIGTERM_CHILD_ROOT_ENV) {
+        let report_path = PathBuf::from(
+            std::env::var(SIGTERM_CHILD_REPORT_ENV).expect("SIGTERM report env var must be set"),
+        );
+        let root = CrustRoot::from_path(root_dir).expect("child root");
+        let ctx = PluginContext::load_with_root(root, "sigterm").expect("child ctx");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_shutdown_in_hook = Arc::new(AtomicBool::new(false));
+        let handle_slot = Arc::new(OnceLock::new());
+
+        let mut runtime = PluginRuntime::with_hooks(
+            ctx,
+            Box::new(SigtermHooks {
+                calls: Arc::clone(&calls),
+                seen_shutdown_in_hook: Arc::clone(&seen_shutdown_in_hook),
+                handle_slot: Arc::clone(&handle_slot),
+            }),
+        )
+        .expect("runtime");
+        let handle = runtime.shutdown_handle();
+        handle_slot
+            .set(handle.clone())
+            .expect("shutdown handle slot must be unset");
+        assert!(!handle.is_shutdown());
+
+        let control_handle = thread::spawn(move || {
+            let run_res = runtime.run();
+            let calls_after_run = calls.load(Ordering::SeqCst);
+            drop(runtime);
+            let calls_after_drop = calls.load(Ordering::SeqCst);
+            (run_res, calls_after_run, calls_after_drop)
+        });
+
+        let (run_res, calls_after_run, calls_after_drop) =
+            control_handle.join().expect("control thread join");
+        assert!(run_res.is_ok(), "expected Ok(()), got {run_res:?}");
+        assert!(handle.is_shutdown());
+        assert!(seen_shutdown_in_hook.load(Ordering::SeqCst));
+        assert_eq!(calls_after_run, 1);
+        assert_eq!(calls_after_drop, 1);
+
+        let report = format!(
+            "run_ok={}\nshutdown_in_hook={}\nhandle_shutdown_after_run={}\non_shutdown_calls_after_run={}\non_shutdown_calls_after_drop={}\n",
+            run_res.is_ok(),
+            seen_shutdown_in_hook.load(Ordering::SeqCst),
+            handle.is_shutdown(),
+            calls_after_run,
+            calls_after_drop,
+        );
+        fs::write(&report_path, report).expect("write child report");
+        return;
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+
+    let sock_path = root.var_run_dir().join("sigterm.sock");
+    let report_path = dir.path().join("sigterm_report.txt");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let child = Command::new(exe)
+        .arg("--exact")
+        .arg("sigterm_stops_background_run_updates_shutdown_handle_and_cleans_up_socket")
+        .arg("--nocapture")
+        .env(SIGTERM_CHILD_ROOT_ENV, root.path())
+        .env(SIGTERM_CHILD_REPORT_ENV, &report_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sigterm child");
+    let mut child_guard = ChildKillGuard(Some(child));
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Some(status) = child_guard.try_wait().expect("try_wait during startup") {
+            let mut reaped = child_guard.take_reaped();
+            let (stdout, stderr) = read_child_streams(&mut reaped);
+            panic!(
+                "child exited prematurely before health readiness ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        if let Ok(resp) = send_control_request(&sock_path, "sigterm-probe", &ControlRequest::Health)
+            && resp.ok
+            && resp.status == "healthy"
+        {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        ready,
+        "timed out waiting for child PluginRuntime health readiness on {}",
+        sock_path.display()
+    );
+    assert!(sock_path.exists());
+
+    let child_pid = child_guard.pid();
+    // SAFETY: `child_pid` is the live subprocess spawned above and not yet reaped.
+    let rc = unsafe { libc::kill(child_pid, libc::SIGTERM) };
+    assert_eq!(
+        rc,
+        0,
+        "kill(SIGTERM) failed: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    let mut exit_status = None;
+    while Instant::now() < exit_deadline {
+        if let Some(status) = child_guard.try_wait().expect("try_wait after SIGTERM") {
+            exit_status = Some(status);
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let status = exit_status.expect("child process must exit promptly after SIGTERM");
+    let mut reaped = child_guard.take_reaped();
+    let (stdout, stderr) = read_child_streams(&mut reaped);
+
+    assert!(
+        status.signal().is_none(),
+        "child should exit cleanly rather than die by signal ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "child should exit with status 0 ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        report_path.exists(),
+        "child must write report file at {}:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        report_path.display()
+    );
+    let report = fs::read_to_string(&report_path).expect("read child report");
+    assert_eq!(
+        report,
+        "run_ok=true\nshutdown_in_hook=true\nhandle_shutdown_after_run=true\non_shutdown_calls_after_run=1\non_shutdown_calls_after_drop=1\n"
+    );
+    assert!(
+        !sock_path.exists(),
+        "UDS socket should be removed after SIGTERM exit"
+    );
+    let after = send_control_request(&sock_path, "sigterm-probe", &ControlRequest::Health);
+    assert!(
+        after.is_err(),
+        "health probe must fail after SIGTERM exit: {after:?}"
     );
 }
