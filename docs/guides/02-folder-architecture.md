@@ -45,7 +45,8 @@ $CRUSTCOMP_ROOT/                       # Default: ~/.crustcomp
     │   ├── crustcompd.sock            # Mode 0600 Supervisor control socket
     │   └── <name>.sock                # Per-service UDS control socket
     ├── cache/
-    │   └── inventory.rkyv             # Compiled zero-copy read-only Inventory mmap image
+    │   ├── inventory.rkyv             # Compiled zero-copy read-only Inventory mmap image (Tier 1)
+    │   └── inventory-responses.rkyv   # Opt-in Tier 2 response cascades and restrictedStatus cache
     ├── data/                          # Persistent local data storage (e.g., SQLite DB files)
     └── log/
         ├── crustcompd.log             # Supervisor stdout/stderr log (detached mode)
@@ -93,9 +94,10 @@ Holds mutable runtime artifacts, sockets, compiled binary caches, local data fil
 
 #### `var/cache/`
 
-- **`inventory.rkyv`:** Compiled binary snapshot of everything in `etc/inventory/` (schema version `1`), produced by `crustcomp inventory sync`.
-- **Zero-copy sharing:** Local processes open `var/cache/inventory.rkyv` via read-only `mmap` and validate it on open using `rkyv` `bytecheck`. All co-located processes share the same OS page-cache memory pages.
-- **Atomic updates:** `crustcomp inventory sync` serializes and writes to a temporary file inside `var/cache/`, calls `sync_all()`, and atomically replaces `inventory.rkyv`. If parsing or validation fails on any input file, the previous valid `inventory.rkyv` remains intact.
+- **`inventory.rkyv`:** Compiled lightweight binary snapshot of everything in `etc/inventory/` (schema version `1`), produced by default on `crustcomp inventory sync` for real-time acquisition Plugins.
+- **`inventory-responses.rkyv` (opt-in Tier 2):** Compiled deduplicated instrument-response cascades and `restrictedStatus` metadata (schema version `1`), produced only when passing `crustcomp inventory sync --with-responses` or setting `[inventory].sync_responses = true` in `etc/global.toml`, and opened on demand by Plugins via `PluginContext::open_response_inventory()`.
+- **Zero-copy sharing:** Local processes open `var/cache/inventory.rkyv` (and optionally `var/cache/inventory-responses.rkyv`) via read-only `mmap` and validate on open using `rkyv` `bytecheck`. All co-located processes share the same OS page-cache memory pages.
+- **Atomic updates:** `crustcomp inventory sync` (and `--with-responses`) serializes and writes to a temporary file inside `var/cache/`, calls `sync_all()`, and atomically replaces the target cache. When `--with-responses` or `sync_responses = true` is active, Tier 2 is pre-validated before updating `inventory.rkyv` so a parse error in any input file preserves both prior valid caches intact.
 
 #### `var/data/`
 
@@ -143,6 +145,7 @@ When auto-creating the `/dev/shm` directory (`ensure_shm_dir()`), CrustComP open
 | `share/` | `crustcomp init` | Managed | No |
 | `var/run/` | `crustcompd` **Supervisor** | **`0700`** (sockets `0600`) | No (ephemeral runtime state) |
 | `var/cache/inventory.rkyv` | `crustcomp inventory sync` | Generated file | No (rebuild with `inventory sync`) |
+| `var/cache/inventory-responses.rkyv` | `crustcomp inventory sync --with-responses` | Generated file (opt-in) | No (rebuild with `inventory sync --with-responses`) |
 | `var/data/` | Local runtime services | User-owned | Depends on workload (back up DB/state if used) |
 | `var/log/` | `crustcompd` | User-owned | Optional (log retention/archival only) |
 

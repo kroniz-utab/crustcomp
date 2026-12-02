@@ -536,7 +536,8 @@ pub fn run_reload(root: &CrustRoot, json: bool, plugins: Vec<String>) -> Result<
     Ok(())
 }
 
-/// Notify all currently live Plugin sockets (`var/run/<plugin>.sock`) to reload `inventory.rkyv`.
+/// Notify all currently live Plugin sockets (`var/run/<plugin>.sock`) to reload compiled
+/// inventory caches (`inventory.rkyv` and optional `inventory-responses.rkyv`).
 ///
 /// Stopped or stale sockets that cannot be reached are ignored gracefully.
 pub fn notify_live_plugins_reload(root: &CrustRoot) -> Vec<String> {

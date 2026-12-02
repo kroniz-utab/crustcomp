@@ -420,9 +420,18 @@ fn agent_pack_init_export_show_and_mcp_stdio_roundtrip() {
         "marketplace.toml",
         "PluginContext",
         "PluginRuntime",
+        "with_event_handler",
         "PluginHooks",
         "ScopeFilter",
         "IPC_PROTO_MAJOR",
+        "TOPIC_EVENT",
+        "event-store",
+        "CAPABILITY_EVENT_STORE",
+        "EventStoreHandler",
+        "open_response_inventory",
+        "MmapResponseInventory",
+        "inventory-responses.rkyv",
+        "--with-responses",
         "cargo clippy",
     ] {
         assert!(
@@ -546,6 +555,56 @@ fn agent_pack_init_export_show_and_mcp_stdio_roundtrip() {
     assert_eq!(contract_json["ipc_proto_major"], 1);
     assert_eq!(contract_json["ipc_proto_minor"], 0);
     assert_eq!(contract_json["crustcomp_api"], "^0.1.0");
+    assert_eq!(contract_json["capabilities"]["event_store"], "event-store");
+    assert_eq!(contract_json["ipc_topics"]["TOPIC_EVENT"], 4);
+    assert_eq!(contract_json["event_contract"]["capability"], "event-store");
+    assert_eq!(contract_json["event_contract"]["topic_id"], 4);
+    assert_eq!(
+        contract_json["event_contract"]["handler_trait"],
+        "EventStoreHandler"
+    );
+    assert_eq!(
+        contract_json["event_contract"]["runtime_hook"],
+        "PluginRuntime::with_event_handler"
+    );
+    assert_eq!(
+        contract_json["inventory_caches"]["response"]["file"],
+        "inventory-responses.rkyv"
+    );
+    assert_eq!(
+        contract_json["inventory_caches"]["response"]["sdk_accessor"],
+        "PluginContext::open_response_inventory"
+    );
+    let primitives: Vec<&str> = contract_json["sdk_primitives"]
+        .as_array()
+        .expect("sdk_primitives array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected in [
+        "PluginContext::open_response_inventory",
+        "MmapResponseInventory",
+        "EventStoreHandler",
+        "CAPABILITY_EVENT_STORE",
+        "crust_plugin_sdk::event",
+    ] {
+        assert!(
+            primitives.contains(&expected),
+            "sdk_primitives missing '{expected}'"
+        );
+    }
+    let verify_cmds: Vec<&str> = contract_json["verification_commands"]
+        .as_array()
+        .expect("verification_commands array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        verify_cmds
+            .iter()
+            .any(|cmd| cmd.contains("--with-responses")),
+        "verification_commands missing --with-responses"
+    );
 
     assert_eq!(responses[3]["id"], 4);
     assert_eq!(responses[3]["result"]["isError"], false);

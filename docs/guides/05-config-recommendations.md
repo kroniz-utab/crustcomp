@@ -128,7 +128,7 @@ share/
 var/
 ```
 
-Do not track `var/cache/inventory.rkyv`, `var/run/`, `var/log/`, or `bin/` in Git.
+Do not track `var/cache/inventory.rkyv`, `var/cache/inventory-responses.rkyv`, `var/run/`, `var/log/`, or `bin/` in Git.
 
 ### Secrets and File Permissions
 
@@ -154,14 +154,18 @@ Run this four-step loop whenever changing configuration or **Inventory** files:
    ```bash
    crustcomp inventory sync
    crustcomp inventory list --station <NET.STA>
+
+   # On nodes running response-aware Plugins (e.g. crust-fdsnws), also build/inspect Tier 2:
+   crustcomp inventory sync --with-responses
+   crustcomp inventory list --with-responses --station <NET.STA>
    ```
-   Because `inventory sync` writes atomically, a parse error leaves the active `var/cache/inventory.rkyv` untouched.
+   Keep `[inventory].sync_responses = false` on lightweight acquisition-only nodes so only `var/cache/inventory.rkyv` is generated; set `[inventory].sync_responses = true` (or pass `--with-responses`) on FDSN/response nodes. Because `inventory sync` validates and writes atomically, a parse error leaves the active `var/cache/inventory.rkyv` (and `var/cache/inventory-responses.rkyv`, when synced) untouched.
 
 3. **Apply updates live without restarting `crustcompd`:**
    ```bash
    crustcomp reload
    ```
-   (Note: `crustcomp inventory sync` also notifies currently running sockets to reload `inventory.rkyv` automatically.)
+   (Note: `crustcomp inventory sync` also notifies currently running sockets to reload `inventory.rkyv` and pick up updated `inventory-responses.rkyv` on demand automatically.)
 
 4. **Confirm runtime health and logs:**
    ```bash

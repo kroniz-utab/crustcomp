@@ -49,7 +49,8 @@ pub enum InventoryError {
     #[error("failed to serialize inventory snapshot: {0}")]
     Serialize(String),
 
-    /// Failed to validate or map the compiled `var/cache/inventory.rkyv` cache.
+    /// Failed to validate or map a compiled inventory cache (`var/cache/inventory.rkyv` or
+    /// `var/cache/inventory-responses.rkyv`).
     #[error("invalid inventory cache at {}: {reason}", path.display())]
     CacheValidation {
         /// Cache file path.

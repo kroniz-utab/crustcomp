@@ -2,6 +2,7 @@
 
 //! Plugin runtime SDK for out-of-process CrustComP Plugins.
 
+pub mod event;
 pub mod scope;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,9 +20,20 @@ use crust_config::{
     resolve_station_tags_batch,
 };
 use crust_inventory::{InventoryError, InventoryReader, MmapInventory};
+pub use crust_inventory::{MmapResponseInventory, ResponseInventoryReader};
 use crust_ipc::{
     FLAG_ERROR, FLAG_JSON, Frame, Handshake, IpcError, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
-    accept_uds, connect_uds,
+    TOPIC_EVENT, accept_uds, connect_uds,
+};
+pub use event::{
+    ArrivalRecord, CAPABILITY_EVENT_STORE, EventBusNotification, EventErrorCode, EventGeoFilter,
+    EventIpcError, EventOrderBy, EventQuery, EventQueryPage, EventRecord, EventStoreHandler,
+    EventStoreProvider, EventStoreRequest, EventStoreResponse, EventSubscriptionFilter,
+    MagnitudeRecord, OriginRecord, QUAKEML_EVENT_TYPES, compare_events,
+    discover_event_store_providers, dispatch_event_request, expand_event_types,
+    handle_event_connection, haversine_distance_deg, is_valid_quakeml_event_type,
+    recv_event_notification, send_event_error, send_event_notification, send_event_request,
+    send_event_request_uds, send_event_response, serve_event_connection, sort_events,
 };
 pub use scope::{ScopeFilter, ScopeProvider, ScopeRule, ScopedStation};
 use serde::{Deserialize, Serialize};
@@ -67,6 +79,9 @@ pub enum PluginSdkError {
     /// Unexpected control response payload.
     #[error("unexpected control response: {0}")]
     Protocol(String),
+    /// Event/catalog IPC error returned by a provider or local validation.
+    #[error("event IPC error: {0}")]
+    Event(#[from] event::EventIpcError),
     /// I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -292,6 +307,11 @@ impl PluginContext {
         self.inventory.as_ref()
     }
 
+    /// Open the opt-in Tier 2 response cache (`var/cache/inventory-responses.rkyv`) on demand.
+    pub fn open_response_inventory(&self) -> Result<Option<MmapResponseInventory>, PluginSdkError> {
+        Ok(MmapResponseInventory::open_optional_root(&self.root)?)
+    }
+
     /// Cached `Station Binding` / `Binding Profile` `tags` for `NET.STA`.
     pub fn cached_station_tags(&self, network: &str, station: &str) -> &[String] {
         let key = format!("{network}.{station}");
@@ -403,6 +423,7 @@ pub struct PluginRuntime {
     ctx: PluginContext,
     hooks: Box<dyn PluginHooks>,
     scope_backend: ScopeBackend,
+    event_handler: Option<Box<dyn EventStoreHandler>>,
     socket_path: PathBuf,
     listener: Option<UnixListener>,
     started_at: Instant,
@@ -430,6 +451,7 @@ impl PluginRuntime {
             ctx,
             hooks,
             scope_backend: ScopeBackend::Builtin(Vec::new()),
+            event_handler: None,
             socket_path,
             listener: None,
             started_at: Instant::now(),
@@ -454,6 +476,17 @@ impl PluginRuntime {
     pub fn set_scope_provider(&mut self, provider: Box<dyn ScopeProvider>) {
         self.scope_backend = ScopeBackend::Custom(provider);
         self.recompute_visible_stations();
+    }
+
+    /// Attach an [`EventStoreHandler`] to service `TOPIC_EVENT` requests on `var/run/<plugin>.sock`.
+    pub fn with_event_handler(mut self, handler: Box<dyn EventStoreHandler>) -> Self {
+        self.set_event_handler(handler);
+        self
+    }
+
+    /// Set or replace the [`EventStoreHandler`] servicing `TOPIC_EVENT` requests.
+    pub fn set_event_handler(&mut self, handler: Box<dyn EventStoreHandler>) {
+        self.event_handler = Some(handler);
     }
 
     /// Borrow the loaded [`PluginContext`].
@@ -622,35 +655,62 @@ impl PluginRuntime {
             }
         };
 
-        let (topic, _flags, req): (u16, u8, ControlRequest) = match conn.recv_json() {
-            Ok(parsed) => parsed,
+        let frame = match conn.recv_frame() {
+            Ok(frame) => frame,
             Err(err) => {
-                let err_resp = self.build_response(false, "error", Some(err.to_string()));
-                let _ = conn.send_frame(&Frame {
-                    topic_id: TOPIC_CONTROL_RESP,
-                    flags: FLAG_JSON | FLAG_ERROR,
-                    payload: serde_json::to_vec(&err_resp).unwrap_or_default(),
-                });
+                self.send_control_error(&mut conn, err.to_string());
                 return;
             }
         };
 
-        if topic != TOPIC_CONTROL_REQ {
-            let err_resp = self.build_response(
-                false,
-                "error",
-                Some(format!("unexpected control topic {topic}")),
-            );
-            let _ = conn.send_frame(&Frame {
-                topic_id: TOPIC_CONTROL_RESP,
-                flags: FLAG_JSON | FLAG_ERROR,
-                payload: serde_json::to_vec(&err_resp).unwrap_or_default(),
-            });
+        if frame.topic_id == TOPIC_EVENT {
+            if let Some(handler) = self.event_handler.as_mut() {
+                let _ = event::handle_event_frame(&mut conn, frame, handler.as_mut());
+            } else {
+                let _ = event::send_event_error(
+                    &mut conn,
+                    &EventIpcError::unavailable("plugin does not provide event-store"),
+                );
+            }
             return;
         }
 
+        if frame.topic_id != TOPIC_CONTROL_REQ {
+            self.send_control_error(
+                &mut conn,
+                format!("unexpected control topic {}", frame.topic_id),
+            );
+            return;
+        }
+
+        if (frame.flags & FLAG_JSON) == 0 {
+            self.send_control_error(&mut conn, "expected JSON flag on control request frame");
+            return;
+        }
+
+        let req: ControlRequest = match serde_json::from_slice(&frame.payload) {
+            Ok(req) => req,
+            Err(err) => {
+                self.send_control_error(&mut conn, err.to_string());
+                return;
+            }
+        };
+
         let resp = self.dispatch(req);
         let _ = conn.send_json(TOPIC_CONTROL_RESP, &resp);
+    }
+
+    fn send_control_error<S: std::io::Read + std::io::Write>(
+        &self,
+        conn: &mut crust_ipc::FrameConn<S>,
+        message: impl Into<String>,
+    ) {
+        let err_resp = self.build_response(false, "error", Some(message.into()));
+        let _ = conn.send_frame(&Frame {
+            topic_id: TOPIC_CONTROL_RESP,
+            flags: FLAG_JSON | FLAG_ERROR,
+            payload: serde_json::to_vec(&err_resp).unwrap_or_default(),
+        });
     }
 
     fn dispatch(&mut self, req: ControlRequest) -> ControlResponse {

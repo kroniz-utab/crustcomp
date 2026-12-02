@@ -3,10 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crust_config::{CrustRoot, init_root};
-use crust_inventory::sync_inventory;
+use crust_inventory::{
+    InventoryError, RESPONSE_CACHE_FILE_NAME, RESPONSE_INVENTORY_SCHEMA_VERSION, ResponseFilter,
+    RestrictedStatus, sync_inventory, sync_response_inventory,
+};
 use crust_plugin_sdk::{
-    ControlRequest, PluginContext, PluginHooks, PluginRuntime, ScopeFilter, ScopeProvider,
-    ScopedStation, send_control_request,
+    ControlRequest, MmapResponseInventory, PluginContext, PluginHooks, PluginRuntime,
+    PluginSdkError, ResponseInventoryReader, ScopeFilter, ScopeProvider, ScopedStation,
+    send_control_request,
 };
 use tempfile::TempDir;
 
@@ -795,4 +799,151 @@ fn multi_epoch_stations_are_deduplicated_and_2000_station_reload_scales() {
 
     while runtime.step_once().expect("step") {}
     client.join().expect("client");
+}
+
+fn write_station_xml_with_response(root: &CrustRoot, filename: &str, net: &str, sta: &str) {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Source>TEST</Source>
+  <Created>2026-01-01T00:00:00Z</Created>
+  <Network code="{net}">
+    <Station code="{sta}" restrictedStatus="closed" sourceID="FDSN:{net}_{sta}">
+      <Latitude>34.94591</Latitude>
+      <Longitude>-106.4572</Longitude>
+      <Elevation>1820.0</Elevation>
+      <Channel code="BHZ" locationCode="00" restrictedStatus="closed" sourceID="FDSN:{net}_{sta}_00_B_H_Z">
+        <Latitude>34.94591</Latitude>
+        <Longitude>-106.4572</Longitude>
+        <Elevation>1820.0</Elevation>
+        <Depth>100.0</Depth>
+        <Azimuth>0.0</Azimuth>
+        <Dip>-90.0</Dip>
+        <SampleRate>20.0</SampleRate>
+        <Response>
+          <InstrumentSensitivity>
+            <Value>3.31283e9</Value>
+            <Frequency>0.02</Frequency>
+            <InputUnits><Name>M/S</Name></InputUnits>
+            <OutputUnits><Name>COUNTS</Name></OutputUnits>
+          </InstrumentSensitivity>
+          <Stage number="1">
+            <PolesZeros>
+              <InputUnits><Name>M/S</Name></InputUnits>
+              <OutputUnits><Name>V</Name></OutputUnits>
+              <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+              <NormalizationFactor>1.0</NormalizationFactor>
+              <NormalizationFrequency>0.02</NormalizationFrequency>
+              <Pole number="0"><Real>-0.01234</Real><Imaginary>0.01234</Imaginary></Pole>
+            </PolesZeros>
+            <StageGain><Value>1500.0</Value><Frequency>0.02</Frequency></StageGain>
+          </Stage>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+    );
+    fs::write(root.inventory_dir().join(filename), xml).expect("write stationxml with response");
+}
+
+#[test]
+fn open_response_inventory_returns_none_when_absent() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+    write_station_xml(&root, "anmo.xml", "IU", "ANMO");
+    sync_inventory(&root).expect("sync primary inventory");
+
+    let ctx = PluginContext::load_with_root(root, "fdsnws").expect("load ctx");
+    assert!(ctx.inventory().is_some());
+    assert!(ctx.inventory_stats().mapped);
+    assert!(
+        ctx.open_response_inventory()
+            .expect("open_response_inventory should succeed when absent")
+            .is_none()
+    );
+}
+
+#[test]
+fn open_response_inventory_returns_some_with_cascades_and_refreshes_across_reload() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+    write_station_xml_with_response(&root, "01_anmo.xml", "IU", "ANMO");
+    sync_inventory(&root).expect("sync primary");
+    sync_response_inventory(&root).expect("sync responses");
+
+    let mut ctx = PluginContext::load_with_root(root.clone(), "fdsnws").expect("load ctx");
+    let resp_inv: MmapResponseInventory = ctx
+        .open_response_inventory()
+        .expect("open_response_inventory")
+        .expect("secondary cache present");
+    assert_eq!(resp_inv.schema_version(), RESPONSE_INVENTORY_SCHEMA_VERSION);
+    assert_eq!(resp_inv.station_count(), 1);
+
+    let sta = resp_inv
+        .find_station("IU", "ANMO")
+        .expect("IU.ANMO present");
+    assert_eq!(sta.restricted_status, RestrictedStatus::Closed);
+    assert_eq!(sta.source_id.as_deref(), Some("FDSN:IU_ANMO"));
+    assert_eq!(sta.channels.len(), 1);
+    let ch = &sta.channels[0];
+    assert_eq!(ch.restricted_status, RestrictedStatus::Closed);
+    assert_eq!(ch.source_id, "FDSN:IU_ANMO_00_B_H_Z");
+    let response = resp_inv
+        .channel_response(ch.response_id.expect("response_id"))
+        .expect("channel response");
+    assert_eq!(
+        response.sensitivity.as_ref().map(|s| s.frequency),
+        Some(0.02)
+    );
+    assert_eq!(response.stages.len(), 1);
+    assert!(matches!(
+        response.stages[0].filter,
+        Some(ResponseFilter::PolesZeros { .. })
+    ));
+
+    // Sync a new station into both caches and verify reload() surfaces it via open_response_inventory().
+    write_station_xml_with_response(&root, "02_ape.xml", "GE", "APE");
+    sync_inventory(&root).expect("resync primary");
+    sync_response_inventory(&root).expect("resync responses");
+
+    ctx.reload().expect("reload ctx");
+    let reloaded_resp = ctx
+        .open_response_inventory()
+        .expect("open_response_inventory after reload")
+        .expect("secondary cache present after reload");
+    assert_eq!(reloaded_resp.station_count(), 2);
+    assert!(reloaded_resp.find_station("GE", "APE").is_some());
+}
+
+#[test]
+fn open_response_inventory_propagates_cache_validation_on_corrupt_archive() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    init_root(&root).expect("init root");
+    write_station_xml(&root, "anmo.xml", "IU", "ANMO");
+    sync_inventory(&root).expect("sync primary");
+    fs::write(
+        root.var_cache_dir().join(RESPONSE_CACHE_FILE_NAME),
+        b"corrupt-rkyv-payload",
+    )
+    .expect("write corrupt response cache");
+
+    // Primary context load remains unaffected because Tier 2 is strictly opt-in.
+    let ctx = PluginContext::load_with_root(root, "fdsnws").expect("load_with_root must succeed");
+    assert!(ctx.inventory().is_some());
+
+    let err = match ctx.open_response_inventory() {
+        Ok(_) => panic!("corrupt response cache must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            PluginSdkError::Inventory(InventoryError::CacheValidation { .. })
+        ),
+        "expected Inventory(CacheValidation), got {err:?}"
+    );
 }

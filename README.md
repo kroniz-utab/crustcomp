@@ -50,10 +50,10 @@ crustcomp/
 ├── bins/crustcomp/            # `crustcomp` CLI, Marketplace installer, scaffolder, MCP server, and `crustcompd` Supervisor
 ├── crates/
 │   ├── crust-config/          # `$CRUSTCOMP_ROOT` layout, 6-layer TOML config resolver, `/dev/shm` placement, SeisComP importer
-│   ├── crust-inventory/       # StationXML, SC3ML, and Dataless SEED parsers + atomic `inventory.rkyv` mmap cache
+│   ├── crust-inventory/       # StationXML, SC3ML, and Dataless SEED parsers + atomic `inventory.rkyv` & opt-in `inventory-responses.rkyv` mmap caches
 │   ├── crust-ipc/             # Versioned UDS/TLS framing and lock-free `shm://` mmap ringbuffer
 │   ├── crust-marketplace/     # Marketplace catalog syncing, SHA-256/Ed25519 verification, compat gate, `.tar.zst` unpacking
-│   └── crust-plugin-sdk/      # Out-of-process Plugin runtime, control RPC (`reload`, `assign-stations`, `Scope`), `MmapInventory`
+│   └── crust-plugin-sdk/      # Out-of-process Plugin runtime, control RPC (`reload`, `assign-stations`, `Scope`), `MmapInventory`, `open_response_inventory()`, `"event-store"` IPC (`TOPIC_EVENT`)
 └── docs/
     ├── migration-from-seiscomp.md
     ├── PLAN.md
@@ -99,10 +99,12 @@ cargo test --workspace
    Drop FDSN StationXML, SeisComP SC3ML, or Dataless SEED files into `$CRUSTCOMP_ROOT/etc/inventory/` and compile the shared `mmap` cache:
 
    ```bash
-   crustcomp inventory sync
-   crustcomp inventory list [--station NET.STA] [--json]
+   crustcomp inventory sync [--with-responses]
+   crustcomp inventory list [--station NET.STA] [--with-responses] [--json]
    crustcomp config show <plugin> [--station NET.STA] [--set key=value]
    ```
+
+   By default, `crustcomp inventory sync` writes only lightweight `var/cache/inventory.rkyv`; pass `--with-responses` (or set `[inventory].sync_responses = true` in `etc/global.toml`) to also build the opt-in Tier 2 response cache (`var/cache/inventory-responses.rkyv`) for full response cascades and `restrictedStatus`.
 
    Configuration resolves in strict ascending precedence (`plugins/<name>/defaults.toml` -> `etc/global.toml` -> `etc/plugins/<name>.toml` -> `etc/bindings/profiles/<profile>.toml` -> `etc/bindings/stations/<NET>_<STA>.toml` -> `--set` CLI overrides).
 
@@ -147,4 +149,4 @@ cargo test --workspace
 - [Migrating from SeisComP](docs/migration-from-seiscomp.md) — Converting `.cfg`, `etc/key/`, and `etc/inventory/` into CrustComP
 - [Glossary](GLOSSARY.md) — Canonical domain terms (`Plugin`, `Marketplace`, `Bundle`, `Supervisor`, `Inventory`, `Station Binding`, `Binding Profile`, `Orchestrator`, `Assignment`, `Scope`)
 - [Architecture & Roadmap](docs/PLAN.md) — Core workspace design and phased plan
-- [Architectural Decision Records](docs/adr/) — Accepted design decisions (`0001`–`0009`)
+- [Architectural Decision Records](docs/adr/) — Accepted design decisions (`0001`–`0011`)

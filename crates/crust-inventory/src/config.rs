@@ -60,6 +60,9 @@ pub struct InventoryConfig {
     /// Optional SQLite path or PostgreSQL connection DSN.
     #[serde(default)]
     pub dsn: Option<String>,
+    /// Opt-in flag to also compile `var/cache/inventory-responses.rkyv` during `sync_inventory`.
+    #[serde(default)]
+    pub sync_responses: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -29,7 +29,7 @@ _Avoid_: Init script, kernel, watchdog
 ### Configuration & Station Metadata
 
 **Inventory**:
-Station, channel, epoch, and instrument-response metadata stored in `$CRUSTCOMP_ROOT/etc/inventory/` (StationXML, SC3ML, or Dataless SEED).
+Station, channel, epoch, and instrument-response metadata stored in `$CRUSTCOMP_ROOT/etc/inventory/` (StationXML, SC3ML, or Dataless SEED), compiled into the shared lightweight cache `var/cache/inventory.rkyv` and the opt-in Tier 2 full-response and `restrictedStatus` cache `var/cache/inventory-responses.rkyv` (`--with-responses` or `[inventory].sync_responses = true`).
 _Avoid_: Metadata DB, station list
 
 **Station Binding**:
@@ -53,5 +53,11 @@ _Avoid_: Partition, shard
 **Scope**:
 A station-visibility filter rule (such as geographic region, tag match, or network allowlist) enforced by serving Plugins to restrict which stations a client or regional office can see.
 _Avoid_: Tenant, view, ACL
+
+### Cross-Plugin Event & Catalog IPC
+
+**Event Store (`"event-store"` capability)**:
+The canonical `CAPABILITY_EVENT_STORE` (`"event-store"`) service role declared in `plugin.toml` (`provides`/`consumes`) for Plugins exchanging `EventRecord`, `OriginRecord`, `MagnitudeRecord`, and `ArrivalRecord` queries and `EventBusNotification` updates over `TOPIC_EVENT` (`4`).
+_Avoid_: Central broker coupling, database driver leakage
 
 

@@ -545,3 +545,342 @@ fn inventory_sync_handles_subdirs_entities_epochs_and_concurrent_syncs() {
         "Streckeisen & Partners 'STS-2'"
     );
 }
+
+fn rich_stationxml_fixture(net: &str, sta: &str, restricted: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <Source>IRIS-DMC</Source>
+  <Created>2026-01-01T00:00:00Z</Created>
+  <Network code="{net}" startDate="1988-01-01T00:00:00Z">
+    <Station code="{sta}" restrictedStatus="{restricted}" sourceID="FDSN:{net}_{sta}" startDate="2008-06-30T20:00:00Z">
+      <Latitude>34.94591</Latitude>
+      <Longitude>-106.4572</Longitude>
+      <Elevation>1820.0</Elevation>
+      <Site><Name>Albuquerque</Name></Site>
+      <Channel code="BHZ" locationCode="00" restrictedStatus="{restricted}" sourceID="FDSN:{net}_{sta}_00_B_H_Z" startDate="2008-06-30T20:00:00Z">
+        <Latitude>34.94591</Latitude>
+        <Longitude>-106.4572</Longitude>
+        <Elevation>1820.0</Elevation>
+        <Depth>100.0</Depth>
+        <Azimuth>0.0</Azimuth>
+        <Dip>-90.0</Dip>
+        <SampleRate>20.0</SampleRate>
+        <Sensor><Description>Streckeisen STS-1</Description></Sensor>
+        <Response>
+          <InstrumentSensitivity>
+            <Value>3.31283e9</Value>
+            <Frequency>0.02</Frequency>
+            <InputUnits><Name>M/S</Name></InputUnits>
+            <OutputUnits><Name>COUNTS</Name></OutputUnits>
+          </InstrumentSensitivity>
+          <Stage number="1">
+            <PolesZeros>
+              <InputUnits><Name>M/S</Name></InputUnits>
+              <OutputUnits><Name>V</Name></OutputUnits>
+              <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+              <NormalizationFactor>1.0</NormalizationFactor>
+              <NormalizationFrequency>0.02</NormalizationFrequency>
+              <Pole number="0"><Real>-0.01234</Real><Imaginary>0.01234</Imaginary></Pole>
+            </PolesZeros>
+            <StageGain><Value>1500.0</Value><Frequency>0.02</Frequency></StageGain>
+          </Stage>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>
+"#
+    )
+}
+
+fn seed_dangling_b060_fixture() -> Vec<u8> {
+    let rec_len = 512;
+    let mut bytes = Vec::new();
+    let b010 = format_blockette(
+        "010",
+        "02.4091995,001,00:00:00.0000~2030,001,00:00:00.0000~2026,001,00:00:00.0000~CrustComP~Dangling~",
+    );
+    bytes.extend_from_slice(&pad_seed_record(1, 'V', ' ', &b010, rec_len));
+    let b033 = format_blockette("033", "001STS-1~");
+    let b034 = format_blockette("034", "001M/S~Meters per Second~");
+    bytes.extend_from_slice(&pad_seed_record(
+        2,
+        'A',
+        ' ',
+        &format!("{b033}{b034}"),
+        rec_len,
+    ));
+    let b050 = format_blockette(
+        "050",
+        "DANG  10.000000  20.000000  100.00001000Dangling~0003210211995,001,00:00:00~~NXX",
+    );
+    let b052 = format_blockette(
+        "052",
+        "00BHZ0000001~001000 10.000000  20.000000  100.0  0.0  0.0-90.00001092.0000E+010.0000E+000000CG~1995,001,00:00:00~~N",
+    );
+    let b060 = format_blockette("060", "01019999");
+    bytes.extend_from_slice(&pad_seed_record(
+        3,
+        'S',
+        ' ',
+        &format!("{b050}{b052}{b060}"),
+        rec_len,
+    ));
+    bytes
+}
+
+#[test]
+fn inventory_sync_and_list_with_responses_support_json_text_and_direct_fallback() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path();
+
+    assert!(
+        Command::new(crustcomp_bin())
+            .args(["init", "--root"])
+            .arg(root)
+            .status()
+            .expect("init")
+            .success()
+    );
+
+    write_file(
+        &root.join("etc/inventory/iu_priv.xml"),
+        rich_stationxml_fixture("IU", "PRIV", "closed").as_bytes(),
+    );
+
+    // Default sync writes ONLY inventory.rkyv.
+    assert!(
+        Command::new(crustcomp_bin())
+            .args(["inventory", "sync", "--root"])
+            .arg(root)
+            .status()
+            .expect("default sync")
+            .success()
+    );
+    assert!(root.join("var/cache/inventory.rkyv").is_file());
+    assert!(!root.join("var/cache/inventory-responses.rkyv").exists());
+
+    // `list --with-responses` in rkyv mode fails clearly with sync instruction, while direct succeeds.
+    let missing_resp_rkyv = Command::new(crustcomp_bin())
+        .args(["inventory", "list", "--with-responses", "--root"])
+        .arg(root)
+        .output()
+        .expect("list --with-responses missing cache");
+    assert!(!missing_resp_rkyv.status.success());
+    let stderr_msg = String::from_utf8_lossy(&missing_resp_rkyv.stderr);
+    assert!(
+        stderr_msg.contains("--with-responses"),
+        "expected --with-responses hint in stderr, got: {stderr_msg}"
+    );
+
+    let direct_fallback = Command::new(crustcomp_bin())
+        .args([
+            "inventory",
+            "list",
+            "--with-responses",
+            "--read-mode",
+            "direct",
+            "--json",
+            "--root",
+        ])
+        .arg(root)
+        .output()
+        .expect("list --with-responses direct");
+    assert!(
+        direct_fallback.status.success(),
+        "direct fallback failed: {}",
+        String::from_utf8_lossy(&direct_fallback.stderr)
+    );
+
+    // Sync with `--with-responses` writes both caches.
+    let sync_resp = Command::new(crustcomp_bin())
+        .args(["inventory", "sync", "--with-responses", "--root"])
+        .arg(root)
+        .output()
+        .expect("sync --with-responses");
+    assert!(
+        sync_resp.status.success(),
+        "sync --with-responses failed: {}",
+        String::from_utf8_lossy(&sync_resp.stderr)
+    );
+    assert!(root.join("var/cache/inventory.rkyv").is_file());
+    assert!(root.join("var/cache/inventory-responses.rkyv").is_file());
+
+    // Compare `list --with-responses --json` across rkyv and direct modes.
+    let rkyv_resp_out = Command::new(crustcomp_bin())
+        .args(["inventory", "list", "--with-responses", "--json", "--root"])
+        .arg(root)
+        .output()
+        .expect("list --with-responses rkyv json");
+    assert!(rkyv_resp_out.status.success());
+    let rkyv_json: Value = serde_json::from_slice(&rkyv_resp_out.stdout).expect("rkyv resp json");
+    let direct_json: Value =
+        serde_json::from_slice(&direct_fallback.stdout).expect("direct resp json");
+    assert_eq!(rkyv_json["with_responses"], true);
+    assert_eq!(rkyv_json["read_mode"], "rkyv");
+    assert_eq!(direct_json["read_mode"], "direct");
+    assert_eq!(rkyv_json["stations"], direct_json["stations"]);
+
+    let sta = &rkyv_json["stations"][0];
+    assert_eq!(sta["restricted_status"], "closed");
+    assert_eq!(sta["source_id"], "FDSN:IU_PRIV");
+    let ch = &sta["channels"][0];
+    assert_eq!(ch["restricted_status"], "closed");
+    assert_eq!(ch["source_id"], "FDSN:IU_PRIV_00_B_H_Z");
+    assert_eq!(ch["sensitivity_frequency"], 0.02);
+    assert_eq!(ch["response_stage_count"], 1);
+    assert_eq!(ch["response_id"], 0);
+    assert_eq!(ch["gain_units"], "M/S");
+    assert_eq!(ch["sensor_description"], "Streckeisen STS-1");
+
+    // Human-readable text includes restrictedStatus, source_id, sensitivity frequency, and stages.
+    let text_out = Command::new(crustcomp_bin())
+        .args(["inventory", "list", "--with-responses", "--root"])
+        .arg(root)
+        .output()
+        .expect("list --with-responses text");
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("restrictedStatus=closed"), "text: {text}");
+    assert!(
+        text.contains("source_id=FDSN:IU_PRIV_00_B_H_Z"),
+        "text: {text}"
+    );
+    assert!(text.contains("sens_freq=0.0200Hz"), "text: {text}");
+    assert!(text.contains("stages=1"), "text: {text}");
+}
+
+#[test]
+fn inventory_sync_responses_config_default_sync_and_atomic_preservation() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path();
+
+    assert!(
+        Command::new(crustcomp_bin())
+            .args(["init", "--root"])
+            .arg(root)
+            .status()
+            .expect("init")
+            .success()
+    );
+    write_file(
+        &root.join("etc/inventory/01_anmo.xml"),
+        rich_stationxml_fixture("IU", "ANMO", "open").as_bytes(),
+    );
+
+    // Enable `[inventory].sync_responses = true` -> default `sync` builds both caches.
+    let global_toml = r#"[node]
+id = "test-node"
+
+[inventory]
+source = "files"
+read_mode = "rkyv"
+sync_responses = true
+
+[logging]
+level = "info"
+"#;
+    write_file(&root.join("etc/global.toml"), global_toml.as_bytes());
+    let cfg_sync = Command::new(crustcomp_bin())
+        .args(["inventory", "sync", "--root"])
+        .arg(root)
+        .output()
+        .expect("config-driven sync");
+    assert!(
+        cfg_sync.status.success(),
+        "config-driven sync failed: {}",
+        String::from_utf8_lossy(&cfg_sync.stderr)
+    );
+    assert!(root.join("var/cache/inventory.rkyv").is_file());
+    assert!(root.join("var/cache/inventory-responses.rkyv").is_file());
+
+    // Disable `sync_responses`, add a second station, run default `sync`:
+    // `inventory.rkyv` updates to 2 stations while `inventory-responses.rkyv` remains at 1 station.
+    let global_toml_off = global_toml.replace("sync_responses = true", "sync_responses = false");
+    write_file(&root.join("etc/global.toml"), global_toml_off.as_bytes());
+    write_file(
+        &root.join("etc/inventory/02_ape.xml"),
+        rich_stationxml_fixture("GE", "APE", "closed").as_bytes(),
+    );
+    assert!(
+        Command::new(crustcomp_bin())
+            .args(["inventory", "sync", "--root"])
+            .arg(root)
+            .status()
+            .expect("default sync after --with-responses")
+            .success()
+    );
+
+    let primary_list: Value = serde_json::from_slice(
+        &Command::new(crustcomp_bin())
+            .args(["inventory", "list", "--json", "--root"])
+            .arg(root)
+            .output()
+            .expect("primary list")
+            .stdout,
+    )
+    .expect("primary json");
+    assert_eq!(primary_list["stations"].as_array().unwrap().len(), 2);
+
+    let stale_resp_list: Value = serde_json::from_slice(
+        &Command::new(crustcomp_bin())
+            .args(["inventory", "list", "--with-responses", "--json", "--root"])
+            .arg(root)
+            .output()
+            .expect("resp list")
+            .stdout,
+    )
+    .expect("resp json");
+    assert_eq!(stale_resp_list["stations"].as_array().unwrap().len(), 1);
+
+    // Re-sync both caches cleanly, then verify atomic preservation across malformed XML and Tier-2-only SEED failure.
+    assert!(
+        Command::new(crustcomp_bin())
+            .args(["inventory", "sync", "--with-responses", "--root"])
+            .arg(root)
+            .status()
+            .expect("resync both")
+            .success()
+    );
+    let inv_before = fs::read(root.join("var/cache/inventory.rkyv")).expect("inv_before");
+    let resp_before =
+        fs::read(root.join("var/cache/inventory-responses.rkyv")).expect("resp_before");
+
+    // 1) Malformed XML preserves both caches.
+    let broken_xml = root.join("etc/inventory/99_broken.xml");
+    write_file(&broken_xml, b"<FDSNStationXML><unclosed>");
+    let bad_xml_sync = Command::new(crustcomp_bin())
+        .args(["inventory", "sync", "--with-responses", "--root"])
+        .arg(root)
+        .output()
+        .expect("bad xml sync");
+    assert!(!bad_xml_sync.status.success());
+    assert_eq!(
+        fs::read(root.join("var/cache/inventory.rkyv")).unwrap(),
+        inv_before
+    );
+    assert_eq!(
+        fs::read(root.join("var/cache/inventory-responses.rkyv")).unwrap(),
+        resp_before
+    );
+    fs::remove_file(&broken_xml).expect("remove broken xml");
+
+    // 2) Tier-2-only SEED dangling Blockette 060 preserves BOTH inventory.rkyv and inventory-responses.rkyv.
+    let bad_seed = root.join("etc/inventory/99_dangling.dataless");
+    write_file(&bad_seed, &seed_dangling_b060_fixture());
+    let bad_seed_sync = Command::new(crustcomp_bin())
+        .args(["inventory", "sync", "--with-responses", "--root"])
+        .arg(root)
+        .output()
+        .expect("bad seed sync");
+    assert!(!bad_seed_sync.status.success());
+    assert_eq!(
+        fs::read(root.join("var/cache/inventory.rkyv")).unwrap(),
+        inv_before
+    );
+    assert_eq!(
+        fs::read(root.join("var/cache/inventory-responses.rkyv")).unwrap(),
+        resp_before
+    );
+}
