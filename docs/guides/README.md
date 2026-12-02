@@ -14,5 +14,5 @@ This directory documents how to install, structure, configure, and migrate to th
 
 ## Prerequisites and Terminology
 
-- **Target platform:** CrustComP targets Linux `x86_64` (`x86_64-unknown-linux-gnu`) for headless server and edge deployments.
+- **Target platform:** CrustComP targets Linux `x86_64` (`x86_64-unknown-linux-musl`) for headless server and edge deployments.
 - **Canonical vocabulary:** Terms such as **Supervisor**, **Inventory**, **Binding Profile**, **Station Binding**, and **Plugin** carry fixed meanings across CrustComP configuration and documentation. See [GLOSSARY.md](../../GLOSSARY.md) for the complete reference.

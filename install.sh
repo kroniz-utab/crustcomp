@@ -31,9 +31,9 @@ usage() {
 CrustComP Installer
 
 Options:
-  --branch <name>       Git branch to build from source (default: development)
+  --branch <name>       Git branch to build from source (default: development; skips /releases/latest unless stable or --version)
   --version <tag>       Install a specific release tag (falls back to source tag if unavailable)
-  --from-source         Skip release check and build directly from source
+  --from-source         Skip release check and build directly from source (honors CRUSTCOMP_BUILD_VERSION)
   --source-dir <path>   Build and install from an existing local crustcomp checkout
   --root <path>         Target $CRUSTCOMP_ROOT directory (default: ~/.crustcomp)
   --bin-dir <path>      Target directory for the crustcomp command (default: ~/.local/bin, or /usr/local/bin as root)
@@ -118,7 +118,7 @@ if [ "${OS}" != "Linux" ]; then
 fi
 case "${ARCH}" in
     x86_64|amd64)
-        TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+        TARGET_TRIPLE="x86_64-unknown-linux-musl"
         ;;
     *)
         die "unsupported architecture '${ARCH}'; CrustComP currently supports Linux x86_64"
@@ -235,6 +235,51 @@ try_install_release() {
     return 0
 }
 
+read_workspace_version() {
+    manifest_path="$1"
+    awk '
+        /^\[workspace\.package\]/ { in_ws=1; next }
+        /^\[/ { in_ws=0 }
+        in_ws && /^[ \t]*version[ \t]*=/ {
+            gsub(/.*=[ \t]*"/, "", $0)
+            gsub(/".*/, "", $0)
+            print $0
+            exit
+        }
+    ' "${manifest_path}"
+}
+
+resolve_build_version() {
+    src_manifest="$1/Cargo.toml"
+    if [ -n "${CRUSTCOMP_BUILD_VERSION:-}" ]; then
+        printf '%s' "${CRUSTCOMP_BUILD_VERSION}"
+        return 0
+    fi
+    if [ -n "${VERSION}" ]; then
+        printf '%s' "${VERSION#v}"
+        return 0
+    fi
+    base_version="$(read_workspace_version "${src_manifest}")"
+    case "${BRANCH}" in
+        development)
+            if [ -n "${base_version}" ]; then
+                printf '%s-dev' "${base_version}"
+            fi
+            ;;
+        nightly)
+            if [ -n "${base_version}" ]; then
+                printf '%s-nightly' "${base_version}"
+            fi
+            ;;
+        stable|*)
+            ;;
+    esac
+}
+
+should_try_release() {
+    [ "${FROM_SOURCE}" -eq 0 ] && { [ -n "${VERSION}" ] || [ "${BRANCH}" = "stable" ]; }
+}
+
 build_from_source() {
     ensure_cargo
 
@@ -288,12 +333,19 @@ build_from_source() {
         target_dir="${WORK_DIR}/target"
     fi
 
+    build_version="$(resolve_build_version "${src_root}")"
+    cargo_env=()
     if [ -n "${target_dir}" ]; then
-        CARGO_TARGET_DIR="${target_dir}" cargo build --release --locked --bin crustcomp --manifest-path "${src_root}/Cargo.toml"
+        cargo_env+=("CARGO_TARGET_DIR=${target_dir}")
         STAGED_BIN="${target_dir}/release/crustcomp"
     else
-        cargo build --release --locked --bin crustcomp --manifest-path "${src_root}/Cargo.toml"
         STAGED_BIN="${src_root}/target/release/crustcomp"
+    fi
+    if [ -n "${build_version}" ]; then
+        cargo_env+=("CRUSTCOMP_BUILD_VERSION=${build_version}")
+        env ${cargo_env[@]+"${cargo_env[@]}"} cargo build --release --locked --bin crustcomp --manifest-path "${src_root}/Cargo.toml"
+    else
+        env -u CRUSTCOMP_BUILD_VERSION ${cargo_env[@]+"${cargo_env[@]}"} cargo build --release --locked --bin crustcomp --manifest-path "${src_root}/Cargo.toml"
     fi
 
     [ -x "${STAGED_BIN}" ] || die "build succeeded but binary not found at ${STAGED_BIN}"
@@ -313,7 +365,7 @@ append_path_if_missing() {
 }
 
 STAGED_BIN=""
-if [ "${FROM_SOURCE}" -eq 0 ] && try_install_release; then
+if should_try_release && try_install_release; then
     :
 else
     build_from_source
