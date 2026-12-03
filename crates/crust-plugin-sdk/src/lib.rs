@@ -551,6 +551,8 @@ pub struct PluginRuntime {
     event_handler: Option<Box<dyn EventStoreHandler>>,
     socket_path: PathBuf,
     listener: Option<UnixListener>,
+    /// `(dev, ino)` of the socket file we bound, so cleanup never unlinks a successor's socket.
+    socket_id: Option<(u64, u64)>,
     started_at: Instant,
     assigned_stations: Option<BTreeSet<String>>,
     fencing_generation: u64,
@@ -579,6 +581,7 @@ impl PluginRuntime {
             event_handler: None,
             socket_path,
             listener: None,
+            socket_id: None,
             started_at: Instant::now(),
             assigned_stations: None,
             fencing_generation: 0,
@@ -689,6 +692,7 @@ impl PluginRuntime {
         }
         let listener = crust_ipc::bind_uds_listener(&self.socket_path)?;
         self.listener = Some(listener);
+        self.socket_id = socket_identity(&self.socket_path);
         log_structured(
             "INFO",
             self.ctx.plugin_name(),
@@ -1046,10 +1050,19 @@ impl PluginRuntime {
         self.cleaned_up = true;
         self.shutdown.store(true, Ordering::Release);
         self.hooks.on_shutdown();
-        if self.listener.take().is_some() {
+        if self.listener.take().is_some()
+            && self
+                .socket_id
+                .is_some_and(|id| socket_identity(&self.socket_path) == Some(id))
+        {
             let _ = fs::remove_file(&self.socket_path);
         }
     }
+}
+
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 fn validate_and_dedup_stations(stations: &[String]) -> Result<BTreeSet<String>, String> {

@@ -89,3 +89,30 @@ fn shutdown_is_honoured_while_a_slow_client_drips_a_frame() {
         "shutdown delayed by slow client: {elapsed:?}"
     );
 }
+
+/// Dropping an old runtime used to unlink the socket path unconditionally, deleting the socket
+/// that a newer runtime had bound at the same path.
+#[test]
+fn dropping_stale_runtime_keeps_newer_runtimes_socket() {
+    let dir = TempDir::new().unwrap();
+    let root = CrustRoot::from_path(dir.path()).unwrap();
+    init_root(&root).unwrap();
+    let new = |root: &CrustRoot| {
+        PluginRuntime::new(PluginContext::load_with_root(root.clone(), "dup").unwrap()).unwrap()
+    };
+    let mut a = new(&root);
+    a.bind().unwrap();
+    let mut b = new(&root);
+    b.bind().unwrap(); // takes over the path
+    let sock = b.socket_path().to_path_buf();
+    drop(a);
+    assert!(
+        sock.exists(),
+        "dropping the old runtime removed the live runtime's socket"
+    );
+    drop(b);
+    assert!(
+        !sock.exists(),
+        "the owning runtime must still clean up its own socket"
+    );
+}
