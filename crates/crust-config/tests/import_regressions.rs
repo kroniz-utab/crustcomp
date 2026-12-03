@@ -10,6 +10,19 @@ fn write(p: &Path, s: &str) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, s).unwrap();
 }
+/// Re-import must succeed when the SeisComP inventory files are read-only (0444).
+#[test]
+fn reimport_with_readonly_inventory_files_succeeds() {
+    let sc = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    let inv = sc.path().join("etc/inventory/net.xml");
+    write(&inv, "<x/>");
+    fs::set_permissions(&inv, fs::Permissions::from_mode(0o444)).unwrap();
+    let root = CrustRoot::from_path(cr.path()).unwrap();
+    import_seiscomp(sc.path(), &root).unwrap();
+    import_seiscomp(sc.path(), &root).expect("second import failed");
+}
+
 /// shm_dir() must be stable across init_root (the dir hash must not depend on whether root exists).
 #[test]
 fn shm_dir_stable_before_and_after_root_exists() {

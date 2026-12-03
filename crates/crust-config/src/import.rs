@@ -597,10 +597,16 @@ fn copy_inventory_dir(
             });
             continue;
         }
-        fs::copy(&path, &dst).map_err(|source| ImportError::Io {
+        // Copy to a sibling temp file and rename over the target: never opens the existing
+        // destination for writing, so read-only (0444) leftovers from an earlier import are replaced.
+        let io_err = |source| ImportError::Io {
             path: dst.clone(),
             source,
-        })?;
+        };
+        let tmp = tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(dst_root))
+            .map_err(io_err)?;
+        fs::copy(&path, tmp.path()).map_err(io_err)?;
+        tmp.persist(&dst).map_err(|e| io_err(e.error))?;
         report.inventory_files.push(rel.to_path_buf());
     }
 
