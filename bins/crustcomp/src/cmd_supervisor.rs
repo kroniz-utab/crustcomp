@@ -3006,4 +3006,42 @@ mod tests {
         );
         drop(idle);
     }
+
+    #[test]
+    fn trickling_client_is_dropped_after_the_budget() {
+        let (_tmp, mut sup, sock_path) = bound_supervisor();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let trickle_stop = stop.clone();
+        let trickler = thread::spawn(move || {
+            let mut stream =
+                std::os::unix::net::UnixStream::connect(&sock_path).expect("trickle connect");
+            let mut hello = Vec::new();
+            Handshake::new("trickle")
+                .write_to(&mut hello)
+                .expect("encode handshake");
+            // One valid handshake byte every 200 ms, repeated: every 2 s per-read timeout is reset.
+            let started = Instant::now();
+            for byte in hello.iter().cycle() {
+                if trickle_stop.load(Ordering::Relaxed)
+                    || started.elapsed() > Duration::from_secs(8)
+                    || stream.write_all(&[*byte]).is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+        thread::sleep(Duration::from_millis(100));
+
+        let started = Instant::now();
+        sup.accept_pending_clients();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        trickler.join().expect("trickler");
+
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "trickling client held the accept loop for {elapsed:?}"
+        );
+    }
 }
