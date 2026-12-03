@@ -47,10 +47,7 @@ impl<S: Read + Write> FrameConn<S> {
 
     /// Perform symmetric versioned handshake exchange, failing fast on `proto_major` mismatch.
     pub fn exchange_handshake(&mut self, local: &Handshake) -> Result<Handshake, IpcError> {
-        local.write_to(&mut self.stream)?;
-        let peer = Handshake::read_from(&mut self.stream)?;
-        local.validate_peer(&peer)?;
-        Ok(peer)
+        exchange_handshake_over(&mut self.stream, local)
     }
 
     /// Write and flush a binary [`Frame`].
@@ -170,6 +167,100 @@ fn validate_non_zero_timeout(timeout: Duration, transport: &str) -> Result<(), I
         )));
     }
     Ok(())
+}
+
+fn exchange_handshake_over<T: Read + Write>(
+    io: &mut T,
+    local: &Handshake,
+) -> Result<Handshake, IpcError> {
+    local.write_to(io)?;
+    let peer = Handshake::read_from(io)?;
+    local.validate_peer(&peer)?;
+    Ok(peer)
+}
+
+/// Sockets whose read/write timeouts can be re-armed between I/O calls.
+trait SocketTimeouts {
+    fn timeouts(&self) -> std::io::Result<(Option<Duration>, Option<Duration>)>;
+    fn set_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> std::io::Result<()>;
+}
+
+macro_rules! impl_socket_timeouts {
+    ($ty:ty) => {
+        impl SocketTimeouts for $ty {
+            fn timeouts(&self) -> std::io::Result<(Option<Duration>, Option<Duration>)> {
+                Ok((self.read_timeout()?, self.write_timeout()?))
+            }
+            fn set_timeouts(
+                &self,
+                read: Option<Duration>,
+                write: Option<Duration>,
+            ) -> std::io::Result<()> {
+                self.set_read_timeout(read)?;
+                self.set_write_timeout(write)
+            }
+        }
+    };
+}
+impl_socket_timeouts!(UnixStream);
+impl_socket_timeouts!(TcpStream);
+
+/// I/O adapter that, before every read/write, re-arms the socket timeouts to the time left until
+/// `deadline`. Per-call socket timeouts alone let a peer that trickles one byte per interval
+/// hold a handshake open indefinitely.
+struct DeadlineIo<'a, S> {
+    inner: &'a mut S,
+    deadline: Instant,
+}
+
+impl<S: SocketTimeouts> DeadlineIo<'_, S> {
+    fn arm(&self) -> std::io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC handshake deadline exceeded",
+            ));
+        }
+        self.inner.set_timeouts(Some(left), Some(left))
+    }
+}
+
+impl<S: SocketTimeouts + Read> Read for DeadlineIo<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<S: SocketTimeouts + Write> Write for DeadlineIo<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.arm()?;
+        self.inner.flush()
+    }
+}
+
+/// Run `f` over `stream` with every I/O call bounded by the overall `deadline`, then put the
+/// socket's previous read/write timeouts back (on success).
+fn with_deadline<S, R>(
+    stream: &mut S,
+    deadline: Instant,
+    f: impl FnOnce(&mut DeadlineIo<'_, S>) -> Result<R, IpcError>,
+) -> Result<R, IpcError>
+where
+    S: SocketTimeouts,
+{
+    let (read, write) = stream.timeouts()?;
+    let out = f(&mut DeadlineIo {
+        inner: stream,
+        deadline,
+    })?;
+    stream.set_timeouts(read, write)?;
+    Ok(out)
 }
 
 fn configure_uds_timeouts(stream: &UnixStream, timeout: Duration) -> Result<(), IpcError> {
@@ -385,18 +476,20 @@ pub fn connect_uds_with_timeout(
     timeout: Duration,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
     validate_non_zero_timeout(timeout, "UDS")?;
-    let stream = connect_uds_until(path, Instant::now() + timeout)?;
+    let deadline = Instant::now() + timeout;
+    let mut stream = connect_uds_until(path, deadline)?;
     configure_uds_timeouts(&stream, timeout)?;
-    let mut conn = FrameConn::new(stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let peer = with_deadline(&mut stream, deadline, |io| {
+        exchange_handshake_over(io, local)
+    })?;
+    Ok((FrameConn::new(stream), peer))
 }
 
 /// Accept a Unix Domain Socket connection, verify `SO_PEERCRED`, and complete the
 /// versioned IPC handshake, configuring [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] when
 /// read/write timeouts are unset.
 pub fn accept_uds(
-    stream: UnixStream,
+    mut stream: UnixStream,
     local: &Handshake,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
     verify_uds_peer_cred(&stream)?;
@@ -407,23 +500,30 @@ pub fn accept_uds(
     if stream.write_timeout()?.is_none() {
         stream.set_write_timeout(Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT))?;
     }
-    let mut conn = FrameConn::new(stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let deadline = Instant::now()
+        + stream
+            .read_timeout()?
+            .unwrap_or(DEFAULT_UDS_HANDSHAKE_TIMEOUT);
+    let peer = with_deadline(&mut stream, deadline, |io| {
+        exchange_handshake_over(io, local)
+    })?;
+    Ok((FrameConn::new(stream), peer))
 }
 
 /// Accept a Unix Domain Socket connection, verify `SO_PEERCRED`, and configure
 /// explicit read and write timeouts before exchanging the versioned IPC handshake.
 pub fn accept_uds_with_timeout(
-    stream: UnixStream,
+    mut stream: UnixStream,
     local: &Handshake,
     timeout: Duration,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
     verify_uds_peer_cred(&stream)?;
     configure_uds_timeouts(&stream, timeout)?;
-    let mut conn = FrameConn::new(stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let deadline = Instant::now() + timeout;
+    let peer = with_deadline(&mut stream, deadline, |io| {
+        exchange_handshake_over(io, local)
+    })?;
+    Ok((FrameConn::new(stream), peer))
 }
 
 fn parse_certs_pem(cert_pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, IpcError> {
@@ -570,8 +670,25 @@ fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, 
     Err(IpcError::Io(last_err))
 }
 
+/// Drive the TLS handshake and the IPC handshake together under one overall `deadline`.
+fn tls_handshake_with_deadline<C, D>(
+    tcp: &mut TcpStream,
+    deadline: Instant,
+    conn: &mut C,
+    local: &Handshake,
+) -> Result<Handshake, IpcError>
+where
+    C: std::ops::DerefMut + std::ops::Deref<Target = rustls::ConnectionCommon<D>>,
+    D: rustls::SideData,
+{
+    with_deadline(tcp, deadline, |io| {
+        exchange_handshake_over(&mut rustls::Stream::new(conn, io), local)
+    })
+}
+
 fn accept_tls_inner(
-    tcp: TcpStream,
+    mut tcp: TcpStream,
+    deadline: Instant,
     config: Arc<ServerConfig>,
     local: &Handshake,
 ) -> Result<
@@ -581,12 +698,10 @@ fn accept_tls_inner(
     ),
     IpcError,
 > {
-    let server_conn = ServerConnection::new(config)
+    let mut server_conn = ServerConnection::new(config)
         .map_err(|err| IpcError::TlsConfig(format!("TLS server handshake init failed: {err}")))?;
-    let tls_stream = StreamOwned::new(server_conn, tcp);
-    let mut conn = FrameConn::new(tls_stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let peer = tls_handshake_with_deadline(&mut tcp, deadline, &mut server_conn, local)?;
+    Ok((FrameConn::new(StreamOwned::new(server_conn, tcp)), peer))
 }
 
 /// Connect to a remote TLS IPC endpoint and complete the versioned handshake over [`FrameConn`]
@@ -627,17 +742,16 @@ pub fn connect_tls_with_timeout(
     ),
     IpcError,
 > {
-    let tcp = connect_tcp_with_timeout(addr, timeout)?;
+    let deadline = Instant::now() + timeout;
+    let mut tcp = connect_tcp_with_timeout(addr, timeout)?;
     configure_tcp_timeouts(&tcp, timeout)?;
     let sni = ServerName::try_from(server_name.to_string()).map_err(|err| {
         IpcError::TlsConfig(format!("invalid TLS server name '{server_name}': {err}"))
     })?;
-    let client_conn = ClientConnection::new(config, sni)
+    let mut client_conn = ClientConnection::new(config, sni)
         .map_err(|err| IpcError::TlsConfig(format!("TLS client handshake init failed: {err}")))?;
-    let tls_stream = StreamOwned::new(client_conn, tcp);
-    let mut conn = FrameConn::new(tls_stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let peer = tls_handshake_with_deadline(&mut tcp, deadline, &mut client_conn, local)?;
+    Ok((FrameConn::new(StreamOwned::new(client_conn, tcp)), peer))
 }
 
 /// Accept a remote TLS TCP connection and complete the versioned handshake over [`FrameConn`],
@@ -660,7 +774,8 @@ pub fn accept_tls(
     if tcp.write_timeout()?.is_none() {
         tcp.set_write_timeout(Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT))?;
     }
-    accept_tls_inner(tcp, config, local)
+    let deadline = Instant::now() + tcp.read_timeout()?.unwrap_or(DEFAULT_TLS_HANDSHAKE_TIMEOUT);
+    accept_tls_inner(tcp, deadline, config, local)
 }
 
 /// Accept a remote TLS TCP connection with explicit read and write timeouts
@@ -678,7 +793,7 @@ pub fn accept_tls_with_timeout(
     IpcError,
 > {
     configure_tcp_timeouts(&tcp, timeout)?;
-    accept_tls_inner(tcp, config, local)
+    accept_tls_inner(tcp, Instant::now() + timeout, config, local)
 }
 
 #[cfg(test)]

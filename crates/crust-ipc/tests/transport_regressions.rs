@@ -4,7 +4,8 @@
 use std::io::{ErrorKind, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,8 @@ use tempfile::TempDir;
 
 use crust_ipc::{
     FLAG_JSON, FLAG_NONE, Frame, FrameConn, Handshake, IpcError, TOPIC_EVENT, accept_tls,
-    bind_uds_listener, connect_tls_with_timeout, connect_uds_with_timeout,
-    tls_client_config_from_ca_pem, tls_server_config_from_pem,
+    accept_tls_with_timeout, accept_uds_with_timeout, bind_uds_listener, connect_tls_with_timeout,
+    connect_uds_with_timeout, tls_client_config_from_ca_pem, tls_server_config_from_pem,
 };
 
 /// Upper bound for anything that should complete "immediately" even on a loaded host.
@@ -385,4 +386,187 @@ fn bind_reports_addr_in_use_for_live_listener_with_full_accept_queue() {
         matches!(&res, Err(IpcError::Io(e)) if e.kind() == ErrorKind::AddrInUse),
         "expected AddrInUse, got {res:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// I3: handshake timeouts bound the WHOLE handshake, not each individual read.
+// ---------------------------------------------------------------------------------------------
+
+/// Wire bytes of a valid handshake whose client name is `name_len` bytes long.
+fn handshake_wire(name_len: usize) -> Vec<u8> {
+    let mut wire = Vec::new();
+    Handshake::new("x".repeat(name_len))
+        .write_to(&mut wire)
+        .unwrap();
+    wire
+}
+
+/// Write `bytes` one at a time with `gap` between them, stopping when the peer goes away or
+/// `stop` is set (a closed peer is not always noticed promptly on loopback).
+fn trickle(mut stream: impl Write, bytes: &[u8], gap: Duration, stop: &AtomicBool) {
+    for b in bytes {
+        if stop.load(Ordering::Relaxed)
+            || stream.write_all(&[*b]).is_err()
+            || stream.flush().is_err()
+        {
+            return;
+        }
+        thread::sleep(gap);
+    }
+}
+
+const TRICKLE_GAP: Duration = Duration::from_millis(150);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Trickling the whole handshake takes >= 6 s, a deadline-bounded one must finish far sooner.
+const HANDSHAKE_BOUND: Duration = Duration::from_secs(3);
+
+fn accept_one(listener: &std::os::unix::net::UnixListener) -> UnixStream {
+    loop {
+        match listener.accept() {
+            Ok((s, _)) => return s,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    }
+}
+
+#[test]
+fn accept_uds_with_timeout_bounds_whole_handshake_against_trickling_peer() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("s.sock");
+    let listener = bind_uds_listener(&sock).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let client = thread::spawn({
+        let (sock, stop) = (sock.clone(), Arc::clone(&stop));
+        move || {
+            trickle(
+                UnixStream::connect(sock).unwrap(),
+                &handshake_wire(30),
+                TRICKLE_GAP,
+                &stop,
+            )
+        }
+    });
+    let stream = accept_one(&listener);
+    let start = Instant::now();
+    let res = accept_uds_with_timeout(stream, &Handshake::new("srv"), HANDSHAKE_TIMEOUT);
+    let took = start.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    client.join().unwrap();
+    assert!(res.is_err(), "trickled handshake must time out");
+    assert!(
+        took < HANDSHAKE_BOUND,
+        "accept held for {took:?} by a trickling peer"
+    );
+}
+
+#[test]
+fn connect_uds_with_timeout_bounds_whole_handshake_against_trickling_server() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("s.sock");
+    let listener = bind_uds_listener(&sock).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            trickle(
+                accept_one(&listener),
+                &handshake_wire(30),
+                TRICKLE_GAP,
+                &stop,
+            )
+        }
+    });
+    let start = Instant::now();
+    let res = connect_uds_with_timeout(&sock, &Handshake::new("cli"), HANDSHAKE_TIMEOUT);
+    let took = start.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert!(res.is_err(), "trickled handshake must time out");
+    assert!(
+        took < HANDSHAKE_BOUND,
+        "connect held for {took:?} by a trickling server"
+    );
+}
+
+#[test]
+fn accept_tls_with_timeout_bounds_whole_handshake_against_trickling_peer() {
+    let t = tls_pair();
+    let stop = Arc::new(AtomicBool::new(false));
+    let client = thread::spawn({
+        let (addr, stop) = (t.addr.clone(), Arc::clone(&stop));
+        move || {
+            let tcp = std::net::TcpStream::connect(addr).unwrap();
+            // A TLS record header announcing a 255-byte handshake message, then a slow drip.
+            let mut bytes = vec![0x16, 0x03, 0x01, 0x00, 0xff];
+            bytes.extend_from_slice(&[0u8; 60]);
+            trickle(tcp, &bytes, TRICKLE_GAP, &stop);
+        }
+    });
+    let (tcp, _) = t.listener.accept().unwrap();
+    let start = Instant::now();
+    let res = accept_tls_with_timeout(tcp, t.server_cfg, &Handshake::new("srv"), HANDSHAKE_TIMEOUT);
+    let took = start.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    client.join().unwrap();
+    assert!(res.is_err(), "trickled TLS handshake must time out");
+    assert!(
+        took < HANDSHAKE_BOUND,
+        "accept_tls held for {took:?} by a trickling peer"
+    );
+}
+
+#[test]
+fn connect_tls_with_timeout_bounds_whole_handshake_against_trickling_server() {
+    let t = tls_pair();
+    // Real TLS server behind a proxy that drips server->client bytes one at a time.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        let (tcp, _) = t.listener.accept().unwrap();
+        let _ = accept_tls(tcp, t.server_cfg, &Handshake::new("srv"));
+    });
+    let upstream = t.addr.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let proxy_thread = thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            let (client_side, _) = proxy.accept().unwrap();
+            let server_side = std::net::TcpStream::connect(upstream).unwrap();
+            let (mut c2s_in, mut c2s_out) = (
+                client_side.try_clone().unwrap(),
+                server_side.try_clone().unwrap(),
+            );
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut c2s_in, &mut c2s_out);
+            });
+            let mut s2c_in = server_side;
+            let mut buf = [0u8; 1];
+            while std::io::Read::read(&mut s2c_in, &mut buf).is_ok_and(|n| n == 1) {
+                let mut out = &client_side;
+                if stop.load(Ordering::Relaxed) || out.write_all(&buf).is_err() {
+                    break;
+                }
+                thread::sleep(TRICKLE_GAP);
+            }
+        }
+    });
+    let start = Instant::now();
+    let res = connect_tls_with_timeout(
+        &proxy_addr,
+        "localhost",
+        t.client_cfg,
+        &Handshake::new("cli"),
+        HANDSHAKE_TIMEOUT,
+    );
+    let took = start.elapsed();
+    assert!(res.is_err(), "trickled TLS handshake must time out");
+    assert!(
+        took < HANDSHAKE_BOUND,
+        "connect_tls held for {took:?} by a trickling server"
+    );
+    drop(res);
+    stop.store(true, Ordering::Relaxed);
+    let _ = proxy_thread.join();
+    let _ = server.join();
 }
