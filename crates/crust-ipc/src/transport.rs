@@ -317,7 +317,10 @@ pub(crate) fn verify_uds_peer_cred_for_euid(
     Ok(())
 }
 
-fn verify_uds_peer_cred(stream: &UnixStream) -> Result<(), IpcError> {
+/// Check `SO_PEERCRED`: allow only peers running as this process's EUID or as root. This is the
+/// check `accept_uds*` performs; servers that drive the handshake themselves (e.g. over a
+/// deadline-wrapped stream) must call it before reading from the peer.
+pub fn verify_uds_peer_cred(stream: &UnixStream) -> Result<(), IpcError> {
     // SAFETY: `geteuid()` has no failure mode and is safe to call from any thread.
     let local_euid = unsafe { libc::geteuid() };
     verify_uds_peer_cred_for_euid(stream, local_euid)

@@ -19,6 +19,7 @@ pub use transport::{
     accept_tls_with_timeout, accept_uds, accept_uds_with_timeout, bind_uds_listener, connect_tls,
     connect_tls_with_timeout, connect_uds, connect_uds_with_timeout, tls_client_config_from_ca_pem,
     tls_client_config_mtls, tls_server_config_from_pem, tls_server_config_mtls,
+    verify_uds_peer_cred,
 };
 
 #[cfg(test)]

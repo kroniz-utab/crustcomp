@@ -8,7 +8,6 @@ pub mod scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -108,42 +107,6 @@ impl Write for BudgetedStream {
     fn flush(&mut self) -> std::io::Result<()> {
         self.stream.flush()
     }
-}
-
-/// Mirror of `crust_ipc::accept_uds`' peer check (private there): only our own euid or root.
-fn verify_peer_cred(stream: &UnixStream) -> std::io::Result<()> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: libc::uid_t::MAX,
-        gid: libc::gid_t::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `stream` is an open Unix stream socket and `cred`/`len` describe a valid
-    // `libc::ucred` buffer that `getsockopt` fills on success.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast::<libc::c_void>(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `geteuid()` has no failure mode.
-    let euid = unsafe { libc::geteuid() };
-    if (len as usize) < std::mem::size_of::<libc::ucred>() || (cred.uid != euid && cred.uid != 0) {
-        return Err(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "UDS peer UID {} is not authorized for local EUID {euid}",
-                cred.uid
-            ),
-        ));
-    }
-    Ok(())
 }
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
@@ -807,8 +770,7 @@ impl PluginRuntime {
             deadline: Some(Instant::now() + CONTROL_CONN_BUDGET),
             shutdown: Arc::clone(&self.shutdown),
         });
-        let handshake = verify_peer_cred(&conn.get_ref().stream)
-            .map_err(IpcError::from)
+        let handshake = crust_ipc::verify_uds_peer_cred(&conn.get_ref().stream)
             .and_then(|()| conn.exchange_handshake(&local));
         if let Err(err) = handshake {
             log_structured(

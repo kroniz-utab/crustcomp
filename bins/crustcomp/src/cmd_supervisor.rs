@@ -90,36 +90,6 @@ impl Write for DeadlineStream {
     }
 }
 
-/// Reject peers owned by another uid (same check `crust_ipc::accept_uds` performs, which cannot
-/// take a deadline-wrapped stream).
-fn verify_peer_is_same_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<()> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: libc::uid_t::MAX,
-        gid: libc::gid_t::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `stream` is an open Unix socket and `cred`/`len` describe a valid `ucred` buffer.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast::<libc::c_void>(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `geteuid()` has no failure mode.
-    if (len as usize) < std::mem::size_of::<libc::ucred>() || cred.uid != unsafe { libc::geteuid() }
-    {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    Ok(())
-}
-
 fn install_daemon_signal_handlers() -> Result<(), String> {
     DAEMON_SIGNAL_STOP.store(false, Ordering::Relaxed);
     // SAFETY: `sigaction` is zero-initialized with an async-signal-safe handler
@@ -1720,7 +1690,7 @@ impl Supervisor {
     }
 
     fn handle_client(&mut self, stream: std::os::unix::net::UnixStream) {
-        if verify_peer_is_same_uid(&stream).is_err() {
+        if crust_ipc::verify_uds_peer_cred(&stream).is_err() {
             return;
         }
         let mut conn = FrameConn::new(DeadlineStream {

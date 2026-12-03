@@ -96,6 +96,10 @@ pub enum ReadOutcome {
     /// Reader is caught up with writer head.
     Empty,
     /// Writer wrapped around faster than reader; cursor resynchronized with `missed` frames skipped.
+    ///
+    /// Contract: a real overrun always reports `missed >= 1`; `missed == 0` means only that the
+    /// writer recreated the ring (restart) and the number of lost frames is unknown. Consumers
+    /// (e.g. seedcrust `crust-recordstream`) rely on this to detect writer restarts.
     OverrunGap {
         /// Number of frames skipped to resynchronize.
         missed: u64,
