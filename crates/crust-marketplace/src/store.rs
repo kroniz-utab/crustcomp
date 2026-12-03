@@ -1237,4 +1237,112 @@ mod tests {
         assert_eq!(reg.plugins[0].name, "concurrent-plugin");
         assert_eq!(reg.plugins[0].version, "1.0.0");
     }
+
+    fn init_root(temp: &TempDir) -> CrustRoot {
+        let root = CrustRoot::from_path(temp.path().join("root")).expect("root");
+        crust_config::init_root(&root).expect("init root");
+        root
+    }
+
+    /// Publish `plugins` (all with binary `bin`) into `mkt_dir`, signed with `secret` when set.
+    /// Also declares a bundle `all` containing every plugin.
+    fn publish_mkt(mkt_dir: &Path, plugins: &[&str], secret: Option<[u8; 32]>, bin: &[u8]) {
+        fs::create_dir_all(mkt_dir.join("archives")).expect("archives");
+        let mut entries = Vec::new();
+        let mut public_key = None;
+        for name in plugins {
+            let manifest = sample_manifest(name, "0.1.0");
+            let bytes = build_plugin_archive_bytes(&PluginArchiveInput {
+                manifest: &manifest,
+                defaults_toml: None,
+                binary_bytes: bin,
+            })
+            .expect("archive");
+            let rel = format!("archives/{name}.tar.zst");
+            fs::write(mkt_dir.join(&rel), &bytes).expect("write archive");
+            let signature = secret.map(|sk| {
+                let (pk, sig) = crate::archive::sign_ed25519_hex(&sk, &bytes);
+                public_key = Some(pk);
+                sig
+            });
+            entries.push(CatalogPluginEntry::from_manifest(
+                &manifest,
+                rel,
+                sha256_hex(&bytes),
+                signature,
+            ));
+        }
+        let catalog = MarketplaceCatalog {
+            marketplace: crate::manifest::MarketplaceMeta {
+                name: "local".to_string(),
+                description: None,
+                public_key,
+            },
+            plugins: entries,
+            bundles: BTreeMap::from([(
+                "all".to_string(),
+                plugins.iter().map(|p| p.to_string()).collect(),
+            )]),
+        };
+        fs::write(
+            mkt_dir.join("marketplace.toml"),
+            catalog.to_toml_string().expect("toml"),
+        )
+        .expect("write catalog");
+    }
+
+    /// Rewrite the `public_key` value of a published catalog (e.g. to change its case).
+    fn map_catalog_key(mkt_dir: &Path, f: impl Fn(&str) -> String) {
+        let path = mkt_dir.join("marketplace.toml");
+        let raw = fs::read_to_string(&path).expect("read catalog");
+        let out: String = raw
+            .lines()
+            .map(|line| match line.strip_prefix("public_key = ") {
+                Some(v) => format!("public_key = \"{}\"\n", f(v.trim_matches('"'))),
+                None => format!("{line}\n"),
+            })
+            .collect();
+        fs::write(&path, out).expect("write catalog");
+    }
+
+    fn pinned_key(root: &CrustRoot, name: &str) -> Option<String> {
+        load_marketplaces(root)
+            .expect("registry")
+            .marketplaces
+            .into_iter()
+            .find(|m| m.name == name)
+            .expect("registered")
+            .public_key
+    }
+
+    #[test]
+    fn pinned_key_comparison_ignores_hex_case() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = init_root(&temp);
+        let mkt = temp.path().join("mkt");
+        publish_mkt(&mkt, &["seedcrust"], Some([1; 32]), b"bin");
+        let (lower, _) = crate::archive::sign_ed25519_hex(&[1; 32], b"");
+
+        // Publisher writes the key uppercase at add time, lowercase later (and vice versa).
+        map_catalog_key(&mkt, |k| k.to_ascii_uppercase());
+        add_marketplace(&root, "local", mkt.to_str().expect("utf8")).expect("add");
+        assert_eq!(pinned_key(&root, "local").as_deref(), Some(lower.as_str()));
+        update_marketplaces(&root, Some("local")).expect("uppercase catalog key accepted");
+        map_catalog_key(&mkt, |k| k.to_ascii_lowercase());
+        update_marketplaces(&root, Some("local")).expect("lowercase catalog key accepted");
+        install_target(&root, "seedcrust@local", false, false).expect("install");
+    }
+
+    #[test]
+    fn add_rejects_malformed_public_key() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = init_root(&temp);
+        let mkt = temp.path().join("mkt");
+        publish_mkt(&mkt, &["seedcrust"], Some([1; 32]), b"bin");
+        map_catalog_key(&mkt, |_| "not-hex".to_string());
+
+        add_marketplace(&root, "local", mkt.to_str().expect("utf8"))
+            .expect_err("a key that is not 64 hex chars must not be pinned");
+        assert!(load_marketplaces(&root).expect("registry").marketplaces.is_empty());
+    }
 }

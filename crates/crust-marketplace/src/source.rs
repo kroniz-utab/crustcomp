@@ -141,6 +141,15 @@ pub fn sync_marketplace_catalog(
         }
     };
 
+    if let Some(key) = &catalog.marketplace.public_key
+        && !(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(MarketplaceError::InvalidPublicKey {
+            marketplace: name.to_string(),
+            found: key.clone(),
+        });
+    }
+
     if let Some(pinned) = pinned_public_key {
         let found = catalog.marketplace.public_key.as_deref();
         if !found.is_some_and(|key| key.eq_ignore_ascii_case(pinned)) {
