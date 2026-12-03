@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::error::ConfigError;
 use crate::merge::deep_merge;
-use crate::root::{CrustRoot, StationId, init_root, validate_segment};
+use crate::root::{CrustRoot, StationId, canonicalize_lenient, init_root, validate_segment};
 
 /// Supported inventory file extensions copied from `<seiscomp>/etc/inventory/`.
 const INVENTORY_EXTENSIONS: &[&str] = &[
@@ -73,6 +73,19 @@ pub enum ImportError {
     #[error("SeisComP root directory not found or not a directory: {}", .0.display())]
     MissingSourceRoot(PathBuf),
 
+    /// The CrustComP root equals, contains, or is contained in the SeisComP root.
+    #[error(
+        "CrustComP root {} and SeisComP root {} overlap; importing would overwrite the source",
+        crust.display(),
+        seiscomp.display()
+    )]
+    OverlappingRoots {
+        /// Canonical SeisComP root.
+        seiscomp: PathBuf,
+        /// Canonical CrustComP root.
+        crust: PathBuf,
+    },
+
     /// Wrapped `crust-config` root or serialization error.
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -101,9 +114,22 @@ pub enum ImportError {
 
 /// Import a legacy SeisComP v7 tree (`etc/global.cfg`, `etc/<module>.cfg`, `etc/key/`, `etc/inventory/`)
 /// into a CrustComP `$CRUSTCOMP_ROOT` directory without mutating `seiscomp_root`.
+///
+/// Existing plugin overrides, binding profiles and station bindings are left untouched (with a
+/// warning); use [`import_seiscomp_with_force`] to overwrite them.
 pub fn import_seiscomp(
     seiscomp_root: &Path,
     crust_root: &CrustRoot,
+) -> Result<ImportReport, ImportError> {
+    import_seiscomp_with_force(seiscomp_root, crust_root, false)
+}
+
+/// Like [`import_seiscomp`], but `force` overwrites existing plugin overrides, profiles and
+/// station bindings instead of skipping them.
+pub fn import_seiscomp_with_force(
+    seiscomp_root: &Path,
+    crust_root: &CrustRoot,
+    force: bool,
 ) -> Result<ImportReport, ImportError> {
     if !seiscomp_root.is_dir() {
         return Err(ImportError::MissingSourceRoot(seiscomp_root.to_path_buf()));
@@ -113,16 +139,25 @@ pub fn import_seiscomp(
         source,
     })?;
 
+    let canonical_crust = canonicalize_lenient(crust_root.path());
+    if canonical_crust.starts_with(&canonical_root) || canonical_root.starts_with(&canonical_crust)
+    {
+        return Err(ImportError::OverlappingRoots {
+            seiscomp: canonical_root,
+            crust: canonical_crust,
+        });
+    }
+
     init_root(crust_root)?;
     let mut report = ImportReport::default();
 
     let sc_etc = canonical_root.join("etc");
     if check_non_symlink_dir(&sc_etc, &mut report.warnings)? {
-        import_etc_configs(&sc_etc, &canonical_root, crust_root, &mut report)?;
+        import_etc_configs(&sc_etc, &canonical_root, crust_root, force, &mut report)?;
 
         let sc_key = sc_etc.join("key");
         if check_non_symlink_dir(&sc_key, &mut report.warnings)? {
-            import_key_bindings(&sc_key, &canonical_root, crust_root, &mut report)?;
+            import_key_bindings(&sc_key, &canonical_root, crust_root, force, &mut report)?;
         }
 
         let sc_inventory = sc_etc.join("inventory");
@@ -159,10 +194,30 @@ fn check_non_symlink_dir(
     }
 }
 
+/// `true` (after recording a warning) when `dest` exists and must be kept because `force` is off.
+fn keep_existing(
+    dest: &Path,
+    source: &Path,
+    force: bool,
+    warnings: &mut Vec<ImportWarning>,
+) -> bool {
+    if force || !dest.exists() {
+        return false;
+    }
+    warnings.push(ImportWarning {
+        source: source.to_path_buf(),
+        line: None,
+        key: None,
+        message: format!("{} exists, not overwritten; use --force", dest.display()),
+    });
+    true
+}
+
 fn import_etc_configs(
     sc_etc: &Path,
     canonical_root: &Path,
     crust_root: &CrustRoot,
+    force: bool,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let mut cfg_files = Vec::new();
@@ -207,12 +262,15 @@ fn import_etc_configs(
             let global_path = crust_root.global_config_path();
             let mut existing = read_optional_toml_table(&global_path)?;
             deep_merge(&mut existing, parsed);
-            write_toml_table(&global_path, &existing)?;
+            write_toml_table(&global_path, &existing, &[&cfg_path])?;
             report.global_config_imported = true;
         } else {
             validate_segment("plugin", stem)?;
             let plugin_path = crust_root.plugin_override_path(stem);
-            write_toml_table(&plugin_path, &parsed)?;
+            if keep_existing(&plugin_path, &cfg_path, force, &mut report.warnings) {
+                continue;
+            }
+            write_toml_table(&plugin_path, &parsed, &[&cfg_path])?;
             report.plugin_configs.push(stem.to_string());
         }
     }
@@ -224,6 +282,7 @@ fn import_key_bindings(
     sc_key: &Path,
     canonical_root: &Path,
     crust_root: &CrustRoot,
+    force: bool,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let mut station_index_files = Vec::new();
@@ -328,8 +387,12 @@ fn import_key_bindings(
                 let parsed =
                     parse_cfg_file_with_root(&path, Some(canonical_root), &mut report.warnings)?;
                 let wrapped = wrap_binding_table(module_name, parsed, &path, &mut report.warnings);
-                write_toml_table(&crust_root.profile_path(&crust_profile), &wrapped)?;
+                let profile_path = crust_root.profile_path(&crust_profile);
                 known_profiles.insert(crust_profile.clone());
+                if keep_existing(&profile_path, &path, force, &mut report.warnings) {
+                    continue;
+                }
+                write_toml_table(&profile_path, &wrapped, &[&path])?;
                 report.profiles.push(crust_profile);
             } else if let Some(sta_key) = file_name.strip_prefix("station_") {
                 if parse_station_stem(sta_key).is_ok() {
@@ -389,6 +452,7 @@ fn import_key_bindings(
         let mut global_profiles = Vec::new();
         let mut module_profiles = Vec::new();
         let mut station_table = toml::Table::new();
+        let mut station_sources: Vec<&Path> = vec![&index_path];
 
         for binding_ref in refs {
             match binding_ref {
@@ -427,6 +491,7 @@ fn import_key_bindings(
                         continue;
                     };
                     referenced_station_files.insert(lookup);
+                    station_sources.push(mod_station_path);
                     let parsed = parse_cfg_file_with_root(
                         mod_station_path,
                         Some(canonical_root),
@@ -455,10 +520,11 @@ fn import_key_bindings(
             );
         }
 
-        write_toml_table(
-            &crust_root.station_binding_path(&station_id),
-            &station_table,
-        )?;
+        let station_path = crust_root.station_binding_path(&station_id);
+        if keep_existing(&station_path, &index_path, force, &mut report.warnings) {
+            continue;
+        }
+        write_toml_table(&station_path, &station_table, &station_sources)?;
         report.stations.push(station_id);
     }
 
@@ -562,10 +628,29 @@ fn copy_inventory_dir(
                 source,
             })?;
         }
-        fs::copy(&path, &dst).map_err(|source| ImportError::Io {
+        // A symlinked destination can alias the source; copying would truncate it.
+        if let (Ok(src_canon), Ok(dst_canon)) = (fs::canonicalize(&path), fs::canonicalize(&dst))
+            && src_canon == dst_canon
+        {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped inventory file: destination is the same file as the source"
+                    .to_string(),
+            });
+            continue;
+        }
+        // Copy to a sibling temp file and rename over the target: never opens the existing
+        // destination for writing, so read-only (0444) leftovers from an earlier import are replaced.
+        let io_err = |source| ImportError::Io {
             path: dst.clone(),
             source,
-        })?;
+        };
+        let tmp =
+            tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(dst_root)).map_err(io_err)?;
+        fs::copy(&path, tmp.path()).map_err(io_err)?;
+        tmp.persist(&dst).map_err(|e| io_err(e.error))?;
         report.inventory_files.push(rel.to_path_buf());
     }
 
@@ -621,14 +706,29 @@ fn parse_station_stem(stem: &str) -> Result<StationId, ConfigError> {
     StationId::parse(&format!("{net}.{sta}"))
 }
 
+/// Read a legacy file as UTF-8, replacing invalid bytes (e.g. Latin-1 comments) and warning.
+fn read_lossy(path: &Path, warnings: &mut Vec<ImportWarning>) -> Result<String, ImportError> {
+    let bytes = fs::read(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let text = String::from_utf8_lossy(&bytes);
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        warnings.push(ImportWarning {
+            source: path.to_path_buf(),
+            line: None,
+            key: None,
+            message: "file is not valid UTF-8; invalid bytes were replaced with U+FFFD".to_string(),
+        });
+    }
+    Ok(text.into_owned())
+}
+
 fn parse_station_index_file(
     path: &Path,
     warnings: &mut Vec<ImportWarning>,
 ) -> Result<Vec<BindingRef>, ImportError> {
-    let content = fs::read_to_string(path).map_err(|source| ImportError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let content = read_lossy(path, warnings)?;
 
     let mut refs = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
@@ -696,18 +796,38 @@ fn read_optional_toml_table(path: &Path) -> Result<toml::Table, ConfigError> {
     })
 }
 
-fn write_toml_table(path: &Path, table: &toml::Table) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let serialized = toml::to_string_pretty(table)?;
-    fs::write(path, serialized).map_err(|source| ConfigError::Io {
+/// Write `table` to `path` with the strictest of the `sources` file modes (masked to `0o666`)
+/// and, when `path` already exists, its current mode, so credentials are never widened.
+fn write_toml_table(
+    path: &Path,
+    table: &toml::Table,
+    sources: &[&Path],
+) -> Result<(), ConfigError> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let io_err = |source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
-    })
+    };
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let mut mode = 0o666;
+    for src in sources.iter().copied().chain(path.exists().then_some(path)) {
+        mode &= fs::metadata(src).map_err(io_err)?.permissions().mode();
+    }
+    let serialized = toml::to_string_pretty(table)?;
+    // The temp file is created 0600, so content is never readable wider than the final mode.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_err)?;
+    tmp.write_all(serialized.as_bytes()).map_err(io_err)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(io_err)?;
+    tmp.persist(path).map_err(|e| io_err(e.error))?;
+    Ok(())
 }
 
 /// Parse a SeisComP `.cfg` file (supporting `include` relative to its directory) into a TOML table.
@@ -799,10 +919,7 @@ fn parse_cfg_recursive(
     if !ctx.visited.insert(canonical) {
         return Ok(());
     }
-    let content = fs::read_to_string(path).map_err(|source| ImportError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let content = read_lossy(path, ctx.warnings)?;
     parse_cfg_content(&content, path, initial_ns, ctx)
 }
 

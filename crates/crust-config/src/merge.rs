@@ -30,7 +30,10 @@ impl CliOverride {
             return Err(ConfigError::InvalidCliOverride(raw.to_string()));
         }
 
-        let path: Vec<String> = raw_key.split('.').map(str::to_string).collect();
+        let path: Vec<String> = raw_key
+            .split('.')
+            .map(|seg| seg.trim().to_string())
+            .collect();
         if path.iter().any(|seg| seg.is_empty()) {
             return Err(ConfigError::InvalidCliOverride(raw.to_string()));
         }

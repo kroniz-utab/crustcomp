@@ -378,16 +378,29 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Canonicalize the longest existing ancestor of `path` and re-append the missing tail, so the
+/// result is identical before and after the directory is created.
+// shortcut: `..` inside the nonexistent tail is kept verbatim, upgrade if roots with `..` tails matter.
+pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(cur) {
+            return tail.iter().rev().fold(canonical, |acc, seg| acc.join(seg));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                cur = parent;
+            }
+            _ => return abs,
+        }
+    }
+}
+
 fn normalize_root_for_hash(root: &Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(root) {
-        return canonical;
-    }
-    let normalized: PathBuf = root.components().collect();
-    if normalized.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        normalized
-    }
+    canonicalize_lenient(root)
 }
 
 fn root_path_hash_hex(root: &Path) -> String {

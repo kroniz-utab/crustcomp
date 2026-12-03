@@ -644,3 +644,42 @@ fn import_seiscomp_preserves_seedlink_sources_and_arclink_routes_profiles() {
         1
     );
 }
+
+#[test]
+fn import_seiscomp_reimport_keeps_operator_edits_unless_forced() {
+    let temp = TempDir::new().expect("tempdir");
+    let sc = temp.path().join("seiscomp");
+    let crust_root = temp.path().join("crust");
+    write_file(&sc.join("etc/scautopick.cfg"), b"filter = BW\n");
+    let run = |extra: &[&str]| {
+        let out = Command::new(crustcomp_bin())
+            .args(["import", "seiscomp", sc.to_str().expect("utf8")])
+            .args(extra)
+            .args(["--root", crust_root.to_str().expect("utf8")])
+            .output()
+            .expect("run import seiscomp");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&[]);
+    let plugin = crust_root.join("etc/plugins/scautopick.toml");
+    fs::write(&plugin, "operator = true\n").expect("edit plugin override");
+
+    let stdout = run(&[]);
+    assert!(stdout.contains("not overwritten"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(&plugin).expect("read"),
+        "operator = true\n"
+    );
+
+    run(&["--force"]);
+    assert!(
+        fs::read_to_string(&plugin)
+            .expect("read")
+            .contains("filter")
+    );
+}

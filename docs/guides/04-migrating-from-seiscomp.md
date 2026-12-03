@@ -42,6 +42,8 @@ crustcomp --root /srv/crustcomp init
 
 Existing keys in `etc/global.toml` are preserved and merged when `import seiscomp` runs.
 
+Re-running `import seiscomp` never overwrites existing plugin overrides, binding profiles or station bindings (each is reported as a warning); pass `--force` to overwrite them.
+
 ---
 
 ## 4. Step 2: Run `crustcomp import seiscomp`
