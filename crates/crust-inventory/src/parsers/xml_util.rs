@@ -202,58 +202,116 @@ fn parse_hms(raw: &str) -> Option<(u32, u32, u32, &str)> {
     Some((hour, min, sec, frac))
 }
 
-/// Normalize SEED (`YYYY,DDD[,HH:MM:SS[.ffff]]`) or ISO-8601 timestamps, dropping open-epoch sentinels when `is_end_time` is `true`.
+/// Split an ISO-8601 time-of-day from its zone designator, returning the UTC offset in seconds.
+fn split_tz(time: &str) -> Option<(&str, i64)> {
+    if let Some(hms) = time.strip_suffix('Z') {
+        return Some((hms, 0));
+    }
+    let Some(pos) = time.rfind(['+', '-']) else {
+        return Some((time, 0));
+    };
+    let digits: String = time[pos + 1..].chars().filter(|c| *c != ':').collect();
+    if digits.len() < 2 || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh = digits[..2].parse::<i64>().ok()?;
+    let mm = digits
+        .get(2..)
+        .filter(|m| !m.is_empty())
+        .map_or(Some(0), |m| m.parse::<i64>().ok())?;
+    let sign = if time.as_bytes()[pos] == b'-' { -1 } else { 1 };
+    Some((&time[..pos], sign * (hh * 3600 + mm * 60)))
+}
+
+type Instant<'a> = (i32, u32, u32, u32, u32, u32, &'a str, i64);
+
+/// Parse `YYYY-MM-DD[(T| )hh:mm:ss[.f][Z|±hh[:mm]]]`; `None` when it is not a well-formed instant.
+fn parse_iso_instant(raw: &str) -> Option<Instant<'_>> {
+    let (date, time) = match raw.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (raw, None),
+    };
+    let mut segs = date.split('-');
+    let year = segs.next()?.parse::<i32>().ok()?;
+    let month = segs.next()?.parse::<u32>().ok()?;
+    let day = segs.next()?.parse::<u32>().ok()?;
+    let (hms, offset) = match time {
+        Some(t) => split_tz(t.trim())?,
+        None => ("", 0),
+    };
+    let (hour, min, sec, frac) = if hms.is_empty() {
+        (0, 0, 0, "")
+    } else {
+        parse_hms(hms)?
+    };
+    let valid = segs.next().is_none()
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && min < 60
+        && sec <= 60
+        && frac.bytes().all(|b| b.is_ascii_digit());
+    valid.then_some((year, month, day, hour, min, sec, frac, offset))
+}
+
+/// Howard Hinnant's days-from-civil algorithm (days since 1970-01-01).
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (i64::from(month) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Normalize SEED (`YYYY,DDD[,HH:MM:SS[.ffff]]`) or ISO-8601 timestamps to canonical UTC
+/// `YYYY-MM-DDTHH:MM:SS[.f]Z` (offsets applied, trailing fraction zeros trimmed, leap second kept),
+/// dropping open-epoch sentinels when `is_end_time` is `true`. Unparseable ISO input is kept as-is.
 pub(crate) fn normalize_seed_timestamp(raw: &str, is_end_time: bool) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    if let Some((year_str, rest)) = trimmed.split_once(',') {
-        let year = year_str.trim().parse::<i32>().ok()?;
-        let (doy_str, time_str) = match rest.split_once(',') {
-            Some((d, t)) => (d, Some(t)),
-            None => (rest, None),
-        };
-        let doy = doy_str.trim().parse::<u32>().ok()?;
-        let (month, day) = doy_to_month_day(year, doy)?;
-        let (hour, min, sec, frac) = match time_str {
-            Some(t) if !t.trim().is_empty() => parse_hms(t)?,
-            _ => (0, 0, 0, ""),
-        };
-        if is_end_time && is_seed_sentinel_ymd(year, month, day, hour, min, sec) {
-            return None;
-        }
-        let iso = if frac.is_empty() {
-            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
-        } else {
-            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{frac}Z")
-        };
-        return Some(iso);
-    }
-
-    if is_end_time {
-        let (date_part, time_part) = match trimmed.split_once(['T', ' ']) {
-            Some((d, t)) => (d, Some(t)),
-            None => (trimmed, None),
-        };
-        let mut date_segs = date_part.split('-');
-        if let (Some(y_s), Some(m_s), Some(d_s)) =
-            (date_segs.next(), date_segs.next(), date_segs.next())
-            && let (Ok(year), Ok(month), Ok(day)) =
-                (y_s.parse::<i32>(), m_s.parse::<u32>(), d_s.parse::<u32>())
-        {
-            let (hour, min, sec, _) = match time_part {
-                Some(t) => parse_hms(t).unwrap_or((0, 0, 0, "")),
-                None => (0, 0, 0, ""),
+    let (mut year, mut month, mut day, mut hour, mut min, mut sec, frac, offset) =
+        if let Some((year_str, rest)) = trimmed.split_once(',') {
+            let year = year_str.trim().parse::<i32>().ok()?;
+            let (doy_str, time_str) = match rest.split_once(',') {
+                Some((d, t)) => (d, Some(t)),
+                None => (rest, None),
             };
-            if is_seed_sentinel_ymd(year, month, day, hour, min, sec) {
-                return None;
+            let doy = doy_str.trim().parse::<u32>().ok()?;
+            let (month, day) = doy_to_month_day(year, doy)?;
+            let (hour, min, sec, frac) = match time_str {
+                Some(t) if !t.trim().is_empty() => parse_hms(t)?,
+                _ => (0, 0, 0, ""),
+            };
+            (year, month, day, hour, min, sec, frac, 0)
+        } else {
+            match parse_iso_instant(trimmed) {
+                Some(instant) => instant,
+                None => return Some(trimmed.to_string()),
             }
-        }
-    }
+        };
 
-    Some(trimmed.to_string())
+    if offset != 0 {
+        let leap = sec == 60;
+        let secs = days_from_civil(year, month, day) * 86_400
+            + i64::from(hour * 3_600 + min * 60 + sec.min(59))
+            - offset;
+        (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+        let sod = secs.rem_euclid(86_400) as u32;
+        (hour, min, sec) = (sod / 3_600, (sod % 3_600) / 60, sod % 60 + u32::from(leap));
+    }
+    if is_end_time && is_seed_sentinel_ymd(year, month, day, hour, min, sec) {
+        return None;
+    }
+    let frac = frac.trim_end_matches('0');
+    let dot = if frac.is_empty() { "" } else { "." };
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}{dot}{frac}Z"
+    ))
 }
 
 pub(crate) fn normalize_optional_time(raw: Option<String>, is_end_time: bool) -> Option<String> {
@@ -296,16 +354,8 @@ pub(crate) fn copy_attributes_to_tag(
     Ok(())
 }
 
-/// Format a `SystemTime` as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
-pub(crate) fn format_system_time_iso(time: SystemTime) -> Option<String> {
-    let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let days = (secs / 86_400) as i64;
-    let sod = secs % 86_400;
-    let hour = sod / 3_600;
-    let min = (sod % 3_600) / 60;
-    let sec = sod % 60;
-
-    // Howard Hinnant's civil-from-days algorithm relative to 1970-01-01.
+/// Howard Hinnant's civil-from-days algorithm relative to 1970-01-01.
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
@@ -316,7 +366,19 @@ pub(crate) fn format_system_time_iso(time: SystemTime) -> Option<String> {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
+    (year as i32, month as u32, day as u32)
+}
 
+/// Format a `SystemTime` as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub(crate) fn format_system_time_iso(time: SystemTime) -> Option<String> {
+    let secs = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+
+    let (year, month, day) = civil_from_days(days);
     Some(format!(
         "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z"
     ))
@@ -330,7 +392,7 @@ mod tests {
     fn seed_timestamp_normalization_and_sentinels() {
         assert_eq!(
             normalize_seed_timestamp("2020,060,12:30:45.2500", false).as_deref(),
-            Some("2020-02-29T12:30:45.2500Z")
+            Some("2020-02-29T12:30:45.25Z")
         );
         assert_eq!(
             normalize_seed_timestamp("2021,060", false).as_deref(),
@@ -347,7 +409,7 @@ mod tests {
         );
         assert_eq!(
             normalize_seed_timestamp("2038,019,03:14:07.0000", false).as_deref(),
-            Some("2038-01-19T03:14:07.0000Z")
+            Some("2038-01-19T03:14:07Z")
         );
         assert_eq!(
             derive_channel_source_id("IU", "ANMO", "00", "BHZ"),

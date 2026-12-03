@@ -117,3 +117,60 @@ fn tier1_sc3ml_sentinel_end_is_open() {
     let t1 = parse_inventory_bytes(None, xml.as_bytes()).unwrap();
     assert_eq!(t1.networks[0].stations[0].end, None);
 }
+
+/// Same instant spelled two ways in two files must not yield two station epochs.
+#[test]
+fn same_instant_spelled_differently_is_one_station_epoch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = CrustRoot::from_path(tmp.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let dir = root.inventory_dir();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("a.sc3ml"),
+        sc3ml("2010-01-01T00:00:00.0000Z", "", ""),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.xml"),
+        stationxml(
+            r#"startDate="2010-01-01T00:00:00Z""#,
+            r#"startDate="2010-01-01T00:00:00Z""#,
+        ),
+    )
+    .unwrap();
+    let rep = sync_inventory(&root).unwrap();
+    assert_eq!(
+        rep.stations, 1,
+        "one physical station epoch, got duplicates"
+    );
+}
+
+/// Epoch strings are canonical UTC `YYYY-MM-DDTHH:MM:SS[.f]Z` so equality and ordering are correct.
+#[test]
+fn epochs_are_canonical_utc_with_offsets_and_fractions_resolved() {
+    for (raw, want) in [
+        ("2010-01-01T00:00:00.0000Z", "2010-01-01T00:00:00Z"),
+        ("2010-01-01T00:00:00", "2010-01-01T00:00:00Z"),
+        ("2010-01-01", "2010-01-01T00:00:00Z"),
+        ("2010-01-01T00:00:00.120Z", "2010-01-01T00:00:00.12Z"),
+        ("2010-01-01T01:00:00+01:00", "2010-01-01T00:00:00Z"),
+        ("2009-12-31T19:00:00-05:00", "2010-01-01T00:00:00Z"),
+        ("2010-01-01T00:30:00.5+05:30", "2009-12-31T19:00:00.5Z"),
+        ("2016-12-31T23:59:60Z", "2016-12-31T23:59:60Z"),
+    ] {
+        let xml = stationxml(&format!(r#"startDate="{raw}""#), "");
+        let snap = parse_inventory_bytes(None, xml.as_bytes()).unwrap();
+        assert_eq!(
+            snap.networks[0].stations[0].start.as_deref(),
+            Some(want),
+            "input {raw}"
+        );
+    }
+    let b = seed(512, "2010,001,00:00:00.1200", "", "XX");
+    let snap = parse_inventory_bytes(Some(Path::new("x.dataless")), &b).unwrap();
+    assert_eq!(
+        snap.networks[0].stations[0].start.as_deref(),
+        Some("2010-01-01T00:00:00.12Z")
+    );
+}
