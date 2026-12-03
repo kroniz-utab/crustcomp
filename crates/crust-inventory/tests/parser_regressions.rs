@@ -174,3 +174,15 @@ fn epochs_are_canonical_utc_with_offsets_and_fractions_resolved() {
         Some("2010-01-01T00:00:00.12Z")
     );
 }
+
+/// Tier 1 `stage_gain` ("overall sensitivity") must include the sensor stage when the stream has no `<gain>`.
+#[test]
+fn sc3ml_tier1_gain_without_stream_gain_matches_tier2_overall_sensitivity() {
+    let xml = sc3ml("2010-01-01T00:00:00.0000Z", "", "");
+    let t1 = parse_inventory_bytes(None, xml.as_bytes()).unwrap();
+    let t2 = parse_response_inventory_bytes(None, xml.as_bytes()).unwrap();
+    let g1 = t1.networks[0].stations[0].channels[0].stage_gain;
+    let g2 = t2.networks[0].stations[0].channels[0].stage_gain;
+    assert_eq!(g2, 1500.0 * 400000.0, "Tier 2 control");
+    assert_eq!(g1, g2, "Tier 1 stage_gain is datalogger-only");
+}
