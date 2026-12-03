@@ -1,12 +1,13 @@
 use std::fs;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
@@ -30,20 +31,23 @@ pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct FrameConn<S> {
     stream: S,
+    /// Bytes of the frame currently being read (`[u32 len][u16 topic][u8 flags][payload]`).
+    /// Kept across read errors so a timeout in mid-frame can be resumed by retrying.
+    partial: Vec<u8>,
 }
 
 impl<S: Read + Write> FrameConn<S> {
     /// Wrap a connected stream in a [`FrameConn`].
     pub fn new(stream: S) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            partial: Vec::new(),
+        }
     }
 
     /// Perform symmetric versioned handshake exchange, failing fast on `proto_major` mismatch.
     pub fn exchange_handshake(&mut self, local: &Handshake) -> Result<Handshake, IpcError> {
-        local.write_to(&mut self.stream)?;
-        let peer = Handshake::read_from(&mut self.stream)?;
-        local.validate_peer(&peer)?;
-        Ok(peer)
+        exchange_handshake_over(&mut self.stream, local)
     }
 
     /// Write and flush a binary [`Frame`].
@@ -52,13 +56,74 @@ impl<S: Read + Write> FrameConn<S> {
     }
 
     /// Read the next binary [`Frame`].
+    ///
+    /// If the stream times out (`WouldBlock`/`TimedOut`) or fails mid-frame, the bytes read so
+    /// far are kept and the next call resumes the same frame.
     pub fn recv_frame(&mut self) -> Result<Frame, IpcError> {
-        Frame::read_from(&mut self.stream)
+        self.read_frame(false)?
+            .ok_or_else(|| IpcError::Io(ErrorKind::UnexpectedEof.into()))
     }
 
     /// Read the next binary [`Frame`], returning `Ok(None)` on clean EOF at a frame boundary.
+    ///
+    /// Resumable after timeouts like [`FrameConn::recv_frame`].
     pub fn try_recv_frame(&mut self) -> Result<Option<Frame>, IpcError> {
-        Frame::try_read_from(&mut self.stream)
+        self.read_frame(true)
+    }
+
+    fn read_frame(&mut self, eof_ok: bool) -> Result<Option<Frame>, IpcError> {
+        if !self.fill_partial(4, eof_ok)? {
+            return Ok(None);
+        }
+        let prefix = [
+            self.partial[0],
+            self.partial[1],
+            self.partial[2],
+            self.partial[3],
+        ];
+        let payload_len = Frame::payload_len_from_prefix(prefix).inspect_err(|_| {
+            self.partial.clear();
+        })?;
+        let total = 7 + payload_len;
+        self.fill_partial(total, false)?;
+        let mut payload = std::mem::take(&mut self.partial);
+        let topic_id = u16::from_be_bytes([payload[4], payload[5]]);
+        let flags = payload[6];
+        payload.drain(..7);
+        Ok(Some(Frame {
+            topic_id,
+            flags,
+            payload,
+        }))
+    }
+
+    /// Grow `self.partial` to exactly `target` bytes, never reading past it.
+    /// Returns `Ok(false)` only for EOF with nothing buffered when `eof_ok`.
+    fn fill_partial(&mut self, target: usize, eof_ok: bool) -> Result<bool, IpcError> {
+        while self.partial.len() < target {
+            let start = self.partial.len();
+            self.partial.resize(target, 0);
+            let res = self.stream.read(&mut self.partial[start..]);
+            let n = match &res {
+                Ok(n) => *n,
+                Err(_) => 0,
+            };
+            self.partial.truncate(start + n);
+            match res {
+                Ok(0) if start == 0 && eof_ok => return Ok(false),
+                Ok(0) => {
+                    return Err(IpcError::Io(std::io::Error::from(ErrorKind::UnexpectedEof)));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                // rustls reports a TCP close without close_notify as UnexpectedEof.
+                Err(err) if start == 0 && eof_ok && err.kind() == ErrorKind::UnexpectedEof => {
+                    return Ok(false);
+                }
+                Err(err) => return Err(IpcError::Io(err)),
+            }
+        }
+        Ok(true)
     }
 
     /// Serialize `value` as JSON and send it with `FLAG_JSON`.
@@ -102,6 +167,100 @@ fn validate_non_zero_timeout(timeout: Duration, transport: &str) -> Result<(), I
         )));
     }
     Ok(())
+}
+
+fn exchange_handshake_over<T: Read + Write>(
+    io: &mut T,
+    local: &Handshake,
+) -> Result<Handshake, IpcError> {
+    local.write_to(io)?;
+    let peer = Handshake::read_from(io)?;
+    local.validate_peer(&peer)?;
+    Ok(peer)
+}
+
+/// Sockets whose read/write timeouts can be re-armed between I/O calls.
+trait SocketTimeouts {
+    fn timeouts(&self) -> std::io::Result<(Option<Duration>, Option<Duration>)>;
+    fn set_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> std::io::Result<()>;
+}
+
+macro_rules! impl_socket_timeouts {
+    ($ty:ty) => {
+        impl SocketTimeouts for $ty {
+            fn timeouts(&self) -> std::io::Result<(Option<Duration>, Option<Duration>)> {
+                Ok((self.read_timeout()?, self.write_timeout()?))
+            }
+            fn set_timeouts(
+                &self,
+                read: Option<Duration>,
+                write: Option<Duration>,
+            ) -> std::io::Result<()> {
+                self.set_read_timeout(read)?;
+                self.set_write_timeout(write)
+            }
+        }
+    };
+}
+impl_socket_timeouts!(UnixStream);
+impl_socket_timeouts!(TcpStream);
+
+/// I/O adapter that, before every read/write, re-arms the socket timeouts to the time left until
+/// `deadline`. Per-call socket timeouts alone let a peer that trickles one byte per interval
+/// hold a handshake open indefinitely.
+struct DeadlineIo<'a, S> {
+    inner: &'a mut S,
+    deadline: Instant,
+}
+
+impl<S: SocketTimeouts> DeadlineIo<'_, S> {
+    fn arm(&self) -> std::io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC handshake deadline exceeded",
+            ));
+        }
+        self.inner.set_timeouts(Some(left), Some(left))
+    }
+}
+
+impl<S: SocketTimeouts + Read> Read for DeadlineIo<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<S: SocketTimeouts + Write> Write for DeadlineIo<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.arm()?;
+        self.inner.flush()
+    }
+}
+
+/// Run `f` over `stream` with every I/O call bounded by the overall `deadline`, then put the
+/// socket's previous read/write timeouts back (on success).
+fn with_deadline<S, R>(
+    stream: &mut S,
+    deadline: Instant,
+    f: impl FnOnce(&mut DeadlineIo<'_, S>) -> Result<R, IpcError>,
+) -> Result<R, IpcError>
+where
+    S: SocketTimeouts,
+{
+    let (read, write) = stream.timeouts()?;
+    let out = f(&mut DeadlineIo {
+        inner: stream,
+        deadline,
+    })?;
+    stream.set_timeouts(read, write)?;
+    Ok(out)
 }
 
 fn configure_uds_timeouts(stream: &UnixStream, timeout: Duration) -> Result<(), IpcError> {
@@ -165,7 +324,11 @@ fn verify_uds_peer_cred(stream: &UnixStream) -> Result<(), IpcError> {
 }
 
 /// Bind a non-blocking Unix Domain Socket listener, tightening the parent directory
-/// to `0o700`, removing any stale socket file, and setting the socket mode to `0o600`.
+/// to `0o700`, removing a *stale* socket file, and setting the socket mode to `0o600`.
+///
+/// Fails with `AlreadyExists` if `path` exists and is not a socket (it is left untouched), and
+/// with `AddrInUse` if a live listener still answers on it. Only a socket that refuses
+/// connections (left behind by a killed process) is unlinked.
 pub fn bind_uds_listener(path: &Path) -> Result<UnixListener, IpcError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -173,72 +336,210 @@ pub fn bind_uds_listener(path: &Path) -> Result<UnixListener, IpcError> {
         fs::create_dir_all(parent)?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(IpcError::Io(err)),
-    }
+    reclaim_stale_socket_path(path)?;
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
 
+/// `UnixStream::connect` that gives up at `deadline`. std's connect blocks forever in
+/// `connect(2)` when the listener's accept queue is full; here the socket is non-blocking
+/// and `EAGAIN` (queue full) / `EINPROGRESS` are retried until the deadline.
+fn connect_uds_until(path: &Path, deadline: Instant) -> std::io::Result<UnixStream> {
+    use std::io::{Error, ErrorKind};
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: an all-zero `sockaddr_un` is a valid value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "socket path is too long or contains NUL",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = *src as libc::c_char;
+    }
+    let timed_out = || Error::new(ErrorKind::TimedOut, "UDS connect timed out");
+    // SAFETY: plain syscall; the fd is wrapped (and closed on drop) right below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly created socket owned by nothing else.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    loop {
+        // SAFETY: `addr` is a valid, NUL-terminated `sockaddr_un` and `fd` is open.
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (&raw const addr).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = Error::last_os_error();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EINPROGRESS) => {
+                // Not produced by Linux AF_UNIX, kept for portability: wait for writability.
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                    // SAFETY: `pfd` is a valid single-element array.
+                    let n = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+                    if n > 0 {
+                        break;
+                    }
+                    if n == 0 || Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        return Err(if n == 0 {
+                            timed_out()
+                        } else {
+                            Error::last_os_error()
+                        });
+                    }
+                }
+                if let Some(e) = stream.take_error()? {
+                    return Err(e);
+                }
+                break;
+            }
+            Some(libc::EAGAIN) => {
+                // Unix sockets report a full accept queue as EAGAIN with nothing to poll on.
+                if remaining.is_zero() {
+                    return Err(timed_out());
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            _ => return Err(err),
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+fn reclaim_stale_socket_path(path: &Path) -> Result<(), IpcError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(IpcError::Io(err)),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(IpcError::Io(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{} exists and is not a socket", path.display()),
+        )));
+    }
+    // Bounded probe: a live listener with a full accept queue must not hang us.
+    match connect_uds_until(path, Instant::now() + Duration::from_millis(500)) {
+        Err(err) if err.kind() == ErrorKind::ConnectionRefused => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(IpcError::Io(err)),
+        },
+        _ => Err(IpcError::Io(std::io::Error::new(
+            ErrorKind::AddrInUse,
+            format!("{} is in use by a live listener", path.display()),
+        ))),
+    }
+}
+
 /// Connect to a Unix Domain Socket and complete the versioned IPC handshake
-/// using [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] for pre-handshake I/O.
+/// using [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] for pre-handshake I/O only; the returned
+/// connection has no read/write timeout. Use [`connect_uds_with_timeout`] for a bounded one.
 pub fn connect_uds(
     path: &Path,
     local: &Handshake,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
-    connect_uds_with_timeout(path, local, DEFAULT_UDS_HANDSHAKE_TIMEOUT)
+    let (conn, peer) = connect_uds_with_timeout(path, local, DEFAULT_UDS_HANDSHAKE_TIMEOUT)?;
+    // The default only guards the handshake; a long-lived connection may idle indefinitely.
+    conn.stream.set_read_timeout(None)?;
+    conn.stream.set_write_timeout(None)?;
+    Ok((conn, peer))
 }
 
 /// Connect to a Unix Domain Socket with explicit read and write timeouts
-/// configured before exchanging the versioned IPC handshake.
+/// configured before exchanging the versioned IPC handshake. The timeout stays on the
+/// returned stream, so it also bounds later reads and writes.
 pub fn connect_uds_with_timeout(
     path: &Path,
     local: &Handshake,
     timeout: Duration,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
-    let stream = UnixStream::connect(path)?;
+    validate_non_zero_timeout(timeout, "UDS")?;
+    let deadline = Instant::now() + timeout;
+    let mut stream = connect_uds_until(path, deadline)?;
     configure_uds_timeouts(&stream, timeout)?;
-    let mut conn = FrameConn::new(stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let peer = with_deadline(&mut stream, deadline, |io| {
+        exchange_handshake_over(io, local)
+    })?;
+    Ok((FrameConn::new(stream), peer))
 }
 
 /// Accept a Unix Domain Socket connection, verify `SO_PEERCRED`, and complete the
 /// versioned IPC handshake, configuring [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] when
-/// read/write timeouts are unset.
+/// read/write timeouts are unset. Timeouts set here are removed again after the handshake;
+/// timeouts the caller had already set remain on the stream.
 pub fn accept_uds(
-    stream: UnixStream,
+    mut stream: UnixStream,
     local: &Handshake,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
     verify_uds_peer_cred(&stream)?;
     stream.set_nonblocking(false)?;
-    if stream.read_timeout()?.is_none() {
+    let read_defaulted = stream.read_timeout()?.is_none();
+    let write_defaulted = stream.write_timeout()?.is_none();
+    if read_defaulted {
         stream.set_read_timeout(Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT))?;
     }
-    if stream.write_timeout()?.is_none() {
+    if write_defaulted {
         stream.set_write_timeout(Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT))?;
     }
-    let mut conn = FrameConn::new(stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let deadline = Instant::now()
+        + stream
+            .read_timeout()?
+            .unwrap_or(DEFAULT_UDS_HANDSHAKE_TIMEOUT);
+    let peer = with_deadline(&mut stream, deadline, |io| {
+        exchange_handshake_over(io, local)
+    })?;
+    // Defaults we set only guard the handshake; timeouts the caller set stay as I/O timeouts.
+    if read_defaulted {
+        stream.set_read_timeout(None)?;
+    }
+    if write_defaulted {
+        stream.set_write_timeout(None)?;
+    }
+    Ok((FrameConn::new(stream), peer))
 }
 
 /// Accept a Unix Domain Socket connection, verify `SO_PEERCRED`, and configure
 /// explicit read and write timeouts before exchanging the versioned IPC handshake.
 pub fn accept_uds_with_timeout(
-    stream: UnixStream,
+    mut stream: UnixStream,
     local: &Handshake,
     timeout: Duration,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
     verify_uds_peer_cred(&stream)?;
     configure_uds_timeouts(&stream, timeout)?;
-    let mut conn = FrameConn::new(stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let deadline = Instant::now() + timeout;
+    let peer = with_deadline(&mut stream, deadline, |io| {
+        exchange_handshake_over(io, local)
+    })?;
+    Ok((FrameConn::new(stream), peer))
 }
 
 fn parse_certs_pem(cert_pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, IpcError> {
@@ -385,8 +686,25 @@ fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, 
     Err(IpcError::Io(last_err))
 }
 
+/// Drive the TLS handshake and the IPC handshake together under one overall `deadline`.
+fn tls_handshake_with_deadline<C, D>(
+    tcp: &mut TcpStream,
+    deadline: Instant,
+    conn: &mut C,
+    local: &Handshake,
+) -> Result<Handshake, IpcError>
+where
+    C: std::ops::DerefMut + std::ops::Deref<Target = rustls::ConnectionCommon<D>>,
+    D: rustls::SideData,
+{
+    with_deadline(tcp, deadline, |io| {
+        exchange_handshake_over(&mut rustls::Stream::new(conn, io), local)
+    })
+}
+
 fn accept_tls_inner(
-    tcp: TcpStream,
+    mut tcp: TcpStream,
+    deadline: Instant,
     config: Arc<ServerConfig>,
     local: &Handshake,
 ) -> Result<
@@ -396,12 +714,10 @@ fn accept_tls_inner(
     ),
     IpcError,
 > {
-    let server_conn = ServerConnection::new(config)
+    let mut server_conn = ServerConnection::new(config)
         .map_err(|err| IpcError::TlsConfig(format!("TLS server handshake init failed: {err}")))?;
-    let tls_stream = StreamOwned::new(server_conn, tcp);
-    let mut conn = FrameConn::new(tls_stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let peer = tls_handshake_with_deadline(&mut tcp, deadline, &mut server_conn, local)?;
+    Ok((FrameConn::new(StreamOwned::new(server_conn, tcp)), peer))
 }
 
 /// Connect to a remote TLS IPC endpoint and complete the versioned handshake over [`FrameConn`]
@@ -442,17 +758,16 @@ pub fn connect_tls_with_timeout(
     ),
     IpcError,
 > {
-    let tcp = connect_tcp_with_timeout(addr, timeout)?;
+    let deadline = Instant::now() + timeout;
+    let mut tcp = connect_tcp_with_timeout(addr, timeout)?;
     configure_tcp_timeouts(&tcp, timeout)?;
     let sni = ServerName::try_from(server_name.to_string()).map_err(|err| {
         IpcError::TlsConfig(format!("invalid TLS server name '{server_name}': {err}"))
     })?;
-    let client_conn = ClientConnection::new(config, sni)
+    let mut client_conn = ClientConnection::new(config, sni)
         .map_err(|err| IpcError::TlsConfig(format!("TLS client handshake init failed: {err}")))?;
-    let tls_stream = StreamOwned::new(client_conn, tcp);
-    let mut conn = FrameConn::new(tls_stream);
-    let peer = conn.exchange_handshake(local)?;
-    Ok((conn, peer))
+    let peer = tls_handshake_with_deadline(&mut tcp, deadline, &mut client_conn, local)?;
+    Ok((FrameConn::new(StreamOwned::new(client_conn, tcp)), peer))
 }
 
 /// Accept a remote TLS TCP connection and complete the versioned handshake over [`FrameConn`],
@@ -475,7 +790,8 @@ pub fn accept_tls(
     if tcp.write_timeout()?.is_none() {
         tcp.set_write_timeout(Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT))?;
     }
-    accept_tls_inner(tcp, config, local)
+    let deadline = Instant::now() + tcp.read_timeout()?.unwrap_or(DEFAULT_TLS_HANDSHAKE_TIMEOUT);
+    accept_tls_inner(tcp, deadline, config, local)
 }
 
 /// Accept a remote TLS TCP connection with explicit read and write timeouts
@@ -493,7 +809,7 @@ pub fn accept_tls_with_timeout(
     IpcError,
 > {
     configure_tcp_timeouts(&tcp, timeout)?;
-    accept_tls_inner(tcp, config, local)
+    accept_tls_inner(tcp, Instant::now() + timeout, config, local)
 }
 
 #[cfg(test)]
@@ -521,5 +837,27 @@ mod tests {
 
         assert_eq!(reader.try_recv_frame().expect("first frame"), Some(frame));
         assert_eq!(reader.try_recv_frame().expect("clean eof"), None);
+    }
+
+    #[test]
+    fn connect_uds_until_retries_full_accept_queue_until_a_slot_frees() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("q.sock");
+        let listener = bind_uds_listener(&sock).expect("bind");
+        // Fill the queue with std blocking connects until one would block.
+        let mut pending = Vec::new();
+        while let Ok(s) = connect_uds_until(&sock, Instant::now() + Duration::from_millis(50)) {
+            pending.push(s);
+            assert!(pending.len() < 100_000, "queue never filled");
+        }
+        let accepter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            listener.accept().expect("free one slot");
+            listener
+        });
+        let stream = connect_uds_until(&sock, Instant::now() + Duration::from_secs(20))
+            .expect("connect must succeed once a slot frees");
+        drop(stream);
+        let _listener = accepter.join().expect("accepter");
     }
 }
