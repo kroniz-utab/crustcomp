@@ -405,9 +405,15 @@ fn parse_b050(payload: &[u8], path: &Path) -> Result<Station, InventoryError> {
     // Update flag (1 byte)
     cursor += 1;
     let network = if payload.len() >= cursor + 2 {
-        slice_str(payload, cursor..cursor + 2, "050.network", path)?
+        let net = slice_str(payload, cursor..cursor + 2, "050.network", path)?
             .trim()
-            .to_string()
+            .to_string();
+        // Blank 050.network maps to "XX" in both tiers (valid FDSN sourceIDs, same key).
+        if net.is_empty() {
+            "XX".to_string()
+        } else {
+            net
+        }
     } else {
         "XX".to_string()
     };
@@ -1006,7 +1012,7 @@ fn parse_resp_b050(
         let net = slice_str(payload, cursor..cursor + 2, "050.network", path)?
             .trim()
             .to_string();
-        // Tier 2 normalizes blank 050.network to "XX" for valid FDSN sourceIDs; Tier 1 parse_b050 keeps "" for inventory.rkyv compatibility.
+        // Blank 050.network maps to "XX" in both tiers (valid FDSN sourceIDs, same key).
         if net.is_empty() {
             "XX".to_string()
         } else {

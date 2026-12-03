@@ -186,3 +186,13 @@ fn sc3ml_tier1_gain_without_stream_gain_matches_tier2_overall_sensitivity() {
     assert_eq!(g2, 1500.0 * 400000.0, "Tier 2 control");
     assert_eq!(g1, g2, "Tier 1 stage_gain is datalogger-only");
 }
+
+/// Tier 1 and Tier 2 must agree on a blank SEED network code (`XX`).
+#[test]
+fn seed_blank_network_code_is_same_in_both_tiers() {
+    let b = seed(512, "2020,001,00:00:00", "", "  ");
+    let p = Some(Path::new("x.dataless"));
+    let t1 = parse_inventory_bytes(p, &b).unwrap();
+    let t2 = parse_response_inventory_bytes(p, &b).unwrap();
+    assert_eq!(t1.networks[0].code, t2.networks[0].code);
+}
