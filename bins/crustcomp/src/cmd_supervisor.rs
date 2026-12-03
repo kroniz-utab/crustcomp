@@ -45,6 +45,8 @@ const DAEMON_STOP_PER_PLUGIN_MARGIN: Duration = Duration::from_secs(1);
 const CLIENT_REQUEST_BUDGET: Duration = Duration::from_millis(250);
 /// Write timeout for the response to a CLI client.
 const CLIENT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most clients one `accept_pending_clients` call serves, so a connection flood cannot starve `tick_plugins`.
+const MAX_CLIENTS_PER_ACCEPT: usize = 8;
 const LOG_TAIL_CHUNK_BYTES: usize = 64 * 1024;
 
 static DAEMON_SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
@@ -1700,7 +1702,7 @@ impl Supervisor {
     }
 
     fn accept_pending_clients(&mut self) {
-        loop {
+        for _ in 0..MAX_CLIENTS_PER_ACCEPT {
             let accept_res = match self.listener.as_ref() {
                 Some(listener) => listener.accept(),
                 None => return,
@@ -3043,5 +3045,46 @@ mod tests {
             elapsed < Duration::from_millis(2500),
             "trickling client held the accept loop for {elapsed:?}"
         );
+    }
+
+    /// True once the supervisor has accepted and dropped this idle client's connection.
+    fn dropped_by_supervisor(stream: &mut std::os::unix::net::UnixStream) -> bool {
+        stream.set_nonblocking(true).expect("nonblocking");
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return false,
+                Err(_) => return true,
+            }
+        }
+    }
+
+    #[test]
+    fn accept_call_serves_a_bounded_number_of_clients_then_returns_to_the_tick() {
+        let (_tmp, mut sup, sock_path) = bound_supervisor();
+        let mut idle: Vec<std::os::unix::net::UnixStream> = (0..50)
+            .map(|_| std::os::unix::net::UnixStream::connect(&sock_path).expect("idle connect"))
+            .collect();
+
+        sup.accept_pending_clients();
+        let served = idle
+            .iter_mut()
+            .filter_map(|s| dropped_by_supervisor(s).then_some(()))
+            .count();
+        assert!(
+            (1..=8).contains(&served),
+            "one accept call must serve at most 8 clients before returning to the tick, served {served}"
+        );
+
+        for _ in 0..20 {
+            sup.accept_pending_clients();
+        }
+        let drained = idle
+            .iter_mut()
+            .filter_map(|s| dropped_by_supervisor(s).then_some(()))
+            .count();
+        assert_eq!(drained, 50, "all pending clients drain over later calls");
     }
 }
