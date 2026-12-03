@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use crust_config::{CrustRoot, StationId, write_file_atomic};
 use crust_ipc::{
-    FLAG_ERROR, FLAG_JSON, Frame, Handshake, IpcError, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
-    accept_uds, connect_uds,
+    FLAG_ERROR, FLAG_JSON, Frame, FrameConn, Handshake, IpcError, TOPIC_CONTROL_REQ,
+    TOPIC_CONTROL_RESP, accept_uds, connect_uds,
 };
 use crust_marketplace::{
     InstalledPluginRecord, InstalledRegistry, load_installed_registry, validate_identifier,
@@ -41,12 +41,81 @@ const MAX_STOP_GRACE_TIMEOUT_SECS: u64 = 3600;
 const DAEMON_STOP_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_STOP_MIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_STOP_PER_PLUGIN_MARGIN: Duration = Duration::from_secs(1);
+/// Total wall-clock budget for one CLI client's handshake plus request read; slower clients are dropped.
+const CLIENT_REQUEST_BUDGET: Duration = Duration::from_millis(250);
+/// Write timeout for the response to a CLI client.
+const CLIENT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOG_TAIL_CHUNK_BYTES: usize = 64 * 1024;
 
 static DAEMON_SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_daemon_signal(_sig: libc::c_int) {
     DAEMON_SIGNAL_STOP.store(true, Ordering::Relaxed);
+}
+
+/// `UnixStream` whose reads and writes share one absolute deadline (re-arming the socket timeout to
+/// the time left before each call) and fail early once `DAEMON_SIGNAL_STOP` is set.
+struct DeadlineStream {
+    stream: std::os::unix::net::UnixStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || DAEMON_SIGNAL_STOP.load(Ordering::Relaxed) {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Reject peers owned by another uid (same check `crust_ipc::accept_uds` performs, which cannot
+/// take a deadline-wrapped stream).
+fn verify_peer_is_same_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<()> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: libc::uid_t::MAX,
+        gid: libc::gid_t::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` is an open Unix socket and `cred`/`len` describe a valid `ucred` buffer.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `geteuid()` has no failure mode.
+    if (len as usize) < std::mem::size_of::<libc::ucred>() || cred.uid != unsafe { libc::geteuid() }
+    {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 fn install_daemon_signal_handlers() -> Result<(), String> {
@@ -1639,8 +1708,6 @@ impl Supervisor {
             match accept_res {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     self.handle_client(stream);
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
@@ -1651,12 +1718,29 @@ impl Supervisor {
     }
 
     fn handle_client(&mut self, stream: std::os::unix::net::UnixStream) {
-        let (mut conn, _peer) = match accept_uds(stream, &Handshake::new("crustcompd")) {
-            Ok(pair) => pair,
-            Err(_) => return,
-        };
-        let (topic, _flags, req): (u16, u8, DaemonRequest) = match conn.recv_json() {
+        if verify_peer_is_same_uid(&stream).is_err() {
+            return;
+        }
+        let mut conn = FrameConn::new(DeadlineStream {
+            stream,
+            deadline: Instant::now() + CLIENT_REQUEST_BUDGET,
+        });
+        if conn
+            .exchange_handshake(&Handshake::new("crustcompd"))
+            .is_err()
+        {
+            return;
+        }
+        let request = conn.recv_json();
+        // The request is read; answering it (e.g. StartPlugins) is not bounded by the read budget.
+        let mut conn = FrameConn::new(conn.into_inner().stream);
+        let _ = conn
+            .get_ref()
+            .set_write_timeout(Some(CLIENT_RESPONSE_TIMEOUT));
+        let (topic, _flags, req): (u16, u8, DaemonRequest) = match request {
             Ok(parsed) => parsed,
+            // Timed out, truncated or reset: nobody is waiting for an error response.
+            Err(IpcError::Io(_)) => return,
             Err(err) => {
                 let resp = DaemonResponse {
                     ok: false,
@@ -2868,5 +2952,58 @@ mod tests {
             err5.contains("not installed"),
             "expected stale socket to fall through to topo_sort_plugins, got: {err5}"
         );
+    }
+
+    fn bound_supervisor() -> (tempfile::TempDir, Supervisor, PathBuf) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        sup.bind_socket().expect("bind_socket");
+        (tmp, sup, daemon_sock_path(&root))
+    }
+
+    #[test]
+    fn idle_clients_do_not_stall_accept_loop_or_delay_a_real_request() {
+        let (_tmp, mut sup, sock_path) = bound_supervisor();
+        let idle: Vec<std::os::unix::net::UnixStream> = (0..5)
+            .map(|_| std::os::unix::net::UnixStream::connect(&sock_path).expect("idle connect"))
+            .collect();
+
+        let client_sock = sock_path.clone();
+        let client = thread::spawn(move || {
+            let started = Instant::now();
+            let resp = try_send_daemon_request_with_timeout(
+                &client_sock,
+                &DaemonRequest::Status,
+                Duration::from_secs(8),
+            );
+            (resp, started.elapsed())
+        });
+        // Let the Status client queue up behind the idle connections.
+        thread::sleep(Duration::from_millis(100));
+
+        let first_call = Instant::now();
+        sup.accept_pending_clients();
+        let first_call = first_call.elapsed();
+        while !client.is_finished() {
+            sup.accept_pending_clients();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (resp, elapsed) = client.join().expect("client thread");
+
+        let resp = resp
+            .map_err(DaemonRpcError::into_string)
+            .expect("status response");
+        assert!(resp.ok, "status request must succeed");
+        // Old behaviour: 5 idle clients x 2 s read timeout = 10 s before Status is served.
+        assert!(
+            elapsed < Duration::from_millis(4500),
+            "status delayed by idle clients: {elapsed:?}"
+        );
+        assert!(
+            first_call < Duration::from_millis(4500),
+            "accept_pending_clients stalled on idle clients: {first_call:?}"
+        );
+        drop(idle);
     }
 }
