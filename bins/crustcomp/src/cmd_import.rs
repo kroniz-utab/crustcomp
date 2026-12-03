@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use crust_config::CrustRoot;
-use crust_config::import::import_seiscomp;
+use crust_config::import::import_seiscomp_with_force;
 
 #[derive(Debug, Subcommand)]
 pub enum ImportCommands {
@@ -11,13 +11,20 @@ pub enum ImportCommands {
         /// Path to legacy $SEISCOMP_ROOT directory
         #[arg(value_name = "SEISCOMP_ROOT")]
         seiscomp_root: PathBuf,
+        /// Overwrite existing plugin overrides, binding profiles and station bindings
+        #[arg(long)]
+        force: bool,
     },
 }
 
 pub fn run(root: &CrustRoot, command: ImportCommands) -> Result<(), String> {
     match command {
-        ImportCommands::Seiscomp { seiscomp_root } => {
-            let report = import_seiscomp(&seiscomp_root, root).map_err(|e| e.to_string())?;
+        ImportCommands::Seiscomp {
+            seiscomp_root,
+            force,
+        } => {
+            let report = import_seiscomp_with_force(&seiscomp_root, root, force)
+                .map_err(|e| e.to_string())?;
 
             println!(
                 "Imported SeisComP from {} into {}:",

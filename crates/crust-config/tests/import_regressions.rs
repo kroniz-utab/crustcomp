@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crust_config::import::import_seiscomp;
+use crust_config::import::{import_seiscomp, import_seiscomp_with_force};
 use crust_config::*;
 use tempfile::TempDir;
 
@@ -16,13 +16,50 @@ fn import_does_not_widen_permissions_of_credential_cfg() {
     let sc = TempDir::new().unwrap();
     let cr = TempDir::new().unwrap();
     let cfg = sc.path().join("etc/scmaster.cfg");
-    write(&cfg, "queue.production.processors.messages.dbstore.db = mysql://sysop:s3cret@localhost/seiscomp\n");
+    write(
+        &cfg,
+        "queue.production.processors.messages.dbstore.db = mysql://sysop:s3cret@localhost/seiscomp\n",
+    );
     fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
     let root = CrustRoot::from_path(cr.path()).unwrap();
     import_seiscomp(sc.path(), &root).unwrap();
     let out = root.plugin_override_path("scmaster");
     let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode & 0o077, 0, "source was 0600 but imported {} is {mode:o}", out.display());
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "source was 0600 but imported {} is {mode:o}",
+        out.display()
+    );
+}
+
+/// Re-running the importer must not destroy operator edits (docs tell operators to hand-edit
+/// station bindings after import).
+#[test]
+fn reimport_preserves_operator_edits_to_station_binding() {
+    let sc = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    write(
+        &sc.path().join("etc/key/station_GE_APE"),
+        "scautopick:default\n",
+    );
+    write(
+        &sc.path().join("etc/key/scautopick/profile_default"),
+        "detecLocid = 00\n",
+    );
+    let root = CrustRoot::from_path(cr.path()).unwrap();
+    import_seiscomp(sc.path(), &root).unwrap();
+    let sta = StationId::parse("GE.APE").unwrap();
+    let path = root.station_binding_path(&sta);
+    let mut s = fs::read_to_string(&path).unwrap();
+    s.push_str("\n[plugins.scautopick]\nmanual_tweak = 1\n");
+    fs::write(&path, &s).unwrap();
+    import_seiscomp(sc.path(), &root).unwrap();
+    let after = fs::read_to_string(&path).unwrap();
+    assert!(
+        after.contains("manual_tweak"),
+        "operator edit lost on re-import:\n{after}"
+    );
 }
 
 /// Re-import must succeed when the SeisComP inventory files are read-only (0444).
@@ -61,9 +98,15 @@ fn import_into_same_dir_does_not_truncate_source_inventory() {
     let inv = sc.path().join("etc/inventory/net.xml");
     write(&inv, "<seiscomp><Inventory/></seiscomp>");
     let root = CrustRoot::from_path(sc.path()).unwrap();
-    assert!(import_seiscomp(sc.path(), &root).is_err(), "same-root import must be refused");
+    assert!(
+        import_seiscomp(sc.path(), &root).is_err(),
+        "same-root import must be refused"
+    );
     let after = fs::read_to_string(&inv).unwrap();
-    assert_eq!(after, "<seiscomp><Inventory/></seiscomp>", "source inventory destroyed");
+    assert_eq!(
+        after, "<seiscomp><Inventory/></seiscomp>",
+        "source inventory destroyed"
+    );
 }
 
 /// Same, when `$CRUSTCOMP_ROOT/etc/inventory` is a symlink to the SeisComP inventory dir.
@@ -74,16 +117,26 @@ fn import_through_symlinked_inventory_does_not_truncate_source() {
     let inv = sc.path().join("etc/inventory/net.xml");
     write(&inv, "<seiscomp><Inventory/></seiscomp>");
     fs::create_dir_all(cr.path().join("etc")).unwrap();
-    std::os::unix::fs::symlink(sc.path().join("etc/inventory"), cr.path().join("etc/inventory")).unwrap();
+    std::os::unix::fs::symlink(
+        sc.path().join("etc/inventory"),
+        cr.path().join("etc/inventory"),
+    )
+    .unwrap();
     let root = CrustRoot::from_path(cr.path()).unwrap();
     let report = import_seiscomp(sc.path(), &root).unwrap();
     assert!(
-        report.warnings.iter().any(|w| w.message.contains("same file")),
+        report
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("same file")),
         "expected a skip warning: {:?}",
         report.warnings
     );
     let after = fs::read_to_string(&inv).unwrap();
-    assert_eq!(after, "<seiscomp><Inventory/></seiscomp>", "source inventory destroyed");
+    assert_eq!(
+        after, "<seiscomp><Inventory/></seiscomp>",
+        "source inventory destroyed"
+    );
 }
 
 /// A CrustComP root nested inside the SeisComP root (or vice versa) is refused up front.
@@ -94,7 +147,10 @@ fn import_refuses_root_nested_in_seiscomp_root() {
     write(&sc.path().join("etc/global.cfg"), "agencyID = GFZ\n");
     let root = CrustRoot::from_path(sc.path().join("crust")).unwrap();
     assert!(import_seiscomp(sc.path(), &root).is_err());
-    assert!(!sc.path().join("crust").exists(), "SeisComP tree was mutated");
+    assert!(
+        !sc.path().join("crust").exists(),
+        "SeisComP tree was mutated"
+    );
 }
 
 /// Merging into an existing stricter `global.toml` must not widen it to the source's mode.
@@ -109,6 +165,66 @@ fn import_keeps_stricter_mode_of_existing_global_toml() {
     write(&global, "[x]\ny = 1\n");
     fs::set_permissions(&global, fs::Permissions::from_mode(0o600)).unwrap();
     import_seiscomp(sc.path(), &root).unwrap();
-    assert_eq!(fs::metadata(&global).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&global).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+/// Skipping an existing destination is reported, and `force` restores the overwrite.
+#[test]
+fn reimport_warns_on_skipped_overrides_and_force_overwrites() {
+    let sc = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    write(&sc.path().join("etc/scautopick.cfg"), "a = 1\n");
+    write(
+        &sc.path().join("etc/key/station_GE_APE"),
+        "scautopick:default\n",
+    );
+    write(
+        &sc.path().join("etc/key/scautopick/profile_default"),
+        "detecLocid = 00\n",
+    );
+    let root = CrustRoot::from_path(cr.path()).unwrap();
+    import_seiscomp(sc.path(), &root).unwrap();
+    let plugin = root.plugin_override_path("scautopick");
+    let profile = root.profile_path("scautopick_default");
+    let sta = root.station_binding_path(&StationId::parse("GE.APE").unwrap());
+    for p in [&plugin, &profile, &sta] {
+        fs::write(p, "operator = true\n").unwrap();
+    }
+
+    let report = import_seiscomp(sc.path(), &root).unwrap();
+    assert_eq!(
+        report
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("not overwritten"))
+            .count(),
+        3
+    );
+    assert!(
+        report.plugin_configs.is_empty()
+            && report.profiles.is_empty()
+            && report.stations.is_empty()
+    );
+    for p in [&plugin, &profile, &sta] {
+        assert_eq!(fs::read_to_string(p).unwrap(), "operator = true\n");
+    }
+
+    let report = import_seiscomp_with_force(sc.path(), &root, true).unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .all(|w| !w.message.contains("not overwritten"))
+    );
+    for p in [&plugin, &profile, &sta] {
+        assert!(
+            !fs::read_to_string(p).unwrap().contains("operator"),
+            "{} not overwritten",
+            p.display()
+        );
+    }
 }
 

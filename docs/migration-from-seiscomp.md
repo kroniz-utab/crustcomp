@@ -32,7 +32,7 @@ Point `crustcomp import seiscomp` at your existing `$SEISCOMP_ROOT` directory:
 crustcomp import seiscomp /opt/seiscomp
 ```
 
-What the importer reads and writes (never mutating `/opt/seiscomp`):
+What the importer reads and writes (never mutating `/opt/seiscomp`). Re-running it never overwrites existing plugin overrides, binding profiles or station bindings (each is reported as a warning); pass `--force` to overwrite them:
 
 - **Global config:** Parses `etc/global.cfg` and deep-merges it into `$CRUSTCOMP_ROOT/etc/global.toml` (preserving existing keys not overwritten by `global.cfg`).
 - **SeisComP module configs:** Parses every non-symlink `etc/<module>.cfg` into `$CRUSTCOMP_ROOT/etc/plugins/<module>.toml`.

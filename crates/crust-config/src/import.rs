@@ -114,9 +114,22 @@ pub enum ImportError {
 
 /// Import a legacy SeisComP v7 tree (`etc/global.cfg`, `etc/<module>.cfg`, `etc/key/`, `etc/inventory/`)
 /// into a CrustComP `$CRUSTCOMP_ROOT` directory without mutating `seiscomp_root`.
+///
+/// Existing plugin overrides, binding profiles and station bindings are left untouched (with a
+/// warning); use [`import_seiscomp_with_force`] to overwrite them.
 pub fn import_seiscomp(
     seiscomp_root: &Path,
     crust_root: &CrustRoot,
+) -> Result<ImportReport, ImportError> {
+    import_seiscomp_with_force(seiscomp_root, crust_root, false)
+}
+
+/// Like [`import_seiscomp`], but `force` overwrites existing plugin overrides, profiles and
+/// station bindings instead of skipping them.
+pub fn import_seiscomp_with_force(
+    seiscomp_root: &Path,
+    crust_root: &CrustRoot,
+    force: bool,
 ) -> Result<ImportReport, ImportError> {
     if !seiscomp_root.is_dir() {
         return Err(ImportError::MissingSourceRoot(seiscomp_root.to_path_buf()));
@@ -140,11 +153,11 @@ pub fn import_seiscomp(
 
     let sc_etc = canonical_root.join("etc");
     if check_non_symlink_dir(&sc_etc, &mut report.warnings)? {
-        import_etc_configs(&sc_etc, &canonical_root, crust_root, &mut report)?;
+        import_etc_configs(&sc_etc, &canonical_root, crust_root, force, &mut report)?;
 
         let sc_key = sc_etc.join("key");
         if check_non_symlink_dir(&sc_key, &mut report.warnings)? {
-            import_key_bindings(&sc_key, &canonical_root, crust_root, &mut report)?;
+            import_key_bindings(&sc_key, &canonical_root, crust_root, force, &mut report)?;
         }
 
         let sc_inventory = sc_etc.join("inventory");
@@ -181,10 +194,30 @@ fn check_non_symlink_dir(
     }
 }
 
+/// `true` (after recording a warning) when `dest` exists and must be kept because `force` is off.
+fn keep_existing(
+    dest: &Path,
+    source: &Path,
+    force: bool,
+    warnings: &mut Vec<ImportWarning>,
+) -> bool {
+    if force || !dest.exists() {
+        return false;
+    }
+    warnings.push(ImportWarning {
+        source: source.to_path_buf(),
+        line: None,
+        key: None,
+        message: format!("{} exists, not overwritten; use --force", dest.display()),
+    });
+    true
+}
+
 fn import_etc_configs(
     sc_etc: &Path,
     canonical_root: &Path,
     crust_root: &CrustRoot,
+    force: bool,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let mut cfg_files = Vec::new();
@@ -234,6 +267,9 @@ fn import_etc_configs(
         } else {
             validate_segment("plugin", stem)?;
             let plugin_path = crust_root.plugin_override_path(stem);
+            if keep_existing(&plugin_path, &cfg_path, force, &mut report.warnings) {
+                continue;
+            }
             write_toml_table(&plugin_path, &parsed, &[&cfg_path])?;
             report.plugin_configs.push(stem.to_string());
         }
@@ -246,6 +282,7 @@ fn import_key_bindings(
     sc_key: &Path,
     canonical_root: &Path,
     crust_root: &CrustRoot,
+    force: bool,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let mut station_index_files = Vec::new();
@@ -350,8 +387,12 @@ fn import_key_bindings(
                 let parsed =
                     parse_cfg_file_with_root(&path, Some(canonical_root), &mut report.warnings)?;
                 let wrapped = wrap_binding_table(module_name, parsed, &path, &mut report.warnings);
-                write_toml_table(&crust_root.profile_path(&crust_profile), &wrapped, &[&path])?;
+                let profile_path = crust_root.profile_path(&crust_profile);
                 known_profiles.insert(crust_profile.clone());
+                if keep_existing(&profile_path, &path, force, &mut report.warnings) {
+                    continue;
+                }
+                write_toml_table(&profile_path, &wrapped, &[&path])?;
                 report.profiles.push(crust_profile);
             } else if let Some(sta_key) = file_name.strip_prefix("station_") {
                 if parse_station_stem(sta_key).is_ok() {
@@ -479,11 +520,11 @@ fn import_key_bindings(
             );
         }
 
-        write_toml_table(
-            &crust_root.station_binding_path(&station_id),
-            &station_table,
-            &station_sources,
-        )?;
+        let station_path = crust_root.station_binding_path(&station_id);
+        if keep_existing(&station_path, &index_path, force, &mut report.warnings) {
+            continue;
+        }
+        write_toml_table(&station_path, &station_table, &station_sources)?;
         report.stations.push(station_id);
     }
 
@@ -606,8 +647,8 @@ fn copy_inventory_dir(
             path: dst.clone(),
             source,
         };
-        let tmp = tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(dst_root))
-            .map_err(io_err)?;
+        let tmp =
+            tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(dst_root)).map_err(io_err)?;
         fs::copy(&path, tmp.path()).map_err(io_err)?;
         tmp.persist(&dst).map_err(|e| io_err(e.error))?;
         report.inventory_files.push(rel.to_path_buf());
