@@ -267,3 +267,29 @@ fn ascii_only_xml_declaring_latin1_still_parses() {
     let xml = stationxml("", "").replace("UTF-8", "ISO-8859-1");
     assert!(parse_inventory_bytes(None, xml.as_bytes()).is_ok());
 }
+
+/// `<Latitude>`/`<Longitude>` are required by the StationXML schema; missing ones must not become (0, 0).
+#[test]
+fn stationxml_station_without_coordinates_is_rejected() {
+    let xml = r#"<?xml version="1.0"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.1"><Source>t</Source>
+ <Network code="XX"><Station code="STA"><Site><Name>S</Name></Site>
+ <Channel code="BHZ" locationCode=""><SampleRate>20</SampleRate></Channel></Station></Network></FDSNStationXML>"#;
+    let errs = [
+        parse_inventory_bytes(None, xml.as_bytes())
+            .unwrap_err()
+            .to_string(),
+        parse_response_inventory_bytes(None, xml.as_bytes())
+            .unwrap_err()
+            .to_string(),
+    ];
+    for err in errs {
+        assert!(err.contains("XX.STA"), "{err}");
+        assert!(err.contains("Latitude"), "{err}");
+    }
+    let only_lat = xml.replace("<Site>", "<Latitude>1</Latitude><Site>");
+    let err = parse_inventory_bytes(None, only_lat.as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Longitude") && err.contains("XX.STA"), "{err}");
+}
