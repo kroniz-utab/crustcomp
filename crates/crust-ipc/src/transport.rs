@@ -724,7 +724,8 @@ fn accept_tls_inner(
 }
 
 /// Connect to a remote TLS IPC endpoint and complete the versioned handshake over [`FrameConn`]
-/// using [`DEFAULT_TLS_HANDSHAKE_TIMEOUT`].
+/// using [`DEFAULT_TLS_HANDSHAKE_TIMEOUT`] for pre-handshake I/O only; the returned connection
+/// has no read/write timeout. Use [`connect_tls_with_timeout`] for a bounded one.
 pub fn connect_tls(
     addr: &str,
     server_name: &str,
@@ -737,17 +738,22 @@ pub fn connect_tls(
     ),
     IpcError,
 > {
-    connect_tls_with_timeout(
+    let (conn, peer) = connect_tls_with_timeout(
         addr,
         server_name,
         config,
         local,
         DEFAULT_TLS_HANDSHAKE_TIMEOUT,
-    )
+    )?;
+    // The default only guards the handshake; a long-lived connection may idle indefinitely.
+    conn.stream.sock.set_read_timeout(None)?;
+    conn.stream.sock.set_write_timeout(None)?;
+    Ok((conn, peer))
 }
 
 /// Connect to a remote TLS IPC endpoint with explicit TCP connect, read, and write
-/// timeouts configured before TLS and IPC handshake exchange.
+/// timeouts configured before TLS and IPC handshake exchange. The timeout stays on the
+/// returned stream, so it also bounds later reads and writes.
 pub fn connect_tls_with_timeout(
     addr: &str,
     server_name: &str,

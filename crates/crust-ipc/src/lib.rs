@@ -677,7 +677,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         drop(frozen_client);
 
-        // Step 3: normal connect_tls sets DEFAULT_TLS_HANDSHAKE_TIMEOUT.
+        // Step 3: default connect_tls only guards the handshake: no timeout afterwards.
         let (conn, _) = connect_tls(
             &addr,
             "localhost",
@@ -685,13 +685,10 @@ mod tests {
             &Handshake::new("tls-client"),
         )
         .expect("connect 3");
-        assert_eq!(
-            conn.get_ref().sock.read_timeout().expect("read_timeout"),
-            Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
-        );
+        assert_eq!(conn.get_ref().sock.read_timeout().expect("read_timeout"), None);
         assert_eq!(
             conn.get_ref().sock.write_timeout().expect("write_timeout"),
-            Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+            None
         );
 
         // Zero timeout is rejected cleanly.
