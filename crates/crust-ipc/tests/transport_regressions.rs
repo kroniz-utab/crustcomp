@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use crust_ipc::{
-    FLAG_JSON, FLAG_NONE, Frame, FrameConn, Handshake, IpcError, TOPIC_EVENT, accept_tls,
-    accept_tls_with_timeout, accept_uds_with_timeout, bind_uds_listener, connect_tls_with_timeout,
-    connect_uds_with_timeout, tls_client_config_from_ca_pem, tls_server_config_from_pem,
+    DEFAULT_UDS_HANDSHAKE_TIMEOUT, FLAG_JSON, FLAG_NONE, Frame, FrameConn, Handshake, IpcError,
+    TOPIC_EVENT, accept_tls, accept_tls_with_timeout, accept_uds, accept_uds_with_timeout,
+    bind_uds_listener, connect_tls_with_timeout, connect_uds, connect_uds_with_timeout,
+    tls_client_config_from_ca_pem, tls_server_config_from_pem,
 };
 
 /// Upper bound for anything that should complete "immediately" even on a loaded host.
@@ -569,4 +570,152 @@ fn connect_tls_with_timeout_bounds_whole_handshake_against_trickling_server() {
     stop.store(true, Ordering::Relaxed);
     let _ = proxy_thread.join();
     let _ = server.join();
+}
+
+// ---------------------------------------------------------------------------------------------
+// I5: handshake-only timeouts must not leak into steady-state I/O; explicit caller timeouts do.
+// ---------------------------------------------------------------------------------------------
+
+fn serve_handshake_then(
+    listener: std::os::unix::net::UnixListener,
+    then: impl FnOnce(FrameConn<UnixStream>) + Send + 'static,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let stream = accept_one(&listener);
+        let (conn, _) =
+            accept_uds_with_timeout(stream, &Handshake::new("srv"), Duration::from_secs(30))
+                .unwrap();
+        conn.get_ref().set_read_timeout(None).unwrap();
+        conn.get_ref().set_write_timeout(None).unwrap();
+        then(conn);
+    })
+}
+
+#[test]
+fn connect_uds_leaves_no_timeout_on_the_stream_after_handshake() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("s.sock");
+    let server = serve_handshake_then(bind_uds_listener(&sock).unwrap(), |conn| {
+        drop(conn);
+    });
+    let (conn, _) = connect_uds(&sock, &Handshake::new("sub")).unwrap();
+    assert_eq!(conn.get_ref().read_timeout().unwrap(), None);
+    assert_eq!(conn.get_ref().write_timeout().unwrap(), None);
+    server.join().unwrap();
+}
+
+/// A long-lived subscriber idles for longer than the 2 s default handshake timeout.
+#[test]
+fn connect_uds_subscriber_survives_idle_longer_than_handshake_timeout() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("s.sock");
+    let server = serve_handshake_then(bind_uds_listener(&sock).unwrap(), |mut conn| {
+        thread::sleep(DEFAULT_UDS_HANDSHAKE_TIMEOUT + Duration::from_millis(700));
+        conn.send_frame(&Frame {
+            topic_id: TOPIC_EVENT,
+            flags: FLAG_NONE,
+            payload: b"late".to_vec(),
+        })
+        .unwrap();
+    });
+    let (mut conn, _) = connect_uds(&sock, &Handshake::new("sub")).unwrap();
+    let frame = conn
+        .recv_frame()
+        .expect("idle subscriber must still receive");
+    assert_eq!(frame.payload, b"late");
+    server.join().unwrap();
+}
+
+/// `send_control_request_with_timeout` relies on this: the explicit timeout also bounds the
+/// response read, so a silent server cannot block the caller forever.
+#[test]
+fn connect_uds_with_timeout_keeps_timeout_as_steady_state_read_bound() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("s.sock");
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = serve_handshake_then(bind_uds_listener(&sock).unwrap(), move |conn| {
+        let _ = release_rx.recv_timeout(GENEROUS); // silent: never sends a frame
+        drop(conn);
+    });
+    let (mut conn, _) =
+        connect_uds_with_timeout(&sock, &Handshake::new("probe"), HANDSHAKE_TIMEOUT).unwrap();
+    let start = Instant::now();
+    let err = conn.recv_frame().expect_err("silent server must time out");
+    let took = start.elapsed();
+    assert!(is_timeout(&err), "expected a timeout error, got {err:?}");
+    assert!(
+        took >= Duration::from_millis(200),
+        "returned too early: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(10),
+        "timeout did not bound the read: {took:?}"
+    );
+    assert_eq!(
+        conn.get_ref().read_timeout().unwrap(),
+        Some(HANDSHAKE_TIMEOUT)
+    );
+    release_tx.send(()).unwrap();
+    server.join().unwrap();
+}
+
+fn uds_pair_with_client_handshake() -> (UnixStream, thread::JoinHandle<()>) {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("s.sock");
+    let listener = bind_uds_listener(&sock).unwrap();
+    let client = thread::spawn(move || {
+        let _keep = dir;
+        let (conn, _) =
+            connect_uds_with_timeout(&sock, &Handshake::new("cli"), Duration::from_secs(30))
+                .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        drop(conn);
+    });
+    (accept_one(&listener), client)
+}
+
+#[test]
+fn accept_uds_removes_the_default_timeouts_it_set_itself() {
+    let (stream, client) = uds_pair_with_client_handshake();
+    let (conn, _) = accept_uds(stream, &Handshake::new("srv")).unwrap();
+    assert_eq!(conn.get_ref().read_timeout().unwrap(), None);
+    assert_eq!(conn.get_ref().write_timeout().unwrap(), None);
+    client.join().unwrap();
+}
+
+#[test]
+fn accept_uds_keeps_timeouts_the_caller_set_before_accepting() {
+    let (stream, client) = uds_pair_with_client_handshake();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(7)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(9)))
+        .unwrap();
+    let (conn, _) = accept_uds(stream, &Handshake::new("srv")).unwrap();
+    assert_eq!(
+        conn.get_ref().read_timeout().unwrap(),
+        Some(Duration::from_secs(7))
+    );
+    assert_eq!(
+        conn.get_ref().write_timeout().unwrap(),
+        Some(Duration::from_secs(9))
+    );
+    client.join().unwrap();
+}
+
+#[test]
+fn accept_uds_with_timeout_keeps_its_timeout_as_steady_state() {
+    let (stream, client) = uds_pair_with_client_handshake();
+    let (conn, _) =
+        accept_uds_with_timeout(stream, &Handshake::new("srv"), Duration::from_secs(11)).unwrap();
+    assert_eq!(
+        conn.get_ref().read_timeout().unwrap(),
+        Some(Duration::from_secs(11))
+    );
+    assert_eq!(
+        conn.get_ref().write_timeout().unwrap(),
+        Some(Duration::from_secs(11))
+    );
+    client.join().unwrap();
 }

@@ -354,16 +354,13 @@ mod tests {
                 "expected timeout Io error on server side, got {err:?}"
             );
 
-            // 3. Verify default connect_uds / accept_uds configure non-None timeouts on stream.
+            // 3. Default connect_uds / accept_uds only guard the handshake: no timeout afterwards.
             let (stream3, _) = listener.accept().expect("accept 3");
             let (conn3, _) = accept_uds(stream3, &Handshake::new("server")).expect("accept 3");
-            assert_eq!(
-                conn3.get_ref().read_timeout().expect("read_timeout"),
-                Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT)
-            );
+            assert_eq!(conn3.get_ref().read_timeout().expect("read_timeout"), None);
             assert_eq!(
                 conn3.get_ref().write_timeout().expect("write_timeout"),
-                Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT)
+                None
             );
         });
 
@@ -395,14 +392,8 @@ mod tests {
 
         // Normal connection for step 3.
         let (conn, _) = connect_uds(&sock_path, &Handshake::new("client")).expect("connect 3");
-        assert_eq!(
-            conn.get_ref().read_timeout().expect("read_timeout"),
-            Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT)
-        );
-        assert_eq!(
-            conn.get_ref().write_timeout().expect("write_timeout"),
-            Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT)
-        );
+        assert_eq!(conn.get_ref().read_timeout().expect("read_timeout"), None);
+        assert_eq!(conn.get_ref().write_timeout().expect("write_timeout"), None);
 
         server.join().expect("server join");
     }

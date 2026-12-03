@@ -460,16 +460,22 @@ fn reclaim_stale_socket_path(path: &Path) -> Result<(), IpcError> {
 }
 
 /// Connect to a Unix Domain Socket and complete the versioned IPC handshake
-/// using [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] for pre-handshake I/O.
+/// using [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] for pre-handshake I/O only; the returned
+/// connection has no read/write timeout. Use [`connect_uds_with_timeout`] for a bounded one.
 pub fn connect_uds(
     path: &Path,
     local: &Handshake,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
-    connect_uds_with_timeout(path, local, DEFAULT_UDS_HANDSHAKE_TIMEOUT)
+    let (conn, peer) = connect_uds_with_timeout(path, local, DEFAULT_UDS_HANDSHAKE_TIMEOUT)?;
+    // The default only guards the handshake; a long-lived connection may idle indefinitely.
+    conn.stream.set_read_timeout(None)?;
+    conn.stream.set_write_timeout(None)?;
+    Ok((conn, peer))
 }
 
 /// Connect to a Unix Domain Socket with explicit read and write timeouts
-/// configured before exchanging the versioned IPC handshake.
+/// configured before exchanging the versioned IPC handshake. The timeout stays on the
+/// returned stream, so it also bounds later reads and writes.
 pub fn connect_uds_with_timeout(
     path: &Path,
     local: &Handshake,
@@ -487,17 +493,20 @@ pub fn connect_uds_with_timeout(
 
 /// Accept a Unix Domain Socket connection, verify `SO_PEERCRED`, and complete the
 /// versioned IPC handshake, configuring [`DEFAULT_UDS_HANDSHAKE_TIMEOUT`] when
-/// read/write timeouts are unset.
+/// read/write timeouts are unset. Timeouts set here are removed again after the handshake;
+/// timeouts the caller had already set remain on the stream.
 pub fn accept_uds(
     mut stream: UnixStream,
     local: &Handshake,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
     verify_uds_peer_cred(&stream)?;
     stream.set_nonblocking(false)?;
-    if stream.read_timeout()?.is_none() {
+    let read_defaulted = stream.read_timeout()?.is_none();
+    let write_defaulted = stream.write_timeout()?.is_none();
+    if read_defaulted {
         stream.set_read_timeout(Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT))?;
     }
-    if stream.write_timeout()?.is_none() {
+    if write_defaulted {
         stream.set_write_timeout(Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT))?;
     }
     let deadline = Instant::now()
@@ -507,6 +516,13 @@ pub fn accept_uds(
     let peer = with_deadline(&mut stream, deadline, |io| {
         exchange_handshake_over(io, local)
     })?;
+    // Defaults we set only guard the handshake; timeouts the caller set stay as I/O timeouts.
+    if read_defaulted {
+        stream.set_read_timeout(None)?;
+    }
+    if write_defaulted {
+        stream.set_write_timeout(None)?;
+    }
     Ok((FrameConn::new(stream), peer))
 }
 
