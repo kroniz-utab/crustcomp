@@ -8,9 +8,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use tempfile::TempDir;
+
 use crust_ipc::{
     FLAG_JSON, FLAG_NONE, Frame, FrameConn, Handshake, IpcError, TOPIC_EVENT, accept_tls,
-    connect_tls_with_timeout, tls_client_config_from_ca_pem, tls_server_config_from_pem,
+    bind_uds_listener, connect_tls_with_timeout, tls_client_config_from_ca_pem,
+    tls_server_config_from_pem,
 };
 
 /// Upper bound for anything that should complete "immediately" even on a loaded host.
@@ -229,4 +232,67 @@ fn tls_peer_dropping_mid_frame_is_still_an_error() {
         matches!(&res, Err(IpcError::Io(e)) if e.kind() == ErrorKind::UnexpectedEof),
         "truncated frame must stay an UnexpectedEof error, got {res:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// I4: bind_uds_listener must not unlink a live socket or a non-socket file.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn bind_refuses_to_steal_a_live_listener_socket() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("live.sock");
+    let live = bind_uds_listener(&sock).unwrap();
+    let err = bind_uds_listener(&sock).expect_err("second bind on a live socket must fail");
+    assert!(
+        matches!(&err, IpcError::Io(e) if e.kind() == ErrorKind::AddrInUse),
+        "expected AddrInUse, got {err:?}"
+    );
+    // The original listener is still the one reachable at the path.
+    let _client = UnixStream::connect(&sock).expect("live listener must stay reachable");
+    assert!(live.accept().is_ok());
+}
+
+#[test]
+fn bind_refuses_to_delete_a_regular_file() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("precious.db");
+    std::fs::write(&file, b"data").unwrap();
+    let err = bind_uds_listener(&file).expect_err("regular file must not be replaced");
+    assert!(
+        matches!(&err, IpcError::Io(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::InvalidInput)),
+        "unexpected error {err:?}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"data");
+}
+
+#[test]
+fn bind_refuses_to_replace_a_symlink() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, b"data").unwrap();
+    let link = dir.path().join("link.sock");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    bind_uds_listener(&link).expect_err("symlink must not be replaced");
+    assert_eq!(std::fs::read(&target).unwrap(), b"data");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// A SIGKILLed process leaves its socket file behind with nobody listening; dropping a std
+/// `UnixListener` (which never unlinks) leaves exactly the same filesystem state.
+#[test]
+fn bind_reclaims_a_stale_socket_left_by_a_killed_process() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    assert!(sock.exists(), "dead listener must leave its socket file");
+
+    let listener = bind_uds_listener(&sock).expect("stale socket must be reclaimed");
+    let _client = UnixStream::connect(&sock).unwrap();
+    assert!(listener.accept().is_ok());
 }
