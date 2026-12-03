@@ -3087,4 +3087,42 @@ mod tests {
             .count();
         assert_eq!(drained, 50, "all pending clients drain over later calls");
     }
+
+    #[test]
+    fn cli_round_trips_still_work_through_the_accept_loop() {
+        let (_tmp, mut sup, sock_path) = bound_supervisor();
+        let call = |req: DaemonRequest| {
+            let path = sock_path.clone();
+            thread::spawn(move || {
+                try_send_daemon_request_with_timeout(&path, &req, Duration::from_secs(8))
+                    .map_err(DaemonRpcError::into_string)
+            })
+        };
+        let serve = |sup: &mut Supervisor, client: thread::JoinHandle<_>| {
+            while !client.is_finished() {
+                sup.accept_pending_clients();
+                thread::sleep(Duration::from_millis(10));
+            }
+            client.join().expect("client thread")
+        };
+
+        let ping = serve(&mut sup, call(DaemonRequest::Ping)).expect("ping");
+        assert!(ping.ok && ping.message.as_deref() == Some("pong"));
+
+        let status = serve(&mut sup, call(DaemonRequest::Status)).expect("status");
+        assert!(status.ok && status.status.is_some());
+
+        assert!(!sup.stopping);
+        let stop = serve(
+            &mut sup,
+            call(DaemonRequest::StopPlugins {
+                plugins: Vec::new(),
+            }),
+        )
+        .expect("stop");
+        assert!(
+            stop.ok && sup.stopping,
+            "empty StopPlugins stops the supervisor"
+        );
+    }
 }
