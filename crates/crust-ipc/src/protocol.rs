@@ -196,6 +196,8 @@ impl Frame {
                 Ok(0) => return Ok(None),
                 Ok(_) => break,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                // rustls reports a TCP close without close_notify as UnexpectedEof.
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(err) => return Err(IpcError::Io(err)),
             }
         }

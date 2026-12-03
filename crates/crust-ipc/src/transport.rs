@@ -118,6 +118,10 @@ impl<S: Read + Write> FrameConn<S> {
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                // rustls reports a TCP close without close_notify as UnexpectedEof.
+                Err(err) if start == 0 && eof_ok && err.kind() == ErrorKind::UnexpectedEof => {
+                    return Ok(false);
+                }
                 Err(err) => return Err(IpcError::Io(err)),
             }
         }

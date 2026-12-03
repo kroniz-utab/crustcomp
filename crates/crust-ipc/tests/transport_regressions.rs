@@ -173,6 +173,60 @@ fn tls_try_recv_frame_resumes_after_timeout_inside_payload() {
     assert_eq!(got.expect("frame must decode after resume"), Some(frame));
 }
 
-// Keep imports used by later sections.
-#[allow(dead_code)]
-const _: u8 = FLAG_NONE;
+// ---------------------------------------------------------------------------------------------
+// I7: over TLS a peer that drops without close_notify at a frame boundary is a clean EOF.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn tls_peer_dropping_at_frame_boundary_is_clean_eof() {
+    let t = tls_pair();
+    let server = thread::spawn(move || {
+        let (tcp, _) = t.listener.accept().unwrap();
+        let (mut conn, _) = accept_tls(tcp, t.server_cfg, &Handshake::new("srv")).unwrap();
+        conn.send_frame(&Frame {
+            topic_id: TOPIC_EVENT,
+            flags: FLAG_NONE,
+            payload: b"bye".to_vec(),
+        })
+        .unwrap();
+        // Dropped without close_notify.
+    });
+    let (mut conn, _) = connect_tls_with_timeout(
+        &t.addr,
+        "localhost",
+        t.client_cfg,
+        &Handshake::new("cli"),
+        GENEROUS,
+    )
+    .unwrap();
+    assert!(conn.try_recv_frame().unwrap().is_some());
+    server.join().unwrap();
+    let res = conn.try_recv_frame();
+    assert!(matches!(res, Ok(None)), "expected Ok(None), got {res:?}");
+}
+
+#[test]
+fn tls_peer_dropping_mid_frame_is_still_an_error() {
+    let t = tls_pair();
+    let server = thread::spawn(move || {
+        let (tcp, _) = t.listener.accept().unwrap();
+        let (mut conn, _) = accept_tls(tcp, t.server_cfg, &Handshake::new("srv")).unwrap();
+        // Two bytes of a length prefix, then drop.
+        conn.get_mut().write_all(&[0, 0]).unwrap();
+        conn.get_mut().flush().unwrap();
+    });
+    let (mut conn, _) = connect_tls_with_timeout(
+        &t.addr,
+        "localhost",
+        t.client_cfg,
+        &Handshake::new("cli"),
+        GENEROUS,
+    )
+    .unwrap();
+    server.join().unwrap();
+    let res = conn.try_recv_frame();
+    assert!(
+        matches!(&res, Err(IpcError::Io(e)) if e.kind() == ErrorKind::UnexpectedEof),
+        "truncated frame must stay an UnexpectedEof error, got {res:?}"
+    );
+}
