@@ -6,14 +6,14 @@ use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
 use crust_ipc::{
     FLAG_JSON, FLAG_NONE, Frame, FrameConn, Handshake, IpcError, TOPIC_EVENT, accept_tls,
-    bind_uds_listener, connect_tls_with_timeout, tls_client_config_from_ca_pem,
-    tls_server_config_from_pem,
+    bind_uds_listener, connect_tls_with_timeout, connect_uds_with_timeout,
+    tls_client_config_from_ca_pem, tls_server_config_from_pem,
 };
 
 /// Upper bound for anything that should complete "immediately" even on a loaded host.
@@ -295,4 +295,94 @@ fn bind_reclaims_a_stale_socket_left_by_a_killed_process() {
     let listener = bind_uds_listener(&sock).expect("stale socket must be reclaimed");
     let _client = UnixStream::connect(&sock).unwrap();
     assert!(listener.accept().is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------
+// I6: connect timeouts must also bound connect(2) when the listener's accept queue is full.
+// ---------------------------------------------------------------------------------------------
+
+/// Pending connections that fill a never-accepting listener's backlog; fds closed on drop.
+struct FullBacklog(Vec<libc::c_int>);
+
+impl Drop for FullBacklog {
+    fn drop(&mut self) {
+        for fd in &self.0 {
+            // SAFETY: each fd was returned by `socket(2)` below and is closed exactly once.
+            unsafe { libc::close(*fd) };
+        }
+    }
+}
+
+fn fill_accept_queue(sock: &std::path::Path) -> FullBacklog {
+    use std::os::unix::ffi::OsStrExt;
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as _;
+    for (i, b) in sock.as_os_str().as_bytes().iter().enumerate() {
+        addr.sun_path[i] = *b as _;
+    }
+    let mut guard = FullBacklog(Vec::new());
+    loop {
+        // SAFETY: plain syscalls on a fresh fd and a zero-initialised, NUL-terminated sockaddr_un.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+        assert!(fd >= 0);
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (&raw const addr).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as _,
+            )
+        };
+        if rc != 0 {
+            unsafe { libc::close(fd) };
+            return guard; // EAGAIN: queue full
+        }
+        guard.0.push(fd);
+        assert!(guard.0.len() < 100_000, "accept queue never filled");
+    }
+}
+
+#[test]
+fn connect_uds_with_timeout_is_bounded_when_accept_queue_is_full() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("hung.sock");
+    let _listener = bind_uds_listener(&sock).unwrap(); // never accepts
+    let _backlog = fill_accept_queue(&sock);
+
+    let (tx, rx) = mpsc::channel();
+    let path = sock.clone();
+    thread::spawn(move || {
+        let start = Instant::now();
+        let res =
+            connect_uds_with_timeout(&path, &Handshake::new("probe"), Duration::from_millis(300));
+        let _ = tx.send((res.map(|_| ()), start.elapsed()));
+    });
+    let (res, took) = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("connect_uds_with_timeout(300ms) blocked on a full accept queue");
+    assert!(
+        matches!(&res, Err(IpcError::Io(e)) if e.kind() == ErrorKind::TimedOut),
+        "expected TimedOut, got {res:?}"
+    );
+    assert!(took < Duration::from_secs(10), "took {took:?}");
+}
+
+#[test]
+fn bind_reports_addr_in_use_for_live_listener_with_full_accept_queue() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("hung.sock");
+    let _listener = bind_uds_listener(&sock).unwrap();
+    let _backlog = fill_accept_queue(&sock);
+
+    let (tx, rx) = mpsc::channel();
+    let path = sock.clone();
+    thread::spawn(move || {
+        let _ = tx.send(bind_uds_listener(&path).map(|_| ()));
+    });
+    let res = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("bind_uds_listener blocked probing a listener with a full accept queue");
+    assert!(
+        matches!(&res, Err(IpcError::Io(e)) if e.kind() == ErrorKind::AddrInUse),
+        "expected AddrInUse, got {res:?}"
+    );
 }

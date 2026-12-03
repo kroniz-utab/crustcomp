@@ -1,12 +1,13 @@
 use std::fs;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
@@ -251,6 +252,96 @@ pub fn bind_uds_listener(path: &Path) -> Result<UnixListener, IpcError> {
     Ok(listener)
 }
 
+/// `UnixStream::connect` that gives up at `deadline`. std's connect blocks forever in
+/// `connect(2)` when the listener's accept queue is full; here the socket is non-blocking
+/// and `EAGAIN` (queue full) / `EINPROGRESS` are retried until the deadline.
+fn connect_uds_until(path: &Path, deadline: Instant) -> std::io::Result<UnixStream> {
+    use std::io::{Error, ErrorKind};
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: an all-zero `sockaddr_un` is a valid value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "socket path is too long or contains NUL",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = *src as libc::c_char;
+    }
+    let timed_out = || Error::new(ErrorKind::TimedOut, "UDS connect timed out");
+    // SAFETY: plain syscall; the fd is wrapped (and closed on drop) right below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly created socket owned by nothing else.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    loop {
+        // SAFETY: `addr` is a valid, NUL-terminated `sockaddr_un` and `fd` is open.
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (&raw const addr).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = Error::last_os_error();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EINPROGRESS) => {
+                // Not produced by Linux AF_UNIX, kept for portability: wait for writability.
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                    // SAFETY: `pfd` is a valid single-element array.
+                    let n = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+                    if n > 0 {
+                        break;
+                    }
+                    if n == 0 || Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        return Err(if n == 0 {
+                            timed_out()
+                        } else {
+                            Error::last_os_error()
+                        });
+                    }
+                }
+                if let Some(e) = stream.take_error()? {
+                    return Err(e);
+                }
+                break;
+            }
+            Some(libc::EAGAIN) => {
+                // Unix sockets report a full accept queue as EAGAIN with nothing to poll on.
+                if remaining.is_zero() {
+                    return Err(timed_out());
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            _ => return Err(err),
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 fn reclaim_stale_socket_path(path: &Path) -> Result<(), IpcError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -263,7 +354,8 @@ fn reclaim_stale_socket_path(path: &Path) -> Result<(), IpcError> {
             format!("{} exists and is not a socket", path.display()),
         )));
     }
-    match UnixStream::connect(path) {
+    // Bounded probe: a live listener with a full accept queue must not hang us.
+    match connect_uds_until(path, Instant::now() + Duration::from_millis(500)) {
         Err(err) if err.kind() == ErrorKind::ConnectionRefused => match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -292,7 +384,8 @@ pub fn connect_uds_with_timeout(
     local: &Handshake,
     timeout: Duration,
 ) -> Result<(FrameConn<UnixStream>, Handshake), IpcError> {
-    let stream = UnixStream::connect(path)?;
+    validate_non_zero_timeout(timeout, "UDS")?;
+    let stream = connect_uds_until(path, Instant::now() + timeout)?;
     configure_uds_timeouts(&stream, timeout)?;
     let mut conn = FrameConn::new(stream);
     let peer = conn.exchange_handshake(local)?;
@@ -613,5 +706,27 @@ mod tests {
 
         assert_eq!(reader.try_recv_frame().expect("first frame"), Some(frame));
         assert_eq!(reader.try_recv_frame().expect("clean eof"), None);
+    }
+
+    #[test]
+    fn connect_uds_until_retries_full_accept_queue_until_a_slot_frees() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let sock = dir.path().join("q.sock");
+        let listener = bind_uds_listener(&sock).expect("bind");
+        // Fill the queue with std blocking connects until one would block.
+        let mut pending = Vec::new();
+        while let Ok(s) = connect_uds_until(&sock, Instant::now() + Duration::from_millis(50)) {
+            pending.push(s);
+            assert!(pending.len() < 100_000, "queue never filled");
+        }
+        let accepter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            listener.accept().expect("free one slot");
+            listener
+        });
+        let stream = connect_uds_until(&sock, Instant::now() + Duration::from_secs(20))
+            .expect("connect must succeed once a slot frees");
+        drop(stream);
+        let _listener = accepter.join().expect("accepter");
     }
 }
