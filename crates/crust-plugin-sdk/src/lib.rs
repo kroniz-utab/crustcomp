@@ -224,8 +224,12 @@ pub enum ControlRequest {
     /// Reload layered configuration and remap `var/cache/inventory.rkyv`.
     Reload,
     /// Update station Assignments at a fencing generation (Issue #7 / `crust-coord`).
+    ///
+    /// Generations start at 1 and must strictly increase: the runtime's initial generation is 0,
+    /// so `generation: 0` (or any value `<=` the current one) is rejected as `stale_generation`.
+    /// An empty `stations` list is a valid assignment that drains every station.
     AssignStations {
-        /// Monotonic fencing generation.
+        /// Monotonic fencing generation (`>= 1`, strictly greater than the current one).
         generation: u64,
         /// Assigned `NET.STA` identifiers.
         stations: Vec<String>,
