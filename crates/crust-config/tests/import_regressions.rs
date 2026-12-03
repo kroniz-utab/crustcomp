@@ -139,6 +139,21 @@ fn import_through_symlinked_inventory_does_not_truncate_source() {
     );
 }
 
+/// A Latin-1 byte inside a comment must not abort the whole import.
+#[test]
+fn import_survives_non_utf8_comment() {
+    let sc = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    fs::create_dir_all(sc.path().join("etc")).unwrap();
+    fs::write(
+        sc.path().join("etc/global.cfg"),
+        b"# Observat\xf3rio\nagencyID = GFZ\n",
+    )
+    .unwrap();
+    let root = CrustRoot::from_path(cr.path()).unwrap();
+    import_seiscomp(sc.path(), &root).expect("import aborted by non-UTF-8 comment");
+}
+
 /// A CrustComP root nested inside the SeisComP root (or vice versa) is refused up front.
 /// `init_root` must not have created anything inside the SeisComP tree.
 #[test]
@@ -226,5 +241,26 @@ fn reimport_warns_on_skipped_overrides_and_force_overwrites() {
             p.display()
         );
     }
+}
+
+/// Non-UTF-8 bytes in a station index file are replaced and reported, not fatal.
+#[test]
+fn import_survives_non_utf8_station_index_with_warning() {
+    let sc = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    fs::create_dir_all(sc.path().join("etc/key")).unwrap();
+    fs::write(
+        sc.path().join("etc/key/station_GE_APE"),
+        b"# Observat\xf3rio\n",
+    )
+    .unwrap();
+    let root = CrustRoot::from_path(cr.path()).unwrap();
+    let report = import_seiscomp(sc.path(), &root).expect("import aborted by non-UTF-8 index");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("not valid UTF-8"))
+    );
 }
 

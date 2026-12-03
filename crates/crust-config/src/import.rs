@@ -706,14 +706,29 @@ fn parse_station_stem(stem: &str) -> Result<StationId, ConfigError> {
     StationId::parse(&format!("{net}.{sta}"))
 }
 
+/// Read a legacy file as UTF-8, replacing invalid bytes (e.g. Latin-1 comments) and warning.
+fn read_lossy(path: &Path, warnings: &mut Vec<ImportWarning>) -> Result<String, ImportError> {
+    let bytes = fs::read(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let text = String::from_utf8_lossy(&bytes);
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        warnings.push(ImportWarning {
+            source: path.to_path_buf(),
+            line: None,
+            key: None,
+            message: "file is not valid UTF-8; invalid bytes were replaced with U+FFFD".to_string(),
+        });
+    }
+    Ok(text.into_owned())
+}
+
 fn parse_station_index_file(
     path: &Path,
     warnings: &mut Vec<ImportWarning>,
 ) -> Result<Vec<BindingRef>, ImportError> {
-    let content = fs::read_to_string(path).map_err(|source| ImportError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let content = read_lossy(path, warnings)?;
 
     let mut refs = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
@@ -904,10 +919,7 @@ fn parse_cfg_recursive(
     if !ctx.visited.insert(canonical) {
         return Ok(());
     }
-    let content = fs::read_to_string(path).map_err(|source| ImportError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let content = read_lossy(path, ctx.warnings)?;
     parse_cfg_content(&content, path, initial_ns, ctx)
 }
 
