@@ -2071,10 +2071,16 @@ pub fn send_event_response<S: Read + Write>(
 ) -> Result<(), PluginSdkError> {
     match response {
         EventStoreResponse::Error(err) => send_event_error(conn, err),
-        other => {
-            conn.send_json(TOPIC_EVENT, other)?;
-            Ok(())
-        }
+        other => match conn.send_json(TOPIC_EVENT, other) {
+            // Report instead of dying: the frame was never written, so the connection is intact.
+            Err(IpcError::FrameTooLarge { size, .. }) => send_event_error(
+                conn,
+                &EventIpcError::limit_exceeded(format!(
+                    "response of {size} bytes exceeds 16 MiB; add limit or narrow the query"
+                )),
+            ),
+            other => Ok(other?),
+        },
     }
 }
 
@@ -2137,8 +2143,16 @@ pub fn send_event_notification<S: Read + Write>(
     conn: &mut FrameConn<S>,
     notification: &EventBusNotification,
 ) -> Result<(), PluginSdkError> {
-    conn.send_json(TOPIC_EVENT, notification)?;
-    Ok(())
+    match conn.send_json(TOPIC_EVENT, notification) {
+        Err(IpcError::FrameTooLarge { size, .. }) => {
+            let err = EventIpcError::limit_exceeded(format!(
+                "notification of {size} bytes exceeds 16 MiB and was not delivered"
+            ));
+            send_event_error(conn, &err)?;
+            Err(PluginSdkError::Event(err))
+        }
+        other => Ok(other?),
+    }
 }
 
 /// Receive the next [`EventBusNotification`] over `TOPIC_EVENT`, returning `Ok(None)` on clean EOF.

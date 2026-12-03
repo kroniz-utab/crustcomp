@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crust_config::{CrustRoot, init_root};
-use crust_ipc::{Handshake, connect_uds};
+use crust_ipc::{FrameConn, Handshake, connect_uds};
 use crust_plugin_sdk::*;
 use tempfile::TempDir;
 
@@ -114,5 +114,111 @@ fn dropping_stale_runtime_keeps_newer_runtimes_socket() {
     assert!(
         !sock.exists(),
         "the owning runtime must still clean up its own socket"
+    );
+}
+
+struct BigHandler;
+
+impl EventStoreHandler for BigHandler {
+    fn query_events(&mut self, _q: EventQuery) -> Result<EventQueryPage, EventIpcError> {
+        // 10 events x 2 MB of QuakeML = ~20 MB > MAX_FRAME_PAYLOAD_LEN (16 MiB).
+        let n = 10;
+        let xml = "x".repeat(2_000_000);
+        let events = (0..n)
+            .map(|i| EventRecord {
+                public_id: format!("e{i}"),
+                preferred_origin_id: None,
+                preferred_magnitude_id: None,
+                preferred_focal_mechanism_id: None,
+                catalog: String::new(),
+                contributor: String::new(),
+                event_type: None,
+                author: String::new(),
+                region_name: String::new(),
+                updated_ns: 0,
+                origins: vec![],
+                magnitudes: vec![],
+                arrivals: vec![],
+                quakeml_event_xml: Some(xml.clone()),
+            })
+            .collect();
+        Ok(EventQueryPage {
+            events,
+            total_count: Some(10),
+            truncated: false,
+        })
+    }
+    fn list_catalogs(&mut self) -> Result<Vec<String>, EventIpcError> {
+        Ok(vec!["cat".into()])
+    }
+    fn list_contributors(&mut self) -> Result<Vec<String>, EventIpcError> {
+        Ok(vec![])
+    }
+    fn upsert_events(&mut self, e: Vec<EventRecord>) -> Result<usize, EventIpcError> {
+        Ok(e.len())
+    }
+}
+
+/// A response above `MAX_FRAME_PAYLOAD_LEN` used to fail inside `send_event_response` with
+/// `FrameTooLarge`; the connection died and the client only saw EOF.
+#[test]
+fn oversized_event_response_yields_limit_exceeded_and_keeps_connection() {
+    let (srv, cli) = UnixStream::pair().unwrap();
+    cli.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let server = thread::spawn(move || {
+        let mut conn = FrameConn::new(srv);
+        serve_event_connection(&mut conn, &mut BigHandler).map_err(|e| e.to_string())
+    });
+    let mut conn = FrameConn::new(cli);
+    let big = send_event_request(&mut conn, &EventStoreRequest::Query(EventQuery::default()));
+    match big {
+        Err(PluginSdkError::Event(e)) => {
+            assert_eq!(e.code, EventErrorCode::LimitExceeded, "{e:?}");
+            assert!(e.message.contains("16 MiB"), "{e:?}");
+        }
+        other => panic!("expected structured LimitExceeded error, got {other:?}"),
+    }
+    // The same connection must stay usable for the next request.
+    let next = send_event_request(&mut conn, &EventStoreRequest::ListCatalogs);
+    assert!(
+        next.is_ok(),
+        "connection unusable after oversized response: {next:?}"
+    );
+    drop(conn);
+    server.join().unwrap().unwrap();
+}
+
+/// Same guard for pushed notifications: an oversized one is reported, not a dead connection.
+#[test]
+fn oversized_event_notification_is_a_structured_error() {
+    let (srv, _cli) = UnixStream::pair().unwrap();
+    let mut conn = FrameConn::new(srv);
+    let event = EventRecord {
+        public_id: "e".into(),
+        preferred_origin_id: None,
+        preferred_magnitude_id: None,
+        preferred_focal_mechanism_id: None,
+        catalog: String::new(),
+        contributor: String::new(),
+        event_type: None,
+        author: String::new(),
+        region_name: String::new(),
+        updated_ns: 0,
+        origins: vec![],
+        magnitudes: vec![],
+        arrivals: vec![],
+        quakeml_event_xml: Some("x".repeat(17 * 1024 * 1024)),
+    };
+    let r = send_event_notification(
+        &mut conn,
+        &EventBusNotification::EventUpserted {
+            seq: 1,
+            timestamp_ns: 0,
+            event,
+        },
+    );
+    assert!(
+        matches!(r, Err(PluginSdkError::Event(ref e)) if e.code == EventErrorCode::LimitExceeded),
+        "expected LimitExceeded, got {r:?}"
     );
 }
