@@ -104,7 +104,10 @@ fn dropping_stale_runtime_keeps_newer_runtimes_socket() {
     a.bind().unwrap();
     let mut b = new(&root);
     // A live listener can no longer be stolen (crust-ipc refuses with AddrInUse) ...
-    assert!(b.bind().is_err(), "second runtime must not steal a live socket");
+    assert!(
+        b.bind().is_err(),
+        "second runtime must not steal a live socket"
+    );
     // ... but the path can still be replaced behind the old runtime's back (e.g. removed by
     // hand), and then the old runtime's cleanup must leave the new owner's socket alone.
     let sock = b.socket_path().to_path_buf();

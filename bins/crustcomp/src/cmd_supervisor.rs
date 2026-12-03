@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crust_config::{CrustRoot, StationId, write_file_atomic};
 use crust_ipc::{
     FLAG_ERROR, FLAG_JSON, Frame, FrameConn, Handshake, IpcError, TOPIC_CONTROL_REQ,
-    TOPIC_CONTROL_RESP, accept_uds, connect_uds,
+    TOPIC_CONTROL_RESP, connect_uds,
 };
 use crust_marketplace::{
     InstalledPluginRecord, InstalledRegistry, load_installed_registry, validate_identifier,
@@ -1954,6 +1954,7 @@ fn stop_managed_plugin(root: &CrustRoot, managed: &mut ManagedPlugin, grace_time
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crust_ipc::accept_uds;
 
     fn fake_record(name: &str, deps: &[&str]) -> InstalledPluginRecord {
         InstalledPluginRecord {
