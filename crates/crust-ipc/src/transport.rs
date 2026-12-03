@@ -30,12 +30,18 @@ pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct FrameConn<S> {
     stream: S,
+    /// Bytes of the frame currently being read (`[u32 len][u16 topic][u8 flags][payload]`).
+    /// Kept across read errors so a timeout in mid-frame can be resumed by retrying.
+    partial: Vec<u8>,
 }
 
 impl<S: Read + Write> FrameConn<S> {
     /// Wrap a connected stream in a [`FrameConn`].
     pub fn new(stream: S) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            partial: Vec::new(),
+        }
     }
 
     /// Perform symmetric versioned handshake exchange, failing fast on `proto_major` mismatch.
@@ -52,13 +58,70 @@ impl<S: Read + Write> FrameConn<S> {
     }
 
     /// Read the next binary [`Frame`].
+    ///
+    /// If the stream times out (`WouldBlock`/`TimedOut`) or fails mid-frame, the bytes read so
+    /// far are kept and the next call resumes the same frame.
     pub fn recv_frame(&mut self) -> Result<Frame, IpcError> {
-        Frame::read_from(&mut self.stream)
+        self.read_frame(false)?
+            .ok_or_else(|| IpcError::Io(ErrorKind::UnexpectedEof.into()))
     }
 
     /// Read the next binary [`Frame`], returning `Ok(None)` on clean EOF at a frame boundary.
+    ///
+    /// Resumable after timeouts like [`FrameConn::recv_frame`].
     pub fn try_recv_frame(&mut self) -> Result<Option<Frame>, IpcError> {
-        Frame::try_read_from(&mut self.stream)
+        self.read_frame(true)
+    }
+
+    fn read_frame(&mut self, eof_ok: bool) -> Result<Option<Frame>, IpcError> {
+        if !self.fill_partial(4, eof_ok)? {
+            return Ok(None);
+        }
+        let prefix = [
+            self.partial[0],
+            self.partial[1],
+            self.partial[2],
+            self.partial[3],
+        ];
+        let payload_len = Frame::payload_len_from_prefix(prefix).inspect_err(|_| {
+            self.partial.clear();
+        })?;
+        let total = 7 + payload_len;
+        self.fill_partial(total, false)?;
+        let mut payload = std::mem::take(&mut self.partial);
+        let topic_id = u16::from_be_bytes([payload[4], payload[5]]);
+        let flags = payload[6];
+        payload.drain(..7);
+        Ok(Some(Frame {
+            topic_id,
+            flags,
+            payload,
+        }))
+    }
+
+    /// Grow `self.partial` to exactly `target` bytes, never reading past it.
+    /// Returns `Ok(false)` only for EOF with nothing buffered when `eof_ok`.
+    fn fill_partial(&mut self, target: usize, eof_ok: bool) -> Result<bool, IpcError> {
+        while self.partial.len() < target {
+            let start = self.partial.len();
+            self.partial.resize(target, 0);
+            let res = self.stream.read(&mut self.partial[start..]);
+            let n = match &res {
+                Ok(n) => *n,
+                Err(_) => 0,
+            };
+            self.partial.truncate(start + n);
+            match res {
+                Ok(0) if start == 0 && eof_ok => return Ok(false),
+                Ok(0) => {
+                    return Err(IpcError::Io(std::io::Error::from(ErrorKind::UnexpectedEof)));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => return Err(IpcError::Io(err)),
+            }
+        }
+        Ok(true)
     }
 
     /// Serialize `value` as JSON and send it with `FLAG_JSON`.

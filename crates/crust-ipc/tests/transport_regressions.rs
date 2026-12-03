@@ -1,0 +1,178 @@
+//! Regression tests for transport-level defects found in the crust-ipc audit.
+//! Real sockets only (`UnixStream::pair`, UDS listeners, TLS over TCP loopback).
+
+use std::io::{ErrorKind, Write};
+use std::net::TcpListener;
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use crust_ipc::{
+    FLAG_JSON, FLAG_NONE, Frame, FrameConn, Handshake, IpcError, TOPIC_EVENT, accept_tls,
+    connect_tls_with_timeout, tls_client_config_from_ca_pem, tls_server_config_from_pem,
+};
+
+/// Upper bound for anything that should complete "immediately" even on a loaded host.
+const GENEROUS: Duration = Duration::from_secs(30);
+
+fn is_timeout(err: &IpcError) -> bool {
+    matches!(err, IpcError::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+}
+
+fn sample_frame() -> Frame {
+    Frame {
+        topic_id: TOPIC_EVENT,
+        flags: FLAG_JSON,
+        payload: (0..64u8).collect(),
+    }
+}
+
+fn wire_bytes(frame: &Frame) -> Vec<u8> {
+    let mut wire = Vec::new();
+    frame.write_to(&mut wire).unwrap();
+    wire
+}
+
+/// Poll `recv` like a subscriber loop: retry on timeout, signalling `timed_out` on the first one.
+fn poll_until_frame(
+    mut recv: impl FnMut() -> Result<Option<Frame>, IpcError>,
+    timed_out: &mpsc::Sender<()>,
+) -> (Result<Option<Frame>, IpcError>, usize) {
+    let mut timeouts = 0;
+    loop {
+        match recv() {
+            Err(e) if is_timeout(&e) => {
+                timeouts += 1;
+                let _ = timed_out.send(());
+            }
+            other => return (other, timeouts),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// I2: a read timeout in the middle of a frame must not discard already-consumed bytes.
+// ---------------------------------------------------------------------------------------------
+
+fn mid_frame_timeout_roundtrip(split: usize, use_try_recv: bool) {
+    let (a, b) = UnixStream::pair().unwrap();
+    b.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut rx = FrameConn::new(b);
+    let frame = sample_frame();
+    let wire = wire_bytes(&frame);
+    let (first, second) = (wire[..split].to_vec(), wire[split..].to_vec());
+
+    let (timed_out_tx, timed_out_rx) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        let mut a = a;
+        a.write_all(&first).unwrap();
+        // Only finish the frame once the reader has actually timed out mid-frame.
+        timed_out_rx
+            .recv_timeout(GENEROUS)
+            .expect("reader never timed out");
+        a.write_all(&second).unwrap();
+    });
+
+    let (got, timeouts) = poll_until_frame(
+        || {
+            if use_try_recv {
+                rx.try_recv_frame()
+            } else {
+                rx.recv_frame().map(Some)
+            }
+        },
+        &timed_out_tx,
+    );
+    writer.join().unwrap();
+    assert!(timeouts >= 1, "reader must observe a timeout mid-frame");
+    assert_eq!(got.expect("frame must decode after resume"), Some(frame));
+}
+
+#[test]
+fn try_recv_frame_resumes_after_timeout_inside_payload() {
+    mid_frame_timeout_roundtrip(7 + 10, true);
+}
+
+#[test]
+fn try_recv_frame_resumes_after_timeout_inside_header() {
+    mid_frame_timeout_roundtrip(2, true);
+}
+
+#[test]
+fn recv_frame_resumes_after_timeout_inside_payload() {
+    mid_frame_timeout_roundtrip(7 + 10, false);
+}
+
+#[test]
+fn recv_frame_resumes_after_timeout_inside_header() {
+    mid_frame_timeout_roundtrip(5, false);
+}
+
+#[test]
+fn recv_frame_resumes_after_timeout_between_header_and_payload() {
+    mid_frame_timeout_roundtrip(7, false);
+}
+
+struct TlsPair {
+    server_cfg: std::sync::Arc<rustls::ServerConfig>,
+    client_cfg: std::sync::Arc<rustls::ClientConfig>,
+    listener: TcpListener,
+    addr: String,
+}
+
+fn tls_pair() -> TlsPair {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    TlsPair {
+        server_cfg: tls_server_config_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap(),
+        client_cfg: tls_client_config_from_ca_pem(cert_pem.as_bytes()).unwrap(),
+        listener,
+        addr,
+    }
+}
+
+#[test]
+fn tls_try_recv_frame_resumes_after_timeout_inside_payload() {
+    let t = tls_pair();
+    let frame = sample_frame();
+    let wire = wire_bytes(&frame);
+    let (first, second) = (wire[..7 + 10].to_vec(), wire[7 + 10..].to_vec());
+    let (timed_out_tx, timed_out_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || {
+        let (tcp, _) = t.listener.accept().unwrap();
+        let (mut conn, _) = accept_tls(tcp, t.server_cfg, &Handshake::new("srv")).unwrap();
+        conn.get_mut().write_all(&first).unwrap();
+        conn.get_mut().flush().unwrap();
+        timed_out_rx
+            .recv_timeout(GENEROUS)
+            .expect("client never timed out");
+        conn.get_mut().write_all(&second).unwrap();
+        conn.get_mut().flush().unwrap();
+        // Keep the connection open until the client has read the frame.
+        let _ = timed_out_rx.recv_timeout(GENEROUS);
+        conn
+    });
+    let (mut conn, _) = connect_tls_with_timeout(
+        &t.addr,
+        "localhost",
+        t.client_cfg,
+        &Handshake::new("cli"),
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    let (got, timeouts) = poll_until_frame(|| conn.try_recv_frame(), &timed_out_tx);
+    drop(timed_out_tx);
+    let _ = server.join();
+    assert!(timeouts >= 1, "client must observe a timeout mid-frame");
+    assert_eq!(got.expect("frame must decode after resume"), Some(frame));
+}
+
+// Keep imports used by later sections.
+#[allow(dead_code)]
+const _: u8 = FLAG_NONE;
