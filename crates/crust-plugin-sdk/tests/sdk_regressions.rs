@@ -103,8 +103,13 @@ fn dropping_stale_runtime_keeps_newer_runtimes_socket() {
     let mut a = new(&root);
     a.bind().unwrap();
     let mut b = new(&root);
-    b.bind().unwrap(); // takes over the path
+    // A live listener can no longer be stolen (crust-ipc refuses with AddrInUse) ...
+    assert!(b.bind().is_err(), "second runtime must not steal a live socket");
+    // ... but the path can still be replaced behind the old runtime's back (e.g. removed by
+    // hand), and then the old runtime's cleanup must leave the new owner's socket alone.
     let sock = b.socket_path().to_path_buf();
+    std::fs::remove_file(&sock).unwrap();
+    b.bind().unwrap();
     drop(a);
     assert!(
         sock.exists(),
