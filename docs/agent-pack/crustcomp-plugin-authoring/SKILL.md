@@ -108,7 +108,9 @@ Key SDK primitives (`crust_plugin_sdk`):
   - `crustcompd` probes `Health` every 250 ms with a 500 ms timeout. A plugin whose bound control socket fails every probe for 30 s is sent `SIGTERM` (then `SIGKILL` after its stop grace) and restarted with backoff, so never block the control loop on long work.
   - `runtime.shutdown_handle()` returns a cloneable, `Send + Sync` `PluginShutdownHandle` (`request_shutdown()`, `is_shutdown()`) so multi-threaded daemons can stop `PluginRuntime::run()` cleanly when a worker thread exits.
   - `runtime.with_event_handler(Box::new(handler))` / `runtime.set_event_handler(...)` handles single-frame `TOPIC_EVENT = 4` `EventStoreHandler` RPCs on `var/run/<plugin>.sock` alongside control RPCs (use `serve_event_connection` for streaming `Subscribe` connections).
-  - `runtime.visible_stations()` intersects `Inventory` with active `assigned_stations` (when non-empty) and active `Scope` rules.
+  - Fencing: `AssignStations`/`UnassignStations` generations start at 1 and must strictly increase (the initial generation is 0, so `generation: 0` is rejected as `stale_generation`).
+  - Control connections get a 150 ms wall-clock budget for handshake plus first request frame; slower or silent clients are dropped. Event responses/notifications above 16 MiB are answered with `EventErrorCode::LimitExceeded` instead of killing the connection.
+  - `runtime.visible_stations()` intersects `Inventory` with active `assigned_stations` and active `Scope` rules. Once an assignment has been applied, an empty assignment drains all stations; with no assignment ever applied (standalone mode) every inventory station is visible.
 - **`ScopeFilter` / `ScopeProvider`**:
   - Built-in generic rules: `tag:<tag>`, `net:<NET>`, `station:<NET.STA>`, and `<NET.STA>` wildcards (`*`, `?`).
   - Replaceable via `runtime.with_scope_provider(...)` or `runtime.set_scope_provider(...)`.

@@ -1377,13 +1377,15 @@ impl EventGeoFilter {
                 max_radius,
             } => {
                 let dist = haversine_distance_deg(center_lat, center_lon, lat, lon);
+                // Bounds are inclusive; absorb haversine float error (e.g. 3.0000000000000004).
+                const EPS: f64 = 1e-9;
                 if let Some(min_r) = min_radius
-                    && dist < min_r
+                    && dist < min_r - EPS
                 {
                     return false;
                 }
                 if let Some(max_r) = max_radius
-                    && dist > max_r
+                    && dist > max_r + EPS
                 {
                     return false;
                 }
@@ -1577,7 +1579,7 @@ pub fn compare_events(a: &EventRecord, b: &EventRecord, order_by: EventOrderBy) 
         }
         EventOrderBy::MagnitudeDesc => {
             let mag_ord = match (finite_mag(a), finite_mag(b)) {
-                (Some(ma), Some(mb)) => mb.total_cmp(&ma),
+                (Some(ma), Some(mb)) => mb.partial_cmp(&ma).unwrap_or(Ordering::Equal),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
@@ -1588,7 +1590,7 @@ pub fn compare_events(a: &EventRecord, b: &EventRecord, order_by: EventOrderBy) 
         }
         EventOrderBy::MagnitudeAsc => {
             let mag_ord = match (finite_mag(a), finite_mag(b)) {
-                (Some(ma), Some(mb)) => ma.total_cmp(&mb),
+                (Some(ma), Some(mb)) => ma.partial_cmp(&mb).unwrap_or(Ordering::Equal),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
@@ -2071,10 +2073,16 @@ pub fn send_event_response<S: Read + Write>(
 ) -> Result<(), PluginSdkError> {
     match response {
         EventStoreResponse::Error(err) => send_event_error(conn, err),
-        other => {
-            conn.send_json(TOPIC_EVENT, other)?;
-            Ok(())
-        }
+        other => match conn.send_json(TOPIC_EVENT, other) {
+            // Report instead of dying: the frame was never written, so the connection is intact.
+            Err(IpcError::FrameTooLarge { size, .. }) => send_event_error(
+                conn,
+                &EventIpcError::limit_exceeded(format!(
+                    "response of {size} bytes exceeds 16 MiB; add limit or narrow the query"
+                )),
+            ),
+            other => Ok(other?),
+        },
     }
 }
 
@@ -2137,8 +2145,16 @@ pub fn send_event_notification<S: Read + Write>(
     conn: &mut FrameConn<S>,
     notification: &EventBusNotification,
 ) -> Result<(), PluginSdkError> {
-    conn.send_json(TOPIC_EVENT, notification)?;
-    Ok(())
+    match conn.send_json(TOPIC_EVENT, notification) {
+        Err(IpcError::FrameTooLarge { size, .. }) => {
+            let err = EventIpcError::limit_exceeded(format!(
+                "notification of {size} bytes exceeds 16 MiB and was not delivered"
+            ));
+            send_event_error(conn, &err)?;
+            Err(PluginSdkError::Event(err))
+        }
+        other => Ok(other?),
+    }
 }
 
 /// Receive the next [`EventBusNotification`] over `TOPIC_EVENT`, returning `Ok(None)` on clean EOF.
