@@ -229,3 +229,41 @@ fn detect_format_ignores_root_names_inside_comments() {
     let xml = r#"<?xml version="1.0"?><!-- <FDSNStationXML> --><other/>"#;
     assert!(detect_format(None, xml.as_bytes()).is_err());
 }
+
+fn latin1_stationxml(declared: &str) -> Vec<u8> {
+    let mut xml = stationxml("", "")
+        .replace("UTF-8", declared)
+        .replace("<Name>S</Name>", "<Name>S\u{1}o Paulo</Name>")
+        .into_bytes();
+    let at = xml.iter().position(|b| *b == 1).unwrap();
+    xml[at] = 0xE3; // 'ã' in Latin-1, invalid as UTF-8
+    xml
+}
+
+/// Non-UTF-8 input fails with an explicit, actionable error naming the file (not "unknown format").
+#[test]
+fn xml_in_unsupported_encoding_is_reported_explicitly() {
+    let p = Some(Path::new("/data/legacy.xml"));
+    for (declared, name) in [("ISO-8859-1", "ISO-8859-1"), ("UTF-8", "invalid UTF-8")] {
+        let xml = latin1_stationxml(declared);
+        for err in [
+            parse_inventory_bytes(p, &xml).unwrap_err().to_string(),
+            parse_response_inventory_bytes(p, &xml)
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(err.contains("unsupported encoding"), "{err}");
+            assert!(err.contains(name), "{err}");
+            assert!(err.contains("convert the file to UTF-8"), "{err}");
+            assert!(err.contains("/data/legacy.xml"), "{err}");
+            assert!(!err.contains("unrecognized inventory format"), "{err}");
+        }
+    }
+}
+
+/// A file that merely declares another encoding but is pure ASCII is byte-identical UTF-8 and still parses.
+#[test]
+fn ascii_only_xml_declaring_latin1_still_parses() {
+    let xml = stationxml("", "").replace("UTF-8", "ISO-8859-1");
+    assert!(parse_inventory_bytes(None, xml.as_bytes()).is_ok());
+}

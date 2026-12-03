@@ -84,6 +84,36 @@ fn xml_root_name(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// Decode XML bytes as UTF-8, naming the declared (or invalid) encoding when that is impossible.
+fn xml_text<'a>(
+    format: InventoryFormat,
+    bytes: &'a [u8],
+    path: &Path,
+) -> Result<&'a str, InventoryError> {
+    let declared = Reader::from_reader(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+        .read_event_into(&mut Vec::new())
+        .ok()
+        .and_then(|ev| match ev {
+            Event::Decl(d) => d.encoding()?.ok().map(|e| e.into_owned()),
+            _ => None,
+        });
+    // Pure ASCII is byte-identical in every ASCII-compatible encoding, so only reject real transcoding needs.
+    let non_utf8 = declared.filter(|e| {
+        !bytes.is_ascii()
+            && !["utf-8", "utf8", "us-ascii", "ascii"].contains(&e.to_ascii_lowercase().as_str())
+    });
+    let failure = match (non_utf8, std::str::from_utf8(bytes)) {
+        (Some(name), _) => name,
+        (None, Ok(text)) => return Ok(text),
+        (None, Err(err)) => format!("(invalid UTF-8 at byte {})", err.valid_up_to()),
+    };
+    Err(InventoryError::Parse {
+        format: format.as_str(),
+        path: path.to_path_buf(),
+        reason: format!("unsupported encoding {failure}; convert the file to UTF-8"),
+    })
+}
+
 /// Parse an Inventory payload from raw bytes, auto-detecting the native format.
 pub fn parse_inventory_bytes(
     path: Option<&Path>,
@@ -93,19 +123,11 @@ pub fn parse_inventory_bytes(
     let format = detect_format(path, bytes)?;
     match format {
         InventoryFormat::StationXml => {
-            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
-                format: format.as_str(),
-                path: display_path.to_path_buf(),
-                reason: format!("invalid UTF-8: {err}"),
-            })?;
+            let text = xml_text(format, bytes, display_path)?;
             stationxml::parse_stationxml(text, display_path)
         }
         InventoryFormat::Sc3ml => {
-            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
-                format: format.as_str(),
-                path: display_path.to_path_buf(),
-                reason: format!("invalid UTF-8: {err}"),
-            })?;
+            let text = xml_text(format, bytes, display_path)?;
             sc3ml::parse_sc3ml(text, display_path)
         }
         InventoryFormat::DatalessSeed => seed::parse_dataless_seed(bytes, display_path),
@@ -130,19 +152,11 @@ fn parse_response_inventory_bytes_with_updated(
     let format = detect_format(path, bytes)?;
     match format {
         InventoryFormat::StationXml => {
-            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
-                format: format.as_str(),
-                path: display_path.to_path_buf(),
-                reason: format!("invalid UTF-8: {err}"),
-            })?;
+            let text = xml_text(format, bytes, display_path)?;
             stationxml::parse_stationxml_responses(text, display_path, updated)
         }
         InventoryFormat::Sc3ml => {
-            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
-                format: format.as_str(),
-                path: display_path.to_path_buf(),
-                reason: format!("invalid UTF-8: {err}"),
-            })?;
+            let text = xml_text(format, bytes, display_path)?;
             sc3ml::parse_sc3ml_responses(text, display_path, updated)
         }
         InventoryFormat::DatalessSeed => {
