@@ -24,7 +24,7 @@ use crust_inventory::{InventoryError, InventoryReader, MmapInventory};
 pub use crust_inventory::{MmapResponseInventory, ResponseInventoryReader};
 use crust_ipc::{
     FLAG_ERROR, FLAG_JSON, Frame, Handshake, IpcError, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
-    TOPIC_EVENT, accept_uds, connect_uds,
+    TOPIC_EVENT, accept_uds, connect_uds_with_timeout,
 };
 pub use event::{
     ArrivalRecord, CAPABILITY_EVENT_STORE, EventBusNotification, EventErrorCode, EventGeoFilter,
@@ -955,13 +955,18 @@ pub fn send_control_request(
     client_name: &str,
     request: &ControlRequest,
 ) -> Result<ControlResponse, PluginSdkError> {
-    let (mut conn, _peer) = connect_uds(socket_path, &Handshake::new(client_name))?;
-    let _ = conn
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = conn
-        .get_ref()
-        .set_write_timeout(Some(Duration::from_secs(2)));
+    send_control_request_with_timeout(socket_path, client_name, request, Duration::from_secs(2))
+}
+
+/// [`send_control_request`] with `timeout` bounding the handshake, request write, and response read.
+pub fn send_control_request_with_timeout(
+    socket_path: &Path,
+    client_name: &str,
+    request: &ControlRequest,
+    timeout: Duration,
+) -> Result<ControlResponse, PluginSdkError> {
+    let (mut conn, _peer) =
+        connect_uds_with_timeout(socket_path, &Handshake::new(client_name), timeout)?;
     conn.send_json(TOPIC_CONTROL_REQ, request)?;
     let (topic, _flags, resp): (u16, u8, ControlResponse) = conn.recv_json()?;
     if topic != TOPIC_CONTROL_RESP {

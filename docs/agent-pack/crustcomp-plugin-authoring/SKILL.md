@@ -57,7 +57,9 @@ A Marketplace directory, Git repo, or HTTP index publishes `marketplace.toml`:
 [marketplace]
 name = "official"
 description = "Curated CrustComP Plugins"
-# Optional 64-hex Ed25519 verifying key:
+# Optional 64-hex Ed25519 verifying key. Pinned by `crustcomp marketplace add`; a later
+# `marketplace update` whose catalog changes or drops it is rejected (to rotate keys,
+# users run `crustcomp marketplace remove` + `add`):
 # public_key = "..."
 
 [[plugins]]
@@ -103,6 +105,7 @@ Key SDK primitives (`crust_plugin_sdk`):
   - `on_shutdown(&mut self)`
 - **`PluginRuntime`**:
   - `PluginRuntime::with_hooks(ctx, Box::new(hooks))` binds `$CRUSTCOMP_ROOT/var/run/<plugin>.sock` and services `ControlRequest` RPCs (`Ping`, `Health`, `Status`, `InventoryStats`, `Reload`, `AssignStations`, `UnassignStations`, `SetScope`, `VisibleStations`, `Shutdown`) plus `SIGTERM`/`SIGINT`.
+  - `crustcompd` probes `Health` every 250 ms with a 500 ms timeout. A plugin whose bound control socket fails every probe for 30 s is sent `SIGTERM` (then `SIGKILL` after its stop grace) and restarted with backoff, so never block the control loop on long work.
   - `runtime.shutdown_handle()` returns a cloneable, `Send + Sync` `PluginShutdownHandle` (`request_shutdown()`, `is_shutdown()`) so multi-threaded daemons can stop `PluginRuntime::run()` cleanly when a worker thread exits.
   - `runtime.with_event_handler(Box::new(handler))` / `runtime.set_event_handler(...)` handles single-frame `TOPIC_EVENT = 4` `EventStoreHandler` RPCs on `var/run/<plugin>.sock` alongside control RPCs (use `serve_event_connection` for streaming `Subscribe` connections).
   - `runtime.visible_stations()` intersects `Inventory` with active `assigned_stations` (when non-empty) and active `Scope` rules.
@@ -126,7 +129,7 @@ Key SDK primitives (`crust_plugin_sdk`):
 - Topic constants: `TOPIC_CONTROL_REQ = 1`, `TOPIC_CONTROL_RESP = 2`, `TOPIC_WAVEFORM = 3`, `TOPIC_EVENT = 4`, `TOPIC_HEARTBEAT = 5` (JSON RPCs/notifications use `FLAG_JSON` and `FLAG_ERROR`).
 - Transports:
   - Control & event/catalog RPCs/pub-sub: Unix Domain Sockets (`var/run/<plugin>.sock`, `connect_uds` / `accept_uds`).
-  - High-throughput waveforms: lock-free `mmap` ringbuffer (`shm://<path>`, `ShmRingWriter` / `ShmRingReader`).
+  - High-throughput waveforms: lock-free `mmap` ringbuffer (`shm://<path>`, `ShmRingWriter` / `ShmRingReader`). When the writer restarts and recreates the ring, a reader first drains the old ring, then reattaches and returns `OverrunGap { missed: 0 }`; reconcile by payload sequence (for example, backfill) as for any other gap.
   - Remote peers: TLS framing (`connect_tls` / `accept_tls`) sharing `FrameConn`.
 
 ## 5. Verification Checklist

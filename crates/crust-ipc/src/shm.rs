@@ -323,6 +323,19 @@ pub struct ShmRingReader {
     slot_stride: usize,
     next_seq: u64,
     overrun_headroom: u32,
+    /// `(st_dev, st_ino)` of the mapped file, to notice when a restarted writer replaces it.
+    file_id: (u64, u64),
+}
+
+#[cfg(unix)]
+fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
 }
 
 impl ShmRingReader {
@@ -341,6 +354,7 @@ impl ShmRingReader {
         };
         #[cfg(not(unix))]
         let file = File::open(&path)?;
+        let file_id = file_id(&file.metadata()?);
         // SAFETY: Reader opens the backing file read-only and synchronizes all slot accesses
         // via atomic release/acquire sequence tags.
         let mmap = unsafe { MmapOptions::new().map(&file)? };
@@ -394,6 +408,7 @@ impl ShmRingReader {
             slot_stride,
             next_seq: start_seq,
             overrun_headroom: 0,
+            file_id,
         })
     }
 
@@ -465,11 +480,32 @@ impl ShmRingReader {
         })
     }
 
+    /// Once caught up, switch to a ring file that a restarted writer renamed over `path`.
+    ///
+    /// Returns `OverrunGap { missed: 0 }` on switch: frames lost between the old writer's last
+    /// commit and the new ring are not countable here, so consumers must reconcile by their
+    /// payload sequence (e.g. backfill) exactly as for any other gap.
+    fn follow_replaced_writer(&mut self) -> Result<ReadOutcome, IpcError> {
+        // A missing or unreadable path means the writer is mid-restart: keep the current mapping.
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return Ok(ReadOutcome::Empty);
+        };
+        if file_id(&meta) == self.file_id {
+            return Ok(ReadOutcome::Empty);
+        }
+        let headroom = self.overrun_headroom;
+        *self = Self::open(&self.path)?.with_overrun_headroom(headroom);
+        Ok(ReadOutcome::OverrunGap { missed: 0 })
+    }
+
     /// Attempt to read the next frame without blocking or acquiring locks.
+    ///
+    /// When caught up on a ring whose writer has since recreated the file at the same path,
+    /// the reader transparently reattaches to the new ring and reports `OverrunGap`.
     pub fn try_read(&mut self) -> Result<ReadOutcome, IpcError> {
         let head = self.head_seq()?;
         if self.next_seq >= head {
-            return Ok(ReadOutcome::Empty);
+            return self.follow_replaced_writer();
         }
 
         let cap = u64::from(self.slot_count);
@@ -750,6 +786,56 @@ mod tests {
             }
         }
         assert_eq!(reader.try_read().expect("caught up"), ReadOutcome::Empty);
+    }
+
+    #[test]
+    fn reader_follows_writer_restart_with_overrun_gap_then_new_frames() {
+        let dir = TempDir::new().expect("tempdir");
+        let shm_path = dir.path().join("restart-follow.shm");
+        let frame = |s: &str| Frame {
+            topic_id: TOPIC_WAVEFORM,
+            flags: FLAG_NONE,
+            payload: s.as_bytes().to_vec(),
+        };
+
+        let mut writer = ShmRingWriter::create(&shm_path, 8, 64).expect("create");
+        writer.write_frame(&frame("old-0")).expect("write old-0");
+        let mut reader = ShmRingReader::open(&shm_path).expect("open");
+        assert_eq!(
+            reader.try_read().expect("old-0"),
+            ReadOutcome::Frame(frame("old-0"))
+        );
+        writer.write_frame(&frame("old-1")).expect("write old-1");
+
+        // Writer process restarts: it recreates the ring file at the same path.
+        drop(writer);
+        let mut writer = ShmRingWriter::create(&shm_path, 8, 64).expect("recreate");
+        writer.write_frame(&frame("new-0")).expect("write new-0");
+        writer.write_frame(&frame("new-1")).expect("write new-1");
+
+        // Frames already published in the old ring are drained first.
+        assert_eq!(
+            reader.try_read().expect("old-1"),
+            ReadOutcome::Frame(frame("old-1"))
+        );
+        // Then the reader reports the discontinuity and follows the new ring.
+        assert_eq!(
+            reader.try_read().expect("restart gap"),
+            ReadOutcome::OverrunGap { missed: 0 }
+        );
+        assert_eq!(
+            reader.try_read().expect("new-0"),
+            ReadOutcome::Frame(frame("new-0"))
+        );
+        assert_eq!(
+            reader.try_read().expect("new-1"),
+            ReadOutcome::Frame(frame("new-1"))
+        );
+        assert_eq!(reader.try_read().expect("caught up"), ReadOutcome::Empty);
+
+        // While the writer is between unlink and recreate, the reader keeps its mapping.
+        fs::remove_file(&shm_path).expect("unlink");
+        assert_eq!(reader.try_read().expect("no file"), ReadOutcome::Empty);
     }
 
     #[test]

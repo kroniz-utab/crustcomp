@@ -244,6 +244,10 @@ pub struct RegisteredMarketplace {
     pub source: String,
     /// Detected transport kind.
     pub kind: MarketplaceKind,
+    /// Ed25519 key pinned from the catalog at `marketplace add` (lowercase hex); later
+    /// syncs must present the same key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 /// Persisted list of registered Marketplaces in `$CRUSTCOMP_ROOT/etc/marketplaces.toml`.

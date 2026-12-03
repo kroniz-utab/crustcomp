@@ -18,7 +18,10 @@ use crust_ipc::{
 use crust_marketplace::{
     InstalledPluginRecord, InstalledRegistry, load_installed_registry, validate_identifier,
 };
-use crust_plugin_sdk::{ControlRequest, ControlResponse, PluginSdkError, send_control_request};
+use crust_plugin_sdk::{
+    ControlRequest, ControlResponse, PluginSdkError, send_control_request,
+    send_control_request_with_timeout,
+};
 use serde::{Deserialize, Serialize};
 
 const INITIAL_BACKOFF_MS: u64 = 100;
@@ -26,6 +29,10 @@ const MAX_BACKOFF_MS: u64 = 30_000;
 const BACKOFF_RESET_UPTIME_SECS: u64 = 10;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-probe bound on connect, handshake, request, and response for supervisor health polls.
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// A Running plugin whose control socket fails every probe this long is terminated and restarted.
+const UNRESPONSIVE_RESTART_AFTER: Duration = Duration::from_secs(30);
 const DAEMON_START_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_START_MIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_START_PER_PLUGIN_MARGIN: Duration = Duration::from_secs(1);
@@ -1159,6 +1166,12 @@ struct ManagedPlugin {
     backoff_ms: u64,
     next_restart_at: Option<Instant>,
     healthy: bool,
+    /// Start of the current run of failed control-socket probes.
+    unresponsive_since: Option<Instant>,
+    /// The control socket answered at least once since spawn.
+    control_seen: bool,
+    /// SIGKILL deadline after an unresponsive plugin was sent SIGTERM.
+    term_deadline: Option<Instant>,
     inventory_mapped: bool,
     inventory_stations: usize,
     fencing_generation: u64,
@@ -1178,6 +1191,9 @@ impl ManagedPlugin {
             backoff_ms: INITIAL_BACKOFF_MS,
             next_restart_at: None,
             healthy: false,
+            unresponsive_since: None,
+            control_seen: false,
+            term_deadline: None,
             inventory_mapped: false,
             inventory_stations: 0,
             fencing_generation: 0,
@@ -1379,6 +1395,15 @@ impl Supervisor {
             .try_clone()
             .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
 
+        // The previous instance is reaped, so any socket left at this path is stale; removing it
+        // means a socket file seen later was bound by this instance.
+        let sock = self.root.var_run_dir().join(format!("{name}.sock"));
+        if let Err(err) = fs::remove_file(&sock)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(format!("failed to remove stale {}: {err}", sock.display()));
+        }
+
         let child = Command::new(&bin_path)
             .env("CRUSTCOMP_ROOT", self.root.path())
             .env("CRUSTCOMP_PLUGIN_NAME", name)
@@ -1393,6 +1418,9 @@ impl Supervisor {
         managed.started_at = Some(Instant::now());
         managed.next_restart_at = None;
         managed.healthy = false;
+        managed.unresponsive_since = None;
+        managed.control_seen = false;
+        managed.term_deadline = None;
         Ok(())
     }
 
@@ -1405,6 +1433,7 @@ impl Supervisor {
             Ok(Some(status)) => {
                 managed.child = None;
                 managed.healthy = false;
+                managed.term_deadline = None;
                 if managed.state == PluginState::Stopped {
                     return true;
                 }
@@ -1424,48 +1453,166 @@ impl Supervisor {
     }
 
     fn poll_plugin_health(&mut self, idx: usize) -> bool {
-        self.poll_plugin_with_request(idx, &ControlRequest::Health, false)
+        self.probe_plugins(&[idx], &ControlRequest::Health, false);
+        self.plugins[idx].healthy
     }
 
-    fn poll_plugin_status(&mut self, idx: usize) -> bool {
-        self.poll_plugin_with_request(idx, &ControlRequest::Status, true)
-    }
-
-    fn poll_plugin_with_request(
+    /// Probe the control sockets of the given Running plugins concurrently, so a round costs at
+    /// most one [`HEALTH_PROBE_TIMEOUT`] however many plugins are stuck.
+    fn probe_plugins(
         &mut self,
-        idx: usize,
+        indices: &[usize],
         req: &ControlRequest,
         include_station_lists: bool,
-    ) -> bool {
+    ) {
+        let run_dir = self.root.var_run_dir();
+        let targets: Vec<(usize, PathBuf)> = indices
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.plugins[i].state == PluginState::Running
+                    && self.plugins[i].term_deadline.is_none()
+            })
+            .map(|i| {
+                (
+                    i,
+                    run_dir.join(format!("{}.sock", self.plugins[i].record.name)),
+                )
+            })
+            .collect();
+
+        type Outcome = Option<Result<ControlResponse, PluginSdkError>>;
+        let outcomes: Vec<(usize, Outcome)> = thread::scope(|scope| {
+            let pending: Vec<_> = targets
+                .iter()
+                .map(|(idx, sock)| {
+                    let probe = move || -> Outcome {
+                        if !sock.exists() {
+                            return None;
+                        }
+                        Some(send_control_request_with_timeout(
+                            sock,
+                            "crustcompd",
+                            req,
+                            HEALTH_PROBE_TIMEOUT,
+                        ))
+                    };
+                    // If no thread can be created, probe inline rather than skip the plugin.
+                    let pending = match thread::Builder::new().spawn_scoped(scope, probe) {
+                        Ok(handle) => Ok(handle),
+                        Err(_) => Err(probe()),
+                    };
+                    (*idx, pending)
+                })
+                .collect();
+            pending
+                .into_iter()
+                .map(|(idx, handle)| {
+                    let outcome = match handle {
+                        Ok(handle) => handle.join().unwrap_or(None),
+                        Err(inline) => inline,
+                    };
+                    (idx, outcome)
+                })
+                .collect()
+        });
+
+        let now = Instant::now();
+        for (idx, outcome) in outcomes {
+            let managed = &mut self.plugins[idx];
+            match outcome {
+                Some(Ok(resp)) => {
+                    managed.healthy = resp.ok;
+                    managed.control_seen = true;
+                    managed.unresponsive_since = None;
+                    managed.inventory_mapped = resp.inventory.mapped;
+                    managed.inventory_stations = resp.inventory.stations;
+                    managed.fencing_generation = resp.fencing_generation;
+                    if include_station_lists {
+                        managed.assigned_stations = resp.assigned_stations;
+                        managed.scope_rules = resp.scope_rules;
+                        managed.visible_stations = resp.visible_stations;
+                    }
+                }
+                // Transport failure on a bound socket: connect refused, timeout, reset, EOF.
+                Some(Err(PluginSdkError::Ipc(IpcError::Io(_)) | PluginSdkError::Io(_))) => {
+                    managed.healthy = false;
+                    managed.unresponsive_since.get_or_insert(now);
+                }
+                // The plugin answered, just not with a healthy response.
+                Some(Err(_)) => {
+                    managed.healthy = false;
+                    managed.control_seen = true;
+                    managed.unresponsive_since = None;
+                }
+                // No socket: never bound (socketless plugin) or removed after it once answered.
+                None => {
+                    managed.healthy = false;
+                    if managed.control_seen {
+                        managed.unresponsive_since.get_or_insert(now);
+                    } else {
+                        managed.unresponsive_since = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// SIGTERM a plugin unresponsive past [`UNRESPONSIVE_RESTART_AFTER`], then SIGKILL it once its
+    /// stop grace expires, without blocking the loop; `poll_child_exit` schedules the restart.
+    fn terminate_if_unresponsive(&mut self, idx: usize) {
         let managed = &mut self.plugins[idx];
         if managed.state != PluginState::Running {
-            return false;
+            return;
         }
-        let sock = self
-            .root
-            .var_run_dir()
-            .join(format!("{}.sock", managed.record.name));
-        if !sock.exists() {
-            managed.healthy = false;
-            return false;
-        }
-        match send_control_request(&sock, "crustcompd", req) {
-            Ok(resp) => {
-                managed.healthy = resp.ok;
-                managed.inventory_mapped = resp.inventory.mapped;
-                managed.inventory_stations = resp.inventory.stations;
-                managed.fencing_generation = resp.fencing_generation;
-                if include_station_lists {
-                    managed.assigned_stations = resp.assigned_stations;
-                    managed.scope_rules = resp.scope_rules;
-                    managed.visible_stations = resp.visible_stations;
+        let Some(child) = managed.child.as_mut() else {
+            return;
+        };
+        let pid = child.id() as libc::pid_t;
+        match managed.term_deadline {
+            None => {
+                let Some(since) = managed.unresponsive_since else {
+                    return;
+                };
+                if since.elapsed() < UNRESPONSIVE_RESTART_AFTER {
+                    return;
                 }
-                resp.ok
-            }
-            Err(_) => {
+                let grace = resolve_stop_grace_timeout(&self.root, &managed.record.name);
+                managed.term_deadline = Some(Instant::now() + grace);
                 managed.healthy = false;
-                false
+                let line = append_plugin_log_line(
+                    &self.root,
+                    &managed.record.name,
+                    "WARN",
+                    &format!(
+                        "control socket unresponsive for {}s; sending SIGTERM to restart",
+                        since.elapsed().as_secs()
+                    ),
+                );
+                eprintln!("{line}");
+                // SAFETY: `pid` belongs to the live, not yet reaped `Child` owned by `managed`.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
             }
+            Some(deadline) if Instant::now() >= deadline => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                let line = append_plugin_log_line(
+                    &self.root,
+                    &managed.record.name,
+                    "WARN",
+                    "unresponsive plugin did not exit within its stop grace timeout; sending SIGKILL",
+                );
+                eprintln!("{line}");
+                // SAFETY: `pid` belongs to the live, not yet reaped `Child` owned by `managed`.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let _ = child.wait();
+            }
+            Some(_) => {}
         }
     }
 
@@ -1535,10 +1682,7 @@ impl Supervisor {
                 status: None,
             },
             DaemonRequest::Status => {
-                for i in 0..self.plugins.len() {
-                    self.poll_child_exit(i);
-                    self.poll_plugin_status(i);
-                }
+                self.refresh_status();
                 DaemonResponse {
                     ok: true,
                     message: None,
@@ -1605,10 +1749,15 @@ impl Supervisor {
         for i in 0..self.plugins.len() {
             if self.plugins[i].state == PluginState::Running {
                 self.poll_child_exit(i);
-                if should_poll_health && self.plugins[i].state == PluginState::Running {
-                    self.poll_plugin_health(i);
-                }
             }
+        }
+        if should_poll_health {
+            let all: Vec<usize> = (0..self.plugins.len()).collect();
+            self.probe_plugins(&all, &ControlRequest::Health, false);
+        }
+
+        for i in 0..self.plugins.len() {
+            self.terminate_if_unresponsive(i);
             if self.plugins[i].state == PluginState::Backoff
                 && let Some(due) = self.plugins[i].next_restart_at
                 && Instant::now() >= due
@@ -1621,6 +1770,14 @@ impl Supervisor {
                 eprintln!("{line}");
             }
         }
+    }
+
+    fn refresh_status(&mut self) {
+        for i in 0..self.plugins.len() {
+            self.poll_child_exit(i);
+        }
+        let all: Vec<usize> = (0..self.plugins.len()).collect();
+        self.probe_plugins(&all, &ControlRequest::Status, true);
     }
 
     fn snapshot_status(&self) -> SupervisorStatus {
@@ -2044,6 +2201,114 @@ mod tests {
             !plugin_log_path(&root, "long-plug").exists(),
             "clean exit must not log SIGKILL warning"
         );
+    }
+
+    #[test]
+    fn unresponsive_plugin_is_restarted_without_stalling_the_supervisor_loop() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        // Three plugins whose processes are alive but whose control loops are stuck:
+        // each socket is bound (connect succeeds via the backlog) but never accepted.
+        let mut hung_listeners = Vec::new();
+        for name in ["hung-a", "hung-b", "hung-c"] {
+            let sock = root.var_run_dir().join(format!("{name}.sock"));
+            hung_listeners.push(UnixListener::bind(&sock).expect("bind hung socket"));
+            let mut plug = ManagedPlugin::new(fake_record(name, &[]));
+            plug.state = PluginState::Running;
+            plug.started_at = Some(Instant::now());
+            plug.child = Some(
+                Command::new("sleep")
+                    .arg("600")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn sleep"),
+            );
+            sup.plugins.push(plug);
+        }
+
+        // One health round over all stuck plugins must stay well under the CLI's 5s timeout
+        // (before the fix: one 2s handshake timeout per stuck plugin, i.e. 6s here).
+        sup.last_health_poll = Instant::now() - HEALTH_POLL_INTERVAL;
+        let round = Instant::now();
+        sup.tick_plugins();
+        assert!(
+            round.elapsed() < Duration::from_secs(2),
+            "health round blocked the supervisor for {:?}",
+            round.elapsed()
+        );
+        // A status request over the same plugins must stay just as fast.
+        let status_round = Instant::now();
+        sup.refresh_status();
+        assert!(
+            status_round.elapsed() < Duration::from_secs(2),
+            "status refresh blocked the supervisor for {:?}",
+            status_round.elapsed()
+        );
+        for p in &sup.plugins {
+            assert!(!p.healthy);
+            assert!(
+                p.unresponsive_since.is_some(),
+                "{} not marked",
+                p.record.name
+            );
+            assert_eq!(p.state, PluginState::Running, "restarted too early");
+        }
+
+        // Once unresponsive past the threshold, each is terminated and scheduled for restart.
+        for p in &mut sup.plugins {
+            p.unresponsive_since = Some(Instant::now() - UNRESPONSIVE_RESTART_AFTER);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sup.plugins.iter().any(|p| p.state != PluginState::Backoff) {
+            assert!(Instant::now() < deadline, "hung plugins were not restarted");
+            sup.last_health_poll = Instant::now() - HEALTH_POLL_INTERVAL;
+            let tick = Instant::now();
+            sup.tick_plugins();
+            assert!(
+                tick.elapsed() < Duration::from_secs(2),
+                "termination blocked the loop"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        for p in &sup.plugins {
+            assert_eq!(p.restart_count, 1);
+            let log = fs::read_to_string(plugin_log_path(&root, &p.record.name)).expect("log");
+            assert!(
+                log.contains("unresponsive"),
+                "missing restart reason: {log}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_without_control_socket_is_never_restarted_for_health() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        let mut plug = ManagedPlugin::new(fake_record("socketless", &[]));
+        plug.state = PluginState::Running;
+        plug.started_at = Some(Instant::now() - UNRESPONSIVE_RESTART_AFTER);
+        plug.child = Some(
+            Command::new("sleep")
+                .arg("600")
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        sup.plugins.push(plug);
+
+        for _ in 0..3 {
+            sup.last_health_poll = Instant::now() - HEALTH_POLL_INTERVAL;
+            sup.tick_plugins();
+        }
+        assert_eq!(sup.plugins[0].state, PluginState::Running);
+        assert!(sup.plugins[0].unresponsive_since.is_none());
+        stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
     }
 
     #[test]

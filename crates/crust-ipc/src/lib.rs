@@ -266,8 +266,17 @@ mod tests {
                 other => panic!("expected old-{i}, got {other:?}"),
             }
         }
+        // Once drained, the old reader follows the latest generation instead of stalling.
         assert_eq!(
-            old_reader.try_read().expect("old empty"),
+            old_reader.try_read().expect("restart gap"),
+            ReadOutcome::OverrunGap { missed: 0 }
+        );
+        match old_reader.try_read().expect("read latest via old reader") {
+            ReadOutcome::Frame(f) => assert_eq!(f.payload, b"gen-4-pkt-0"),
+            other => panic!("expected gen-4-pkt-0, got {other:?}"),
+        }
+        assert_eq!(
+            old_reader.try_read().expect("old reader caught up"),
             ReadOutcome::Empty
         );
 
