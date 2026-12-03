@@ -138,7 +138,9 @@ pub enum MarketplaceError {
     },
 
     /// A catalog's `public_key` is not 64 hex characters (32 bytes).
-    #[error("marketplace '{marketplace}' has an invalid public_key '{found}': expected 64 hex characters")]
+    #[error(
+        "marketplace '{marketplace}' has an invalid public_key '{found}': expected 64 hex characters"
+    )]
     InvalidPublicKey {
         /// Marketplace alias name.
         marketplace: String,
