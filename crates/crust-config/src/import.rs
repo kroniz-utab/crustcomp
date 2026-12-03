@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::error::ConfigError;
 use crate::merge::deep_merge;
-use crate::root::{CrustRoot, StationId, init_root, validate_segment};
+use crate::root::{CrustRoot, StationId, canonicalize_lenient, init_root, validate_segment};
 
 /// Supported inventory file extensions copied from `<seiscomp>/etc/inventory/`.
 const INVENTORY_EXTENSIONS: &[&str] = &[
@@ -73,6 +73,19 @@ pub enum ImportError {
     #[error("SeisComP root directory not found or not a directory: {}", .0.display())]
     MissingSourceRoot(PathBuf),
 
+    /// The CrustComP root equals, contains, or is contained in the SeisComP root.
+    #[error(
+        "CrustComP root {} and SeisComP root {} overlap; importing would overwrite the source",
+        crust.display(),
+        seiscomp.display()
+    )]
+    OverlappingRoots {
+        /// Canonical SeisComP root.
+        seiscomp: PathBuf,
+        /// Canonical CrustComP root.
+        crust: PathBuf,
+    },
+
     /// Wrapped `crust-config` root or serialization error.
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -112,6 +125,15 @@ pub fn import_seiscomp(
         path: seiscomp_root.to_path_buf(),
         source,
     })?;
+
+    let canonical_crust = canonicalize_lenient(crust_root.path());
+    if canonical_crust.starts_with(&canonical_root) || canonical_root.starts_with(&canonical_crust)
+    {
+        return Err(ImportError::OverlappingRoots {
+            seiscomp: canonical_root,
+            crust: canonical_crust,
+        });
+    }
 
     init_root(crust_root)?;
     let mut report = ImportReport::default();
@@ -561,6 +583,19 @@ fn copy_inventory_dir(
                 path: parent.to_path_buf(),
                 source,
             })?;
+        }
+        // A symlinked destination can alias the source; copying would truncate it.
+        if let (Ok(src_canon), Ok(dst_canon)) = (fs::canonicalize(&path), fs::canonicalize(&dst))
+            && src_canon == dst_canon
+        {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped inventory file: destination is the same file as the source"
+                    .to_string(),
+            });
+            continue;
         }
         fs::copy(&path, &dst).map_err(|source| ImportError::Io {
             path: dst.clone(),
