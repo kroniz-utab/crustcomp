@@ -2311,6 +2311,414 @@ mod tests {
         stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
     }
 
+    // ---- unresponsive-plugin hardening: real children, real sockets, via tick/refresh ----
+
+    fn push_running(sup: &mut Supervisor, name: &str, script: &str) {
+        let mut plug = ManagedPlugin::new(fake_record(name, &[]));
+        plug.state = PluginState::Running;
+        plug.started_at = Some(Instant::now());
+        plug.child = Some(
+            Command::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sh"),
+        );
+        sup.plugins.push(plug);
+    }
+
+    fn bind_stuck(root: &CrustRoot, name: &str) -> UnixListener {
+        UnixListener::bind(root.var_run_dir().join(format!("{name}.sock"))).expect("bind socket")
+    }
+
+    fn set_grace_secs(root: &CrustRoot, name: &str, secs: u64) {
+        let path = root.plugin_defaults_path(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            path,
+            format!("[supervisor]\nstop_grace_timeout_secs = {secs}\n"),
+        )
+        .expect("grace");
+    }
+
+    fn tick(sup: &mut Supervisor) {
+        sup.last_health_poll = Instant::now() - HEALTH_POLL_INTERVAL;
+        sup.tick_plugins();
+    }
+
+    fn make_overdue(sup: &mut Supervisor, idx: usize) {
+        sup.plugins[idx].unresponsive_since = Some(Instant::now() - UNRESPONSIVE_RESTART_AFTER);
+    }
+
+    /// Answers every control request on `listener` until dropped.
+    struct FakeControl {
+        stop: std::sync::Arc<AtomicBool>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakeControl {
+        fn serve(listener: UnixListener, ok: bool, status: &'static str) -> Self {
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let flag = std::sync::Arc::clone(&stop);
+            listener.set_nonblocking(true).expect("nonblocking");
+            let join = thread::spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = (|| -> Result<(), IpcError> {
+                        let (mut conn, _) = accept_uds(stream, &Handshake::new("fake-plugin"))?;
+                        let _: (u16, u8, ControlRequest) = conn.recv_json()?;
+                        let resp = ControlResponse {
+                            ok,
+                            plugin: "fake".to_string(),
+                            status: status.to_string(),
+                            pid: 0,
+                            uptime_secs: 0,
+                            inventory: Default::default(),
+                            assigned_stations: Vec::new(),
+                            fencing_generation: 0,
+                            scope_rules: Vec::new(),
+                            visible_stations: Vec::new(),
+                            message: None,
+                        };
+                        conn.send_json(TOPIC_CONTROL_RESP, &resp)
+                    })();
+                }
+            });
+            Self {
+                stop,
+                join: Some(join),
+            }
+        }
+    }
+
+    impl Drop for FakeControl {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[test]
+    fn sigterm_ignoring_plugin_is_sigkilled_after_grace_without_blocking_ticks() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        set_grace_secs(&root, "stubborn", 3);
+
+        let _stuck = bind_stuck(&root, "stubborn");
+        let armed = tmp.path().join("armed");
+        push_running(
+            &mut sup,
+            "stubborn",
+            &format!(
+                "trap '' TERM; : > '{}'; while :; do sleep 1; done",
+                armed.display()
+            ),
+        );
+        let pid = sup.plugins[0].child.as_ref().expect("child").id();
+        let wait = Instant::now() + Duration::from_secs(5);
+        while !armed.exists() {
+            assert!(Instant::now() < wait, "script never armed its trap");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        make_overdue(&mut sup, 0);
+        let term_at = Instant::now();
+        let max_tick = Duration::from_secs(2); // grace is 3s: a blocking wait would exceed this
+        let mut sigkilled = false;
+        while sup.plugins[0].state != PluginState::Backoff {
+            assert!(
+                term_at.elapsed() < Duration::from_secs(15),
+                "stubborn plugin was never restarted"
+            );
+            let t = Instant::now();
+            tick(&mut sup);
+            assert!(t.elapsed() < max_tick, "tick blocked for {:?}", t.elapsed());
+            if sup.plugins[0].term_deadline.is_some() && !sigkilled {
+                // Still inside the grace window: SIGTERM was sent but the plugin ignored it.
+                if term_at.elapsed() < Duration::from_millis(2500) {
+                    assert_eq!(sup.plugins[0].state, PluginState::Running);
+                    assert!(pid_alive(pid), "killed before its stop grace expired");
+                }
+                sigkilled = true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            term_at.elapsed() >= Duration::from_secs(3),
+            "SIGKILL arrived before the stop grace: {:?}",
+            term_at.elapsed()
+        );
+        assert!(!pid_alive(pid));
+        assert_eq!(sup.plugins[0].restart_count, 1);
+        let log = fs::read_to_string(plugin_log_path(&root, "stubborn")).expect("log");
+        assert!(log.contains("sending SIGKILL"), "log: {log}");
+    }
+
+    #[test]
+    fn plugin_that_recovers_before_the_threshold_is_not_restarted() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        let listener = bind_stuck(&root, "flaky");
+        push_running(&mut sup, "flaky", "sleep 600");
+        let pid = sup.plugins[0].child.as_ref().expect("child").id();
+        tick(&mut sup);
+        assert!(sup.plugins[0].unresponsive_since.is_some());
+
+        // Nearly overdue, then the control loop comes back.
+        sup.plugins[0].unresponsive_since =
+            Some(Instant::now() - (UNRESPONSIVE_RESTART_AFTER - Duration::from_secs(10)));
+        let _server = FakeControl::serve(listener, true, "healthy");
+        tick(&mut sup);
+
+        let p = &sup.plugins[0];
+        assert!(p.healthy);
+        assert!(
+            p.unresponsive_since.is_none(),
+            "recovery must clear the mark"
+        );
+        assert!(p.term_deadline.is_none());
+        assert_eq!(p.state, PluginState::Running);
+        assert_eq!(p.restart_count, 0);
+        assert!(pid_alive(pid));
+        stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
+    }
+
+    #[test]
+    fn plugin_that_removes_its_socket_after_answering_is_restarted() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        let sock = root.var_run_dir().join("vanisher.sock");
+        let server = FakeControl::serve(bind_stuck(&root, "vanisher"), true, "healthy");
+        push_running(&mut sup, "vanisher", "sleep 600");
+        tick(&mut sup);
+        assert!(sup.plugins[0].healthy && sup.plugins[0].control_seen);
+
+        drop(server);
+        fs::remove_file(&sock).expect("remove socket");
+        tick(&mut sup);
+        assert!(!sup.plugins[0].healthy);
+        assert!(
+            sup.plugins[0].unresponsive_since.is_some(),
+            "a vanished socket after a first answer must count as unresponsive"
+        );
+        assert_eq!(sup.plugins[0].state, PluginState::Running, "too early");
+
+        make_overdue(&mut sup, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sup.plugins[0].state != PluginState::Backoff {
+            assert!(Instant::now() < deadline, "plugin was not restarted");
+            tick(&mut sup);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sup.plugins[0].restart_count, 1);
+    }
+
+    #[test]
+    fn plugin_answering_unhealthy_is_marked_but_never_restarted() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        // One reports `ok:false` in a normal response, the other an `error` response.
+        let _degraded = FakeControl::serve(bind_stuck(&root, "degraded"), false, "degraded");
+        let _errored = FakeControl::serve(bind_stuck(&root, "errored"), false, "error");
+        push_running(&mut sup, "degraded", "sleep 600");
+        push_running(&mut sup, "errored", "sleep 600");
+        for p in &mut sup.plugins {
+            p.healthy = true;
+        }
+
+        for _ in 0..3 {
+            tick(&mut sup);
+            make_overdue(&mut sup, 0);
+            make_overdue(&mut sup, 1);
+        }
+        tick(&mut sup);
+        for p in &sup.plugins {
+            let name = &p.record.name;
+            assert!(!p.healthy, "{name} must be marked unhealthy");
+            assert!(p.control_seen, "{name} did answer");
+            assert!(p.unresponsive_since.is_none(), "{name} is responsive");
+            assert!(p.term_deadline.is_none(), "{name} must not be terminated");
+            assert_eq!(p.state, PluginState::Running, "{name} must not restart");
+            assert_eq!(p.restart_count, 0);
+        }
+        for p in &mut sup.plugins {
+            stop_managed_plugin(&root, p, Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn refresh_status_does_not_probe_a_plugin_being_terminated() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        set_grace_secs(&root, "dying", 30);
+
+        let listener = bind_stuck(&root, "dying");
+        listener.set_nonblocking(true).expect("nonblocking");
+        push_running(&mut sup, "dying", "trap '' TERM; while :; do sleep 1; done");
+        sup.plugins[0].term_deadline = Some(Instant::now() + Duration::from_secs(30));
+        let since = Instant::now() - Duration::from_secs(31);
+        sup.plugins[0].unresponsive_since = Some(since);
+
+        sup.refresh_status();
+        tick(&mut sup);
+
+        assert!(
+            listener.accept().is_err(),
+            "a plugin being terminated was probed"
+        );
+        assert_eq!(sup.plugins[0].unresponsive_since, Some(since));
+        assert_eq!(sup.plugins[0].state, PluginState::Running);
+        stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_millis(100));
+    }
+
+    #[test]
+    fn repeated_hang_restarts_count_once_and_reset_backoff_after_long_uptime() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        let _stuck = bind_stuck(&root, "hangs-again");
+        push_running(&mut sup, "hangs-again", "sleep 600");
+        // An earlier crash loop escalated the backoff; this run lasted well past the reset uptime.
+        sup.plugins[0].backoff_ms = 8_000;
+        sup.plugins[0].started_at = Some(Instant::now() - Duration::from_secs(60));
+        make_overdue(&mut sup, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sup.plugins[0].state != PluginState::Backoff {
+            assert!(Instant::now() < deadline, "plugin was not restarted");
+            tick(&mut sup);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let p = &sup.plugins[0];
+        assert_eq!(p.restart_count, 1, "exactly one restart per hang");
+        assert_eq!(
+            p.backoff_ms,
+            2 * INITIAL_BACKOFF_MS,
+            "a long healthy run must reset the backoff before it doubles"
+        );
+        let due = p.next_restart_at.expect("scheduled");
+        assert!(due <= Instant::now() + Duration::from_millis(INITIAL_BACKOFF_MS));
+    }
+
+    #[test]
+    fn explicit_stop_of_a_plugin_mid_termination_does_not_double_kill() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        set_grace_secs(&root, "stubborn", 1);
+
+        let _stuck = bind_stuck(&root, "stubborn");
+        let armed = tmp.path().join("armed");
+        push_running(
+            &mut sup,
+            "stubborn",
+            &format!(
+                "trap '' TERM; : > '{}'; while :; do sleep 1; done",
+                armed.display()
+            ),
+        );
+        let pid = sup.plugins[0].child.as_ref().expect("child").id();
+        let wait = Instant::now() + Duration::from_secs(5);
+        while !armed.exists() {
+            assert!(Instant::now() < wait, "script never armed its trap");
+            thread::sleep(Duration::from_millis(10));
+        }
+        make_overdue(&mut sup, 0);
+        tick(&mut sup);
+        assert!(sup.plugins[0].term_deadline.is_some(), "SIGTERM not sent");
+
+        sup.stop_selected(&["stubborn".to_string()]);
+        assert_eq!(sup.plugins[0].state, PluginState::Stopped);
+        assert!(sup.plugins[0].child.is_none());
+        assert!(!pid_alive(pid));
+
+        for _ in 0..3 {
+            tick(&mut sup);
+            sup.refresh_status();
+        }
+        assert_eq!(
+            sup.plugins[0].state,
+            PluginState::Stopped,
+            "must stay stopped"
+        );
+        assert_eq!(sup.plugins[0].restart_count, 0);
+    }
+
+    #[test]
+    fn restarted_hung_plugin_gets_a_fresh_run_without_the_stale_socket() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        // A real entrypoint that never binds a control socket.
+        let bin_dir = root.plugins_dir().join("reborn");
+        fs::create_dir_all(&bin_dir).expect("mkdir");
+        let bin = bin_dir.join("reborn");
+        fs::write(&bin, "#!/bin/sh\nexec sleep 600\n").expect("script");
+        fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+
+        let stuck = bind_stuck(&root, "reborn");
+        let sock = root.var_run_dir().join("reborn.sock");
+        push_running(&mut sup, "reborn", "sleep 600");
+        let old_pid = sup.plugins[0].child.as_ref().expect("child").id();
+        make_overdue(&mut sup, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "plugin was not respawned");
+            tick(&mut sup);
+            let p = &sup.plugins[0];
+            if p.state == PluginState::Running && p.restart_count == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let p = &sup.plugins[0];
+        assert_ne!(p.child.as_ref().expect("child").id(), old_pid);
+        assert!(
+            !sock.exists(),
+            "stale socket of the killed instance remains"
+        );
+        assert!(p.unresponsive_since.is_none() && p.term_deadline.is_none());
+        assert!(!p.control_seen);
+
+        // The new instance (no socket yet) must not inherit the old run's unresponsive mark.
+        tick(&mut sup);
+        assert_eq!(sup.plugins[0].state, PluginState::Running);
+        assert!(sup.plugins[0].unresponsive_since.is_none());
+        drop(stuck);
+        stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
+    }
+
     #[test]
     fn compute_start_wait_timeout_scales_with_plugin_count() {
         assert_eq!(compute_start_wait_timeout(0), Duration::from_secs(10));
