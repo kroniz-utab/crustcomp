@@ -1377,13 +1377,15 @@ impl EventGeoFilter {
                 max_radius,
             } => {
                 let dist = haversine_distance_deg(center_lat, center_lon, lat, lon);
+                // Bounds are inclusive; absorb haversine float error (e.g. 3.0000000000000004).
+                const EPS: f64 = 1e-9;
                 if let Some(min_r) = min_radius
-                    && dist < min_r
+                    && dist < min_r - EPS
                 {
                     return false;
                 }
                 if let Some(max_r) = max_radius
-                    && dist > max_r
+                    && dist > max_r + EPS
                 {
                     return false;
                 }

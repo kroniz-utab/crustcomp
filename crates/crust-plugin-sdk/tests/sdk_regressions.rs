@@ -222,3 +222,31 @@ fn oversized_event_notification_is_a_structured_error() {
         "expected LimitExceeded, got {r:?}"
     );
 }
+
+/// Radial bounds are documented inclusive, but haversine float error (3.0000000000000004)
+/// excluded points exactly on the circle.
+#[test]
+fn radial_filter_bounds_are_inclusive() {
+    for k in 1..90 {
+        let max = EventGeoFilter::Radial {
+            lat: 0.0,
+            lon: 0.0,
+            min_radius: None,
+            max_radius: Some(f64::from(k)),
+        };
+        assert!(
+            max.contains(f64::from(k), 0.0),
+            "max_radius {k} excluded its boundary"
+        );
+        let min = EventGeoFilter::Radial {
+            lat: 0.0,
+            lon: 0.0,
+            min_radius: Some(f64::from(k)),
+            max_radius: None,
+        };
+        assert!(
+            min.contains(f64::from(k), 0.0),
+            "min_radius {k} excluded its boundary"
+        );
+    }
+}
