@@ -229,12 +229,12 @@ fn import_etc_configs(
             let global_path = crust_root.global_config_path();
             let mut existing = read_optional_toml_table(&global_path)?;
             deep_merge(&mut existing, parsed);
-            write_toml_table(&global_path, &existing)?;
+            write_toml_table(&global_path, &existing, &[&cfg_path])?;
             report.global_config_imported = true;
         } else {
             validate_segment("plugin", stem)?;
             let plugin_path = crust_root.plugin_override_path(stem);
-            write_toml_table(&plugin_path, &parsed)?;
+            write_toml_table(&plugin_path, &parsed, &[&cfg_path])?;
             report.plugin_configs.push(stem.to_string());
         }
     }
@@ -350,7 +350,7 @@ fn import_key_bindings(
                 let parsed =
                     parse_cfg_file_with_root(&path, Some(canonical_root), &mut report.warnings)?;
                 let wrapped = wrap_binding_table(module_name, parsed, &path, &mut report.warnings);
-                write_toml_table(&crust_root.profile_path(&crust_profile), &wrapped)?;
+                write_toml_table(&crust_root.profile_path(&crust_profile), &wrapped, &[&path])?;
                 known_profiles.insert(crust_profile.clone());
                 report.profiles.push(crust_profile);
             } else if let Some(sta_key) = file_name.strip_prefix("station_") {
@@ -411,6 +411,7 @@ fn import_key_bindings(
         let mut global_profiles = Vec::new();
         let mut module_profiles = Vec::new();
         let mut station_table = toml::Table::new();
+        let mut station_sources: Vec<&Path> = vec![&index_path];
 
         for binding_ref in refs {
             match binding_ref {
@@ -449,6 +450,7 @@ fn import_key_bindings(
                         continue;
                     };
                     referenced_station_files.insert(lookup);
+                    station_sources.push(mod_station_path);
                     let parsed = parse_cfg_file_with_root(
                         mod_station_path,
                         Some(canonical_root),
@@ -480,6 +482,7 @@ fn import_key_bindings(
         write_toml_table(
             &crust_root.station_binding_path(&station_id),
             &station_table,
+            &station_sources,
         )?;
         report.stations.push(station_id);
     }
@@ -737,18 +740,38 @@ fn read_optional_toml_table(path: &Path) -> Result<toml::Table, ConfigError> {
     })
 }
 
-fn write_toml_table(path: &Path, table: &toml::Table) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let serialized = toml::to_string_pretty(table)?;
-    fs::write(path, serialized).map_err(|source| ConfigError::Io {
+/// Write `table` to `path` with the strictest of the `sources` file modes (masked to `0o666`)
+/// and, when `path` already exists, its current mode, so credentials are never widened.
+fn write_toml_table(
+    path: &Path,
+    table: &toml::Table,
+    sources: &[&Path],
+) -> Result<(), ConfigError> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let io_err = |source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
-    })
+    };
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let mut mode = 0o666;
+    for src in sources.iter().copied().chain(path.exists().then_some(path)) {
+        mode &= fs::metadata(src).map_err(io_err)?.permissions().mode();
+    }
+    let serialized = toml::to_string_pretty(table)?;
+    // The temp file is created 0600, so content is never readable wider than the final mode.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_err)?;
+    tmp.write_all(serialized.as_bytes()).map_err(io_err)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(io_err)?;
+    tmp.persist(path).map_err(|e| io_err(e.error))?;
+    Ok(())
 }
 
 /// Parse a SeisComP `.cfg` file (supporting `include` relative to its directory) into a TOML table.

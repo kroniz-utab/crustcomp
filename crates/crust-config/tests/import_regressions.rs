@@ -10,6 +10,21 @@ fn write(p: &Path, s: &str) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, s).unwrap();
 }
+/// Importer must not widen permissions of credential-bearing SeisComP config.
+#[test]
+fn import_does_not_widen_permissions_of_credential_cfg() {
+    let sc = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    let cfg = sc.path().join("etc/scmaster.cfg");
+    write(&cfg, "queue.production.processors.messages.dbstore.db = mysql://sysop:s3cret@localhost/seiscomp\n");
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let root = CrustRoot::from_path(cr.path()).unwrap();
+    import_seiscomp(sc.path(), &root).unwrap();
+    let out = root.plugin_override_path("scmaster");
+    let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode & 0o077, 0, "source was 0600 but imported {} is {mode:o}", out.display());
+}
+
 /// Re-import must succeed when the SeisComP inventory files are read-only (0444).
 #[test]
 fn reimport_with_readonly_inventory_files_succeeds() {
@@ -80,5 +95,20 @@ fn import_refuses_root_nested_in_seiscomp_root() {
     let root = CrustRoot::from_path(sc.path().join("crust")).unwrap();
     assert!(import_seiscomp(sc.path(), &root).is_err());
     assert!(!sc.path().join("crust").exists(), "SeisComP tree was mutated");
+}
+
+/// Merging into an existing stricter `global.toml` must not widen it to the source's mode.
+#[test]
+fn import_keeps_stricter_mode_of_existing_global_toml() {
+    let sc = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    write(&sc.path().join("etc/global.cfg"), "agencyID = GFZ\n");
+    let root = CrustRoot::from_path(cr.path()).unwrap();
+    init_root(&root).unwrap();
+    let global = root.global_config_path();
+    write(&global, "[x]\ny = 1\n");
+    fs::set_permissions(&global, fs::Permissions::from_mode(0o600)).unwrap();
+    import_seiscomp(sc.path(), &root).unwrap();
+    assert_eq!(fs::metadata(&global).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
