@@ -317,6 +317,7 @@ impl Drop for FullBacklog {
 
 fn fill_accept_queue(sock: &std::path::Path) -> FullBacklog {
     use std::os::unix::ffi::OsStrExt;
+    // SAFETY: sockaddr_un is a plain C struct for which all-zero bytes are a valid value.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as _;
     for (i, b) in sock.as_os_str().as_bytes().iter().enumerate() {
@@ -327,6 +328,7 @@ fn fill_accept_queue(sock: &std::path::Path) -> FullBacklog {
         // SAFETY: plain syscalls on a fresh fd and a zero-initialised, NUL-terminated sockaddr_un.
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
         assert!(fd >= 0);
+        // SAFETY: `fd` is the socket just created and `addr` outlives the call.
         let rc = unsafe {
             libc::connect(
                 fd,
@@ -335,6 +337,7 @@ fn fill_accept_queue(sock: &std::path::Path) -> FullBacklog {
             )
         };
         if rc != 0 {
+            // SAFETY: `fd` is owned here and not used after closing.
             unsafe { libc::close(fd) };
             return guard; // EAGAIN: queue full
         }

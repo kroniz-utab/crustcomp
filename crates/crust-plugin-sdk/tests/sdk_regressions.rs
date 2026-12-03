@@ -90,6 +90,35 @@ fn shutdown_is_honoured_while_a_slow_client_drips_a_frame() {
     );
 }
 
+/// A stop request arriving while a client is still inside its handshake budget used to make the
+/// budgeted stream return `Interrupted`, which the frame/handshake readers retry forever: the
+/// runtime spun at 100% CPU and never returned from `run()`.
+#[test]
+fn shutdown_inside_a_clients_budget_returns_promptly() {
+    let (_d, mut rt) = setup("midbudget");
+    rt.bind().unwrap();
+    let sock = rt.socket_path().to_path_buf();
+    let handle = rt.shutdown_handle();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = rt.run();
+        let _ = done_tx.send(());
+    });
+    thread::sleep(Duration::from_millis(100));
+    // Start a handshake but stop after two magic bytes, so the runtime is mid-read.
+    let mut client = UnixStream::connect(&sock).unwrap();
+    client.write_all(&[0x43, 0x43]).unwrap();
+    thread::sleep(Duration::from_millis(40)); // accepted (25 ms step) and well inside 150 ms
+    handle.request_shutdown();
+    // One more byte wakes the blocked read; the runtime's next read then sees the stop flag.
+    client.write_all(&[0x00]).unwrap();
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+        "run() did not return after a shutdown requested inside a client's budget"
+    );
+    drop(client);
+}
+
 /// Dropping an old runtime used to unlink the socket path unconditionally, deleting the socket
 /// that a newer runtime had bound at the same path.
 #[test]

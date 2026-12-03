@@ -65,8 +65,9 @@ impl BudgetedStream {
             return Ok(());
         };
         if self.shutdown.load(Ordering::Acquire) || SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
+            // Not `Interrupted`: `read_exact` and `FrameConn` retry that kind, which would spin.
             return Err(std::io::Error::new(
-                ErrorKind::Interrupted,
+                ErrorKind::TimedOut,
                 "plugin shutdown requested",
             ));
         }
