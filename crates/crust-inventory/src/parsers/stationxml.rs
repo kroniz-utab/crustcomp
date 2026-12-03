@@ -152,8 +152,12 @@ pub(crate) fn parse_stationxml(
                 match name.as_str() {
                     "Network" => {
                         let code = required_attr(&e, "code", "Network", FORMAT, path)?;
-                        let start = attr_value(&e, "startDate", FORMAT, path)?;
-                        let end = attr_value(&e, "endDate", FORMAT, path)?;
+                        let start = normalize_optional_time(
+                            attr_value(&e, "startDate", FORMAT, path)?,
+                            false,
+                        );
+                        let end =
+                            normalize_optional_time(attr_value(&e, "endDate", FORMAT, path)?, true);
                         cur_net = Some(NetworkBuilder {
                             code,
                             description: None,
@@ -172,8 +176,12 @@ pub(crate) fn parse_stationxml(
                                 }
                             })?;
                         let code = required_attr(&e, "code", "Station", FORMAT, path)?;
-                        let start = attr_value(&e, "startDate", FORMAT, path)?;
-                        let end = attr_value(&e, "endDate", FORMAT, path)?;
+                        let start = normalize_optional_time(
+                            attr_value(&e, "startDate", FORMAT, path)?,
+                            false,
+                        );
+                        let end =
+                            normalize_optional_time(attr_value(&e, "endDate", FORMAT, path)?, true);
                         cur_sta = Some(StationBuilder {
                             network: net_code,
                             code,
@@ -195,8 +203,12 @@ pub(crate) fn parse_stationxml(
                             .unwrap_or_default()
                             .trim()
                             .to_string();
-                        let start = attr_value(&e, "startDate", FORMAT, path)?;
-                        let end = attr_value(&e, "endDate", FORMAT, path)?;
+                        let start = normalize_optional_time(
+                            attr_value(&e, "startDate", FORMAT, path)?,
+                            false,
+                        );
+                        let end =
+                            normalize_optional_time(attr_value(&e, "endDate", FORMAT, path)?, true);
                         cur_chan = Some(ChannelBuilder {
                             location,
                             code,

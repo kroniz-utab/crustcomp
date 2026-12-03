@@ -272,8 +272,14 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 } else if let Some(stream) = cur_stream.as_mut() {
                     if parent == Some("stream") && !trimmed.is_empty() {
                         match end_name {
-                            "start" => stream.start = Some(trimmed.to_string()),
-                            "end" => stream.end = Some(trimmed.to_string()),
+                            "start" => {
+                                stream.start =
+                                    normalize_optional_time(Some(trimmed.to_string()), false)
+                            }
+                            "end" => {
+                                stream.end =
+                                    normalize_optional_time(Some(trimmed.to_string()), true)
+                            }
                             "depth" => stream.depth = parse_f64(trimmed, "depth", FORMAT, path)?,
                             "azimuth" => {
                                 stream.azimuth = parse_f64(trimmed, "azimuth", FORMAT, path)?
@@ -316,8 +322,13 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 } else if let Some(sta) = cur_sta.as_mut() {
                     if parent == Some("station") && !trimmed.is_empty() {
                         match end_name {
-                            "start" => sta.start = Some(trimmed.to_string()),
-                            "end" => sta.end = Some(trimmed.to_string()),
+                            "start" => {
+                                sta.start =
+                                    normalize_optional_time(Some(trimmed.to_string()), false)
+                            }
+                            "end" => {
+                                sta.end = normalize_optional_time(Some(trimmed.to_string()), true)
+                            }
                             "description" => sta.site_name = trimmed.to_string(),
                             "place" if sta.site_name.is_empty() => {
                                 sta.site_name = trimmed.to_string()
@@ -337,10 +348,10 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 } else if let Some(net) = cur_net.as_mut() {
                     match (parent, end_name) {
                         (Some("network"), "start") if !trimmed.is_empty() => {
-                            net.start = Some(trimmed.to_string())
+                            net.start = normalize_optional_time(Some(trimmed.to_string()), false)
                         }
                         (Some("network"), "end") if !trimmed.is_empty() => {
-                            net.end = Some(trimmed.to_string())
+                            net.end = normalize_optional_time(Some(trimmed.to_string()), true)
                         }
                         (Some("network"), "description") if !trimmed.is_empty() => {
                             net.description = Some(trimmed.to_string())

@@ -394,10 +394,14 @@ fn parse_b050(payload: &[u8], path: &Path) -> Result<Station, InventoryError> {
         .to_string();
     // Network id lookup (3) + 32-bit word order (4) + 16-bit word order (2) = 9 bytes
     cursor += 9;
-    let start =
-        super::xml_util::nonempty_str(read_tilde_field(payload, &mut cursor, "050.start", path)?);
-    let end =
-        super::xml_util::nonempty_str(read_tilde_field(payload, &mut cursor, "050.end", path)?);
+    let start = super::xml_util::normalize_seed_timestamp(
+        read_tilde_field(payload, &mut cursor, "050.start", path)?,
+        false,
+    );
+    let end = super::xml_util::normalize_seed_timestamp(
+        read_tilde_field(payload, &mut cursor, "050.end", path)?,
+        true,
+    );
     // Update flag (1 byte)
     cursor += 1;
     let network = if payload.len() >= cursor + 2 {
@@ -468,10 +472,14 @@ fn parse_b052(
     // Max clock drift (10) + number of comments (4)
     cursor += 14;
     let _flags = read_tilde_field(payload, &mut cursor, "052.flags", path)?;
-    let start =
-        super::xml_util::nonempty_str(read_tilde_field(payload, &mut cursor, "052.start", path)?);
-    let end =
-        super::xml_util::nonempty_str(read_tilde_field(payload, &mut cursor, "052.end", path)?);
+    let start = super::xml_util::normalize_seed_timestamp(
+        read_tilde_field(payload, &mut cursor, "052.start", path)?,
+        false,
+    );
+    let end = super::xml_util::normalize_seed_timestamp(
+        read_tilde_field(payload, &mut cursor, "052.end", path)?,
+        true,
+    );
 
     let sensor_description = abbreviations.get(&inst_code).cloned().unwrap_or_default();
     let gain_units = units.get(&signal_unit_code).cloned().unwrap_or_default();
