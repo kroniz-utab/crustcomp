@@ -250,3 +250,63 @@ fn radial_filter_bounds_are_inclusive() {
         );
     }
 }
+
+fn ev(id: &str, time_ns: i64, mag: f64) -> EventRecord {
+    EventRecord {
+        public_id: id.into(),
+        preferred_origin_id: None,
+        preferred_magnitude_id: None,
+        preferred_focal_mechanism_id: None,
+        catalog: String::new(),
+        contributor: String::new(),
+        event_type: None,
+        author: String::new(),
+        region_name: String::new(),
+        updated_ns: 0,
+        origins: vec![OriginRecord {
+            public_id: format!("{id}-o"),
+            time_ns,
+            latitude: 0.0,
+            longitude: 0.0,
+            depth_km: None,
+            author: None,
+            agency_id: None,
+            evaluation_mode: None,
+            evaluation_status: None,
+            horizontal_uncertainty_km: None,
+            depth_uncertainty_km: None,
+            time_uncertainty_s: None,
+            used_phase_count: None,
+            used_station_count: None,
+            standard_error: None,
+            azimuthal_gap: None,
+            minimum_distance_deg: None,
+            is_preferred: true,
+        }],
+        magnitudes: vec![MagnitudeRecord {
+            public_id: format!("{id}-m"),
+            origin_id: None,
+            mag_type: "ML".into(),
+            value: mag,
+            uncertainty: None,
+            station_count: None,
+            author: String::new(),
+            is_preferred: true,
+        }],
+        arrivals: vec![],
+        quakeml_event_xml: None,
+    }
+}
+
+/// `total_cmp` ordered -0.0 before 0.0, so equal magnitudes skipped the time tie-break.
+#[test]
+fn negative_zero_magnitude_ties_with_zero() {
+    let mut v = vec![ev("a", 100, 0.0), ev("b", 200, -0.0)];
+    sort_events(&mut v, EventOrderBy::MagnitudeDesc);
+    let ids: Vec<_> = v.iter().map(|e| e.public_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["b", "a"],
+        "equal magnitudes must tie-break on newest time first"
+    );
+}

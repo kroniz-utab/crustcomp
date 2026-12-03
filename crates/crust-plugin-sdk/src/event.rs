@@ -1579,7 +1579,7 @@ pub fn compare_events(a: &EventRecord, b: &EventRecord, order_by: EventOrderBy) 
         }
         EventOrderBy::MagnitudeDesc => {
             let mag_ord = match (finite_mag(a), finite_mag(b)) {
-                (Some(ma), Some(mb)) => mb.total_cmp(&ma),
+                (Some(ma), Some(mb)) => mb.partial_cmp(&ma).unwrap_or(Ordering::Equal),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
@@ -1590,7 +1590,7 @@ pub fn compare_events(a: &EventRecord, b: &EventRecord, order_by: EventOrderBy) 
         }
         EventOrderBy::MagnitudeAsc => {
             let mag_ord = match (finite_mag(a), finite_mag(b)) {
-                (Some(ma), Some(mb)) => ma.total_cmp(&mb),
+                (Some(ma), Some(mb)) => ma.partial_cmp(&mb).unwrap_or(Ordering::Equal),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
