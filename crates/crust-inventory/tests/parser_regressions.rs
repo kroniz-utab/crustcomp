@@ -196,3 +196,36 @@ fn seed_blank_network_code_is_same_in_both_tiers() {
     let t2 = parse_response_inventory_bytes(p, &b).unwrap();
     assert_eq!(t1.networks[0].code, t2.networks[0].code);
 }
+
+/// The XML root element is found even behind a prolog longer than any fixed scan window.
+#[test]
+fn detect_format_finds_root_after_long_leading_comment() {
+    let xml = stationxml("", "").replacen(
+        "<FDSNStationXML",
+        &format!("<!-- {} -->\n<FDSNStationXML", "license ".repeat(700)),
+        1,
+    );
+    assert_eq!(
+        detect_format(Some(Path::new("a.xml")), xml.as_bytes()).unwrap(),
+        InventoryFormat::StationXml
+    );
+    let sc = sc3ml("2010-01-01T00:00:00Z", "", "").replacen(
+        "<seiscomp",
+        &format!(
+            "<!DOCTYPE x>\u{feff}<!-- {} -->\n<seiscomp",
+            "c".repeat(9000)
+        ),
+        1,
+    );
+    assert_eq!(
+        detect_format(None, sc.as_bytes()).unwrap(),
+        InventoryFormat::Sc3ml
+    );
+}
+
+/// A StationXML-looking word in a comment must not make an unrelated XML file StationXML.
+#[test]
+fn detect_format_ignores_root_names_inside_comments() {
+    let xml = r#"<?xml version="1.0"?><!-- <FDSNStationXML> --><other/>"#;
+    assert!(detect_format(None, xml.as_bytes()).is_err());
+}

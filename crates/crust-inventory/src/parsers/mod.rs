@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::Path;
 
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
 use crate::error::InventoryError;
 use crate::model::InventorySnapshot;
 use crate::parsers::xml_util::format_system_time_iso;
@@ -38,16 +41,10 @@ impl InventoryFormat {
 pub fn detect_format(path: Option<&Path>, bytes: &[u8]) -> Result<InventoryFormat, InventoryError> {
     let display_path = path.unwrap_or_else(|| Path::new("<memory>"));
 
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.starts_with('<') {
-            if contains_tag(trimmed, "FDSNStationXML") {
-                return Ok(InventoryFormat::StationXml);
-            }
-            if contains_tag(trimmed, "seiscomp") || contains_tag(trimmed, "Inventory") {
-                return Ok(InventoryFormat::Sc3ml);
-            }
-        }
+    match xml_root_name(bytes).as_deref() {
+        Some("FDSNStationXML") => return Ok(InventoryFormat::StationXml),
+        Some("seiscomp" | "Inventory") => return Ok(InventoryFormat::Sc3ml),
+        _ => {}
     }
 
     if seed::looks_like_seed_volume(bytes) {
@@ -68,13 +65,23 @@ pub fn detect_format(path: Option<&Path>, bytes: &[u8]) -> Result<InventoryForma
     })
 }
 
-fn contains_tag(xml: &str, tag: &str) -> bool {
-    let mut end = xml.len().min(4096);
-    while end > 0 && !xml.is_char_boundary(end) {
-        end -= 1;
+/// Local name of the first start element, skipping BOM, prolog, comments, PIs and DOCTYPE.
+fn xml_root_name(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.trim_ascii_start().first() != Some(&b'<') {
+        return None;
     }
-    let prefix = &xml[..end];
-    prefix.contains(&format!("<{tag}")) || prefix.contains(&format!(":{tag}"))
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf).ok()? {
+            Event::Start(e) | Event::Empty(e) => {
+                return Some(e.local_name().as_ref().to_string());
+            }
+            Event::Eof => return None,
+            _ => buf.clear(),
+        }
+    }
 }
 
 /// Parse an Inventory payload from raw bytes, auto-detecting the native format.
