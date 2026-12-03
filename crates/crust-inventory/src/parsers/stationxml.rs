@@ -84,6 +84,8 @@ struct StationBuilder {
     start: Option<String>,
     end: Option<String>,
     channels: Vec<Channel>,
+    has_latitude: bool,
+    has_longitude: bool,
 }
 
 impl StationBuilder {
@@ -122,6 +124,27 @@ impl NetworkBuilder {
     }
 }
 
+/// `<Latitude>`/`<Longitude>` are mandatory in StationXML; never default a station to (0, 0).
+fn require_coordinates(
+    network: &str,
+    station: &str,
+    has_latitude: bool,
+    has_longitude: bool,
+    path: &Path,
+) -> Result<(), InventoryError> {
+    let missing = match (has_latitude, has_longitude) {
+        (true, true) => return Ok(()),
+        (false, true) => "Latitude",
+        (true, false) => "Longitude",
+        (false, false) => "Latitude and Longitude",
+    };
+    Err(InventoryError::Parse {
+        format: FORMAT,
+        path: path.to_path_buf(),
+        reason: format!("station {network}.{station} is missing required <{missing}>"),
+    })
+}
+
 pub(crate) fn parse_stationxml(
     xml: &str,
     path: &Path,
@@ -152,8 +175,12 @@ pub(crate) fn parse_stationxml(
                 match name.as_str() {
                     "Network" => {
                         let code = required_attr(&e, "code", "Network", FORMAT, path)?;
-                        let start = attr_value(&e, "startDate", FORMAT, path)?;
-                        let end = attr_value(&e, "endDate", FORMAT, path)?;
+                        let start = normalize_optional_time(
+                            attr_value(&e, "startDate", FORMAT, path)?,
+                            false,
+                        );
+                        let end =
+                            normalize_optional_time(attr_value(&e, "endDate", FORMAT, path)?, true);
                         cur_net = Some(NetworkBuilder {
                             code,
                             description: None,
@@ -172,8 +199,12 @@ pub(crate) fn parse_stationxml(
                                 }
                             })?;
                         let code = required_attr(&e, "code", "Station", FORMAT, path)?;
-                        let start = attr_value(&e, "startDate", FORMAT, path)?;
-                        let end = attr_value(&e, "endDate", FORMAT, path)?;
+                        let start = normalize_optional_time(
+                            attr_value(&e, "startDate", FORMAT, path)?,
+                            false,
+                        );
+                        let end =
+                            normalize_optional_time(attr_value(&e, "endDate", FORMAT, path)?, true);
                         cur_sta = Some(StationBuilder {
                             network: net_code,
                             code,
@@ -195,8 +226,12 @@ pub(crate) fn parse_stationxml(
                             .unwrap_or_default()
                             .trim()
                             .to_string();
-                        let start = attr_value(&e, "startDate", FORMAT, path)?;
-                        let end = attr_value(&e, "endDate", FORMAT, path)?;
+                        let start = normalize_optional_time(
+                            attr_value(&e, "startDate", FORMAT, path)?,
+                            false,
+                        );
+                        let end =
+                            normalize_optional_time(attr_value(&e, "endDate", FORMAT, path)?, true);
                         cur_chan = Some(ChannelBuilder {
                             location,
                             code,
@@ -317,9 +352,11 @@ pub(crate) fn parse_stationxml(
                     match (parent, end_name) {
                         (Some("Station"), "Latitude") if !trimmed.is_empty() => {
                             sta.latitude = parse_f64(trimmed, "Latitude", FORMAT, path)?;
+                            sta.has_latitude = true;
                         }
                         (Some("Station"), "Longitude") if !trimmed.is_empty() => {
                             sta.longitude = parse_f64(trimmed, "Longitude", FORMAT, path)?;
+                            sta.has_longitude = true;
                         }
                         (Some("Station"), "Elevation") if !trimmed.is_empty() => {
                             sta.elevation = parse_f64(trimmed, "Elevation", FORMAT, path)?;
@@ -351,6 +388,13 @@ pub(crate) fn parse_stationxml(
                     }
                     "Station" => {
                         if let (Some(net), Some(sta)) = (cur_net.as_mut(), cur_sta.take()) {
+                            require_coordinates(
+                                &net.code,
+                                &sta.code,
+                                sta.has_latitude,
+                                sta.has_longitude,
+                                path,
+                            )?;
                             net.stations.push(sta.build());
                         }
                     }
@@ -891,6 +935,8 @@ fn filter_input_units(filter: &ResponseFilter) -> String {
 #[derive(Default)]
 struct RespStationBuilder {
     station: ResponseStation,
+    has_latitude: bool,
+    has_longitude: bool,
 }
 
 #[derive(Default)]
@@ -1196,6 +1242,8 @@ pub(crate) fn parse_stationxml_responses(
                         historical_code,
                         ..ResponseStation::default()
                     },
+                    has_latitude: false,
+                    has_longitude: false,
                 });
             }
             "Channel" => {
@@ -1909,9 +1957,11 @@ pub(crate) fn parse_stationxml_responses(
             match (parent, end_name) {
                 (Some("Station"), "Latitude") if !trimmed.is_empty() => {
                     sta.station.latitude = parse_f64(trimmed, "Latitude", FORMAT, st.path)?;
+                    sta.has_latitude = true;
                 }
                 (Some("Station"), "Longitude") if !trimmed.is_empty() => {
                     sta.station.longitude = parse_f64(trimmed, "Longitude", FORMAT, st.path)?;
+                    sta.has_longitude = true;
                 }
                 (Some("Station"), "Elevation") if !trimmed.is_empty() => {
                     sta.station.elevation = parse_f64(trimmed, "Elevation", FORMAT, st.path)?;
@@ -1945,6 +1995,13 @@ pub(crate) fn parse_stationxml_responses(
                 }
                 (_, "Station") => {
                     if let (Some(net), Some(sta)) = (st.cur_net.as_mut(), st.cur_sta.take()) {
+                        require_coordinates(
+                            &sta.station.network,
+                            &sta.station.code,
+                            sta.has_latitude,
+                            sta.has_longitude,
+                            st.path,
+                        )?;
                         net.network.stations.push(sta.station);
                     }
                 }
