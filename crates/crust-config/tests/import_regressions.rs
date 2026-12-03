@@ -10,6 +10,7 @@ fn write(p: &Path, s: &str) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, s).unwrap();
 }
+
 /// Importer must not widen permissions of credential-bearing SeisComP config.
 #[test]
 fn import_does_not_widen_permissions_of_credential_cfg() {
@@ -88,6 +89,20 @@ fn shm_dir_stable_before_and_after_root_exists() {
     init_root(&root).unwrap();
     let after = root.shm_dir();
     assert_eq!(before, after);
+}
+
+/// `--set 'port = 18000'` (spaces around '=') must either be rejected or trimmed; it must not
+/// create a key literally named "port " that no plugin reads.
+#[test]
+fn cli_override_with_spaces_around_equals_is_not_a_phantom_key() {
+    if let Ok(o) = CliOverride::parse("port = 18000") {
+        assert_eq!(
+            o.path,
+            vec!["port".to_string()],
+            "phantom key: {:?}",
+            o.path
+        );
+    }
 }
 
 /// `--root /opt/seiscomp import seiscomp /opt/seiscomp` (in-place migration): the source
@@ -264,3 +279,8 @@ fn import_survives_non_utf8_station_index_with_warning() {
     );
 }
 
+/// Whitespace-only key segments are rejected, as empty ones already were.
+#[test]
+fn cli_override_rejects_blank_key_segment() {
+    assert!(CliOverride::parse("a. =1").is_err());
+}
