@@ -19,6 +19,7 @@ pub use transport::{
     accept_tls_with_timeout, accept_uds, accept_uds_with_timeout, bind_uds_listener, connect_tls,
     connect_tls_with_timeout, connect_uds, connect_uds_with_timeout, tls_client_config_from_ca_pem,
     tls_client_config_mtls, tls_server_config_from_pem, tls_server_config_mtls,
+    verify_uds_peer_cred,
 };
 
 #[cfg(test)]
@@ -266,8 +267,17 @@ mod tests {
                 other => panic!("expected old-{i}, got {other:?}"),
             }
         }
+        // Once drained, the old reader follows the latest generation instead of stalling.
         assert_eq!(
-            old_reader.try_read().expect("old empty"),
+            old_reader.try_read().expect("restart gap"),
+            ReadOutcome::OverrunGap { missed: 0 }
+        );
+        match old_reader.try_read().expect("read latest via old reader") {
+            ReadOutcome::Frame(f) => assert_eq!(f.payload, b"gen-4-pkt-0"),
+            other => panic!("expected gen-4-pkt-0, got {other:?}"),
+        }
+        assert_eq!(
+            old_reader.try_read().expect("old reader caught up"),
             ReadOutcome::Empty
         );
 
@@ -345,16 +355,13 @@ mod tests {
                 "expected timeout Io error on server side, got {err:?}"
             );
 
-            // 3. Verify default connect_uds / accept_uds configure non-None timeouts on stream.
+            // 3. Default connect_uds / accept_uds only guard the handshake: no timeout afterwards.
             let (stream3, _) = listener.accept().expect("accept 3");
             let (conn3, _) = accept_uds(stream3, &Handshake::new("server")).expect("accept 3");
-            assert_eq!(
-                conn3.get_ref().read_timeout().expect("read_timeout"),
-                Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT)
-            );
+            assert_eq!(conn3.get_ref().read_timeout().expect("read_timeout"), None);
             assert_eq!(
                 conn3.get_ref().write_timeout().expect("write_timeout"),
-                Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT)
+                None
             );
         });
 
@@ -386,14 +393,8 @@ mod tests {
 
         // Normal connection for step 3.
         let (conn, _) = connect_uds(&sock_path, &Handshake::new("client")).expect("connect 3");
-        assert_eq!(
-            conn.get_ref().read_timeout().expect("read_timeout"),
-            Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT)
-        );
-        assert_eq!(
-            conn.get_ref().write_timeout().expect("write_timeout"),
-            Some(DEFAULT_UDS_HANDSHAKE_TIMEOUT)
-        );
+        assert_eq!(conn.get_ref().read_timeout().expect("read_timeout"), None);
+        assert_eq!(conn.get_ref().write_timeout().expect("write_timeout"), None);
 
         server.join().expect("server join");
     }
@@ -634,17 +635,17 @@ mod tests {
                 "expected timeout Io error on TLS server side, got {err:?}"
             );
 
-            // 3. Default accept_tls configures DEFAULT_TLS_HANDSHAKE_TIMEOUT when unset.
+            // 3. Default accept_tls only guards the handshake: no timeout afterwards.
             let (tcp3, _) = listener.accept().expect("accept 3");
             let (conn3, _) = accept_tls(tcp3, server_cfg_clone, &Handshake::new("tls-server"))
                 .expect("accept 3");
             assert_eq!(
                 conn3.get_ref().sock.read_timeout().expect("read_timeout"),
-                Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+                None
             );
             assert_eq!(
                 conn3.get_ref().sock.write_timeout().expect("write_timeout"),
-                Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+                None
             );
         });
 
@@ -676,7 +677,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         drop(frozen_client);
 
-        // Step 3: normal connect_tls sets DEFAULT_TLS_HANDSHAKE_TIMEOUT.
+        // Step 3: default connect_tls only guards the handshake: no timeout afterwards.
         let (conn, _) = connect_tls(
             &addr,
             "localhost",
@@ -686,11 +687,11 @@ mod tests {
         .expect("connect 3");
         assert_eq!(
             conn.get_ref().sock.read_timeout().expect("read_timeout"),
-            Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+            None
         );
         assert_eq!(
             conn.get_ref().sock.write_timeout().expect("write_timeout"),
-            Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+            None
         );
 
         // Zero timeout is rejected cleanly.

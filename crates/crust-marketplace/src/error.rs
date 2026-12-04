@@ -137,6 +137,33 @@ pub enum MarketplaceError {
         plugin: String,
     },
 
+    /// A catalog's `public_key` is not 64 hex characters (32 bytes).
+    #[error(
+        "marketplace '{marketplace}' has an invalid public_key '{found}': expected 64 hex characters"
+    )]
+    InvalidPublicKey {
+        /// Marketplace alias name.
+        marketplace: String,
+        /// Offending value.
+        found: String,
+    },
+
+    /// A synced catalog's `public_key` differs from (or drops) the key pinned when the
+    /// Marketplace was added.
+    #[error(
+        "marketplace '{marketplace}' public_key changed (pinned {pinned}, catalog has {found}); \
+         if the publisher really rotated keys, run `crustcomp marketplace remove {marketplace}` \
+         and add it again"
+    )]
+    PublicKeyChanged {
+        /// Marketplace alias name.
+        marketplace: String,
+        /// Key pinned at `marketplace add` time.
+        pinned: String,
+        /// Key in the newly fetched catalog (`none` when dropped).
+        found: String,
+    },
+
     /// Ed25519 signature verification failed or was malformed.
     #[error("integrity gate rejected '{plugin}': invalid Ed25519 signature ({reason})")]
     InvalidSignature {

@@ -175,6 +175,11 @@ impl Frame {
     }
 
     /// Read length-prefixed binary frame from `reader`.
+    ///
+    /// Not resumable: if `reader` fails (e.g. a read timeout) after consuming part of a frame,
+    /// those bytes are lost and the stream is desynchronised. Use
+    /// [`FrameConn::recv_frame`](crate::FrameConn::recv_frame), which keeps partial frames
+    /// across timeouts, for streams with read timeouts.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self, IpcError> {
         let mut len_buf = [0u8; 4];
         reader.read_exact(&mut len_buf)?;
@@ -182,6 +187,8 @@ impl Frame {
     }
 
     /// Read the next frame, returning `Ok(None)` on clean EOF at a frame boundary.
+    ///
+    /// Not resumable, see [`Frame::read_from`].
     pub fn try_read_from<R: Read>(reader: &mut R) -> Result<Option<Self>, IpcError> {
         let mut len_buf = [0u8; 4];
         loop {
@@ -189,6 +196,8 @@ impl Frame {
                 Ok(0) => return Ok(None),
                 Ok(_) => break,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                // rustls reports a TCP close without close_notify as UnexpectedEof.
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(err) => return Err(IpcError::Io(err)),
             }
         }
@@ -196,7 +205,8 @@ impl Frame {
         Self::read_frame_body(reader, len_buf).map(Some)
     }
 
-    fn read_frame_body<R: Read>(reader: &mut R, len_buf: [u8; 4]) -> Result<Self, IpcError> {
+    /// Validate a big-endian body length prefix and return the payload length it implies.
+    pub(crate) fn payload_len_from_prefix(len_buf: [u8; 4]) -> Result<usize, IpcError> {
         let body_len = usize::try_from(u32::from_be_bytes(len_buf))
             .map_err(|_| IpcError::MalformedFrame("frame length overflows usize".to_string()))?;
         if body_len < 3 {
@@ -211,6 +221,11 @@ impl Frame {
                 max: MAX_FRAME_PAYLOAD_LEN,
             });
         }
+        Ok(payload_len)
+    }
+
+    fn read_frame_body<R: Read>(reader: &mut R, len_buf: [u8; 4]) -> Result<Self, IpcError> {
+        let payload_len = Self::payload_len_from_prefix(len_buf)?;
         let mut meta = [0u8; 3];
         reader.read_exact(&mut meta)?;
         let topic_id = u16::from_be_bytes([meta[0], meta[1]]);

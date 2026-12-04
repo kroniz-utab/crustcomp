@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::Path;
 
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
 use crate::error::InventoryError;
 use crate::model::InventorySnapshot;
 use crate::parsers::xml_util::format_system_time_iso;
@@ -38,16 +41,10 @@ impl InventoryFormat {
 pub fn detect_format(path: Option<&Path>, bytes: &[u8]) -> Result<InventoryFormat, InventoryError> {
     let display_path = path.unwrap_or_else(|| Path::new("<memory>"));
 
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.starts_with('<') {
-            if contains_tag(trimmed, "FDSNStationXML") {
-                return Ok(InventoryFormat::StationXml);
-            }
-            if contains_tag(trimmed, "seiscomp") || contains_tag(trimmed, "Inventory") {
-                return Ok(InventoryFormat::Sc3ml);
-            }
-        }
+    match xml_root_name(bytes).as_deref() {
+        Some("FDSNStationXML") => return Ok(InventoryFormat::StationXml),
+        Some("seiscomp" | "Inventory") => return Ok(InventoryFormat::Sc3ml),
+        _ => {}
     }
 
     if seed::looks_like_seed_volume(bytes) {
@@ -68,13 +65,53 @@ pub fn detect_format(path: Option<&Path>, bytes: &[u8]) -> Result<InventoryForma
     })
 }
 
-fn contains_tag(xml: &str, tag: &str) -> bool {
-    let mut end = xml.len().min(4096);
-    while end > 0 && !xml.is_char_boundary(end) {
-        end -= 1;
+/// Local name of the first start element, skipping BOM, prolog, comments, PIs and DOCTYPE.
+fn xml_root_name(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.trim_ascii_start().first() != Some(&b'<') {
+        return None;
     }
-    let prefix = &xml[..end];
-    prefix.contains(&format!("<{tag}")) || prefix.contains(&format!(":{tag}"))
+    let mut reader = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf).ok()? {
+            Event::Start(e) | Event::Empty(e) => {
+                return Some(e.local_name().as_ref().to_string());
+            }
+            Event::Eof => return None,
+            _ => buf.clear(),
+        }
+    }
+}
+
+/// Decode XML bytes as UTF-8, naming the declared (or invalid) encoding when that is impossible.
+fn xml_text<'a>(
+    format: InventoryFormat,
+    bytes: &'a [u8],
+    path: &Path,
+) -> Result<&'a str, InventoryError> {
+    let declared = Reader::from_reader(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+        .read_event_into(&mut Vec::new())
+        .ok()
+        .and_then(|ev| match ev {
+            Event::Decl(d) => d.encoding()?.ok().map(|e| e.into_owned()),
+            _ => None,
+        });
+    // Pure ASCII is byte-identical in every ASCII-compatible encoding, so only reject real transcoding needs.
+    let non_utf8 = declared.filter(|e| {
+        !bytes.is_ascii()
+            && !["utf-8", "utf8", "us-ascii", "ascii"].contains(&e.to_ascii_lowercase().as_str())
+    });
+    let failure = match (non_utf8, std::str::from_utf8(bytes)) {
+        (Some(name), _) => name,
+        (None, Ok(text)) => return Ok(text),
+        (None, Err(err)) => format!("(invalid UTF-8 at byte {})", err.valid_up_to()),
+    };
+    Err(InventoryError::Parse {
+        format: format.as_str(),
+        path: path.to_path_buf(),
+        reason: format!("unsupported encoding {failure}; convert the file to UTF-8"),
+    })
 }
 
 /// Parse an Inventory payload from raw bytes, auto-detecting the native format.
@@ -86,19 +123,11 @@ pub fn parse_inventory_bytes(
     let format = detect_format(path, bytes)?;
     match format {
         InventoryFormat::StationXml => {
-            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
-                format: format.as_str(),
-                path: display_path.to_path_buf(),
-                reason: format!("invalid UTF-8: {err}"),
-            })?;
+            let text = xml_text(format, bytes, display_path)?;
             stationxml::parse_stationxml(text, display_path)
         }
         InventoryFormat::Sc3ml => {
-            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
-                format: format.as_str(),
-                path: display_path.to_path_buf(),
-                reason: format!("invalid UTF-8: {err}"),
-            })?;
+            let text = xml_text(format, bytes, display_path)?;
             sc3ml::parse_sc3ml(text, display_path)
         }
         InventoryFormat::DatalessSeed => seed::parse_dataless_seed(bytes, display_path),
@@ -123,19 +152,11 @@ fn parse_response_inventory_bytes_with_updated(
     let format = detect_format(path, bytes)?;
     match format {
         InventoryFormat::StationXml => {
-            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
-                format: format.as_str(),
-                path: display_path.to_path_buf(),
-                reason: format!("invalid UTF-8: {err}"),
-            })?;
+            let text = xml_text(format, bytes, display_path)?;
             stationxml::parse_stationxml_responses(text, display_path, updated)
         }
         InventoryFormat::Sc3ml => {
-            let text = std::str::from_utf8(bytes).map_err(|err| InventoryError::Parse {
-                format: format.as_str(),
-                path: display_path.to_path_buf(),
-                reason: format!("invalid UTF-8: {err}"),
-            })?;
+            let text = xml_text(format, bytes, display_path)?;
             sc3ml::parse_sc3ml_responses(text, display_path, updated)
         }
         InventoryFormat::DatalessSeed => {

@@ -7,10 +7,10 @@ pub mod scope;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +23,8 @@ use crust_config::{
 use crust_inventory::{InventoryError, InventoryReader, MmapInventory};
 pub use crust_inventory::{MmapResponseInventory, ResponseInventoryReader};
 use crust_ipc::{
-    FLAG_ERROR, FLAG_JSON, Frame, Handshake, IpcError, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
-    TOPIC_EVENT, accept_uds, connect_uds,
+    FLAG_ERROR, FLAG_JSON, Frame, FrameConn, Handshake, IpcError, TOPIC_CONTROL_REQ,
+    TOPIC_CONTROL_RESP, TOPIC_EVENT, connect_uds_with_timeout,
 };
 pub use event::{
     ArrivalRecord, CAPABILITY_EVENT_STORE, EventBusNotification, EventErrorCode, EventGeoFilter,
@@ -41,6 +41,74 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Total wall-clock budget for one control connection's handshake plus first request frame.
+/// The loop is single-threaded and probed every 250 ms, so a silent or trickling client must be
+/// dropped quickly; response work after the frame is read is not bounded by this.
+const CONTROL_CONN_BUDGET: Duration = Duration::from_millis(150);
+/// Per-I/O timeout applied once the budget phase is over (response writes).
+const CONTROL_RESPONSE_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Stream wrapper enforcing a wall-clock deadline (and stop requests) across many reads/writes by
+/// re-arming the socket timeouts to the remaining time before every operation.
+struct BudgetedStream {
+    stream: UnixStream,
+    deadline: Option<Instant>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl BudgetedStream {
+    fn arm(&self) -> std::io::Result<()> {
+        // After the budget phase the response must still go out (a `Shutdown` request sets the
+        // stop flag before replying), so neither the deadline nor stop requests apply.
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        if self.shutdown.load(Ordering::Acquire) || SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
+            // Not `Interrupted`: `read_exact` and `FrameConn` retry that kind, which would spin.
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "plugin shutdown requested",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "control connection budget exceeded",
+            ));
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.set_write_timeout(Some(remaining))
+    }
+
+    /// End the budget phase: later I/O (the response) gets a plain per-operation timeout.
+    fn release_budget(&mut self) -> std::io::Result<()> {
+        self.deadline = None;
+        self.stream
+            .set_read_timeout(Some(CONTROL_RESPONSE_IO_TIMEOUT))?;
+        self.stream
+            .set_write_timeout(Some(CONTROL_RESPONSE_IO_TIMEOUT))
+    }
+}
+
+impl Read for BudgetedStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for BudgetedStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     SIGNAL_SHUTDOWN.store(true, Ordering::Relaxed);
@@ -120,8 +188,12 @@ pub enum ControlRequest {
     /// Reload layered configuration and remap `var/cache/inventory.rkyv`.
     Reload,
     /// Update station Assignments at a fencing generation (Issue #7 / `crust-coord`).
+    ///
+    /// Generations start at 1 and must strictly increase: the runtime's initial generation is 0,
+    /// so `generation: 0` (or any value `<=` the current one) is rejected as `stale_generation`.
+    /// An empty `stations` list is a valid assignment that drains every station.
     AssignStations {
-        /// Monotonic fencing generation.
+        /// Monotonic fencing generation (`>= 1`, strictly greater than the current one).
         generation: u64,
         /// Assigned `NET.STA` identifiers.
         stations: Vec<String>,
@@ -447,6 +519,8 @@ pub struct PluginRuntime {
     event_handler: Option<Box<dyn EventStoreHandler>>,
     socket_path: PathBuf,
     listener: Option<UnixListener>,
+    /// `(dev, ino)` of the socket file we bound, so cleanup never unlinks a successor's socket.
+    socket_id: Option<(u64, u64)>,
     started_at: Instant,
     assigned_stations: Option<BTreeSet<String>>,
     fencing_generation: u64,
@@ -475,6 +549,7 @@ impl PluginRuntime {
             event_handler: None,
             socket_path,
             listener: None,
+            socket_id: None,
             started_at: Instant::now(),
             assigned_stations: None,
             fencing_generation: 0,
@@ -585,6 +660,7 @@ impl PluginRuntime {
         }
         let listener = crust_ipc::bind_uds_listener(&self.socket_path)?;
         self.listener = Some(listener);
+        self.socket_id = socket_identity(&self.socket_path);
         log_structured(
             "INFO",
             self.ctx.plugin_name(),
@@ -615,8 +691,6 @@ impl PluginRuntime {
             match accept_res {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     self.handle_connection(stream);
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -690,27 +764,42 @@ impl PluginRuntime {
         self.shutdown.load(Ordering::Acquire) || SIGNAL_SHUTDOWN.load(Ordering::Relaxed)
     }
 
-    fn handle_connection(&mut self, stream: std::os::unix::net::UnixStream) {
+    fn handle_connection(&mut self, stream: UnixStream) {
         let local = Handshake::new(self.ctx.plugin_name());
-        let (mut conn, _peer) = match accept_uds(stream, &local) {
-            Ok(pair) => pair,
-            Err(err) => {
-                log_structured(
-                    "WARN",
-                    self.ctx.plugin_name(),
-                    &format!("control handshake failed: {err}"),
-                );
-                return;
-            }
-        };
+        let mut conn = FrameConn::new(BudgetedStream {
+            stream,
+            deadline: Some(Instant::now() + CONTROL_CONN_BUDGET),
+            shutdown: Arc::clone(&self.shutdown),
+        });
+        let handshake = crust_ipc::verify_uds_peer_cred(&conn.get_ref().stream)
+            .and_then(|()| conn.exchange_handshake(&local));
+        if let Err(err) = handshake {
+            log_structured(
+                "WARN",
+                self.ctx.plugin_name(),
+                &format!("control handshake failed: {err}"),
+            );
+            return;
+        }
 
         let frame = match conn.recv_frame() {
             Ok(frame) => frame,
+            // Budget exceeded or shutdown requested: drop the client without a reply.
+            Err(IpcError::Io(err))
+                if matches!(
+                    err.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) =>
+            {
+                return;
+            }
             Err(err) => {
+                let _ = conn.get_mut().release_budget();
                 self.send_control_error(&mut conn, err.to_string());
                 return;
             }
         };
+        let _ = conn.get_mut().release_budget();
 
         if frame.topic_id == TOPIC_EVENT {
             if let Some(handler) = self.event_handler.as_mut() {
@@ -928,10 +1017,19 @@ impl PluginRuntime {
         self.cleaned_up = true;
         self.shutdown.store(true, Ordering::Release);
         self.hooks.on_shutdown();
-        if self.listener.take().is_some() {
+        if self.listener.take().is_some()
+            && self
+                .socket_id
+                .is_some_and(|id| socket_identity(&self.socket_path) == Some(id))
+        {
             let _ = fs::remove_file(&self.socket_path);
         }
     }
+}
+
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 fn validate_and_dedup_stations(stations: &[String]) -> Result<BTreeSet<String>, String> {
@@ -955,13 +1053,18 @@ pub fn send_control_request(
     client_name: &str,
     request: &ControlRequest,
 ) -> Result<ControlResponse, PluginSdkError> {
-    let (mut conn, _peer) = connect_uds(socket_path, &Handshake::new(client_name))?;
-    let _ = conn
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = conn
-        .get_ref()
-        .set_write_timeout(Some(Duration::from_secs(2)));
+    send_control_request_with_timeout(socket_path, client_name, request, Duration::from_secs(2))
+}
+
+/// [`send_control_request`] with `timeout` bounding the handshake, request write, and response read.
+pub fn send_control_request_with_timeout(
+    socket_path: &Path,
+    client_name: &str,
+    request: &ControlRequest,
+    timeout: Duration,
+) -> Result<ControlResponse, PluginSdkError> {
+    let (mut conn, _peer) =
+        connect_uds_with_timeout(socket_path, &Handshake::new(client_name), timeout)?;
     conn.send_json(TOPIC_CONTROL_REQ, request)?;
     let (topic, _flags, resp): (u16, u8, ControlResponse) = conn.recv_json()?;
     if topic != TOPIC_CONTROL_RESP {

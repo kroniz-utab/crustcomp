@@ -29,6 +29,7 @@ struct SensorMeta {
     description: String,
     model: String,
     unit: String,
+    response_ref: Option<String>,
 }
 
 impl SensorMeta {
@@ -105,10 +106,12 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
 
     let mut sensors: HashMap<String, SensorMeta> = HashMap::new();
     let mut dataloggers: HashMap<String, DataloggerMeta> = HashMap::new();
+    let mut paz_gains: HashMap<String, f64> = HashMap::new();
     let mut networks: Vec<NetworkBuilder> = Vec::new();
 
     let mut cur_sensor: Option<(String, SensorMeta)> = None;
     let mut cur_datalogger: Option<(String, DataloggerMeta)> = None;
+    let mut cur_paz: Option<(String, Option<f64>)> = None;
     let mut cur_net: Option<NetworkBuilder> = None;
     let mut cur_sta: Option<StationBuilder> = None;
     let mut cur_loc: Option<LocationBuilder> = None;
@@ -127,7 +130,21 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 match name.as_str() {
                     "sensor" if cur_stream.is_none() => {
                         if let Some(id) = attr_value(&e, "publicID", FORMAT, path)? {
-                            cur_sensor = Some((id, SensorMeta::default()));
+                            let response_ref = attr_value(&e, "response", FORMAT, path)?
+                                .map(|r| r.trim().to_string())
+                                .filter(|r| !r.is_empty());
+                            cur_sensor = Some((
+                                id,
+                                SensorMeta {
+                                    response_ref,
+                                    ..SensorMeta::default()
+                                },
+                            ));
+                        }
+                    }
+                    "responsePAZ" => {
+                        if let Some(id) = attr_value(&e, "publicID", FORMAT, path)? {
+                            cur_paz = Some((id, None));
                         }
                     }
                     "datalogger" if cur_stream.is_none() => {
@@ -262,8 +279,15 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                             }
                             "model" if !trimmed.is_empty() => sensor.model = trimmed.to_string(),
                             "unit" if !trimmed.is_empty() => sensor.unit = trimmed.to_string(),
+                            "response" if !trimmed.is_empty() => {
+                                sensor.response_ref = Some(trimmed.to_string())
+                            }
                             _ => {}
                         }
+                    }
+                } else if let Some((_, gain)) = cur_paz.as_mut() {
+                    if parent == Some("responsePAZ") && end_name == "gain" && !trimmed.is_empty() {
+                        *gain = Some(parse_f64(trimmed, "gain", FORMAT, path)?);
                     }
                 } else if let Some((_, dl)) = cur_datalogger.as_mut() {
                     if parent == Some("datalogger") && end_name == "gain" && !trimmed.is_empty() {
@@ -272,8 +296,14 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 } else if let Some(stream) = cur_stream.as_mut() {
                     if parent == Some("stream") && !trimmed.is_empty() {
                         match end_name {
-                            "start" => stream.start = Some(trimmed.to_string()),
-                            "end" => stream.end = Some(trimmed.to_string()),
+                            "start" => {
+                                stream.start =
+                                    normalize_optional_time(Some(trimmed.to_string()), false)
+                            }
+                            "end" => {
+                                stream.end =
+                                    normalize_optional_time(Some(trimmed.to_string()), true)
+                            }
                             "depth" => stream.depth = parse_f64(trimmed, "depth", FORMAT, path)?,
                             "azimuth" => {
                                 stream.azimuth = parse_f64(trimmed, "azimuth", FORMAT, path)?
@@ -316,8 +346,13 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 } else if let Some(sta) = cur_sta.as_mut() {
                     if parent == Some("station") && !trimmed.is_empty() {
                         match end_name {
-                            "start" => sta.start = Some(trimmed.to_string()),
-                            "end" => sta.end = Some(trimmed.to_string()),
+                            "start" => {
+                                sta.start =
+                                    normalize_optional_time(Some(trimmed.to_string()), false)
+                            }
+                            "end" => {
+                                sta.end = normalize_optional_time(Some(trimmed.to_string()), true)
+                            }
                             "description" => sta.site_name = trimmed.to_string(),
                             "place" if sta.site_name.is_empty() => {
                                 sta.site_name = trimmed.to_string()
@@ -337,10 +372,10 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 } else if let Some(net) = cur_net.as_mut() {
                     match (parent, end_name) {
                         (Some("network"), "start") if !trimmed.is_empty() => {
-                            net.start = Some(trimmed.to_string())
+                            net.start = normalize_optional_time(Some(trimmed.to_string()), false)
                         }
                         (Some("network"), "end") if !trimmed.is_empty() => {
-                            net.end = Some(trimmed.to_string())
+                            net.end = normalize_optional_time(Some(trimmed.to_string()), true)
                         }
                         (Some("network"), "description") if !trimmed.is_empty() => {
                             net.description = Some(trimmed.to_string())
@@ -350,6 +385,11 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 }
 
                 match end_name {
+                    "responsePAZ" => {
+                        if let Some((id, Some(gain))) = cur_paz.take() {
+                            paz_gains.insert(id, gain);
+                        }
+                    }
                     "sensor" if cur_stream.is_none() => {
                         if let Some((id, sensor)) = cur_sensor.take() {
                             sensors.insert(id, sensor);
@@ -438,9 +478,16 @@ pub(crate) fn parse_sc3ml(xml: &str, path: &Path) -> Result<InventorySnapshot, I
                 } else {
                     sensor_meta.map(|s| s.unit.clone()).unwrap_or_default()
                 };
+                // No stream <gain>: overall sensitivity = sensor PAZ gain x datalogger gain (as Tier 2).
                 let stage_gain = stream
                     .gain
-                    .or_else(|| dl_meta.and_then(|d| d.gain))
+                    .or_else(|| {
+                        let dl_gain = dl_meta.and_then(|d| d.gain)?;
+                        let paz_gain = sensor_meta
+                            .and_then(|s| s.response_ref.as_deref())
+                            .and_then(|id| paz_gains.get(id));
+                        Some(dl_gain * paz_gain.copied().unwrap_or(1.0))
+                    })
                     .unwrap_or(0.0);
 
                 channels.push(Channel {

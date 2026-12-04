@@ -48,7 +48,8 @@ pub enum PluginCommands {
         /// Install every Plugin in the named Bundle from the target Marketplace
         #[arg(long)]
         bundle: bool,
-        /// Override compatibility and integrity gates (for development testing only)
+        /// Skip SHA-256, signature, manifest, and compatibility checks (also overwrites existing installs).
+        /// Never use with archives or Marketplaces from an untrusted or possibly compromised source.
         #[arg(long)]
         force: bool,
     },
@@ -56,7 +57,8 @@ pub enum PluginCommands {
     Upgrade {
         /// Target specifier (<name>@<marketplace> or <path.tar.zst>)
         target: String,
-        /// Override compatibility and integrity gates (for development testing only)
+        /// Skip SHA-256, signature, manifest, and compatibility checks.
+        /// Never use with archives or Marketplaces from an untrusted or possibly compromised source.
         #[arg(long)]
         force: bool,
     },

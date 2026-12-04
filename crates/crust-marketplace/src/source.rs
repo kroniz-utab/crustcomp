@@ -92,11 +92,15 @@ pub fn cached_catalog_path(root: &CrustRoot, name: &str) -> PathBuf {
 }
 
 /// Fetch and validate `marketplace.toml` from `source` and write it into the local cache.
+///
+/// With `pinned_public_key`, a catalog whose `public_key` differs or is missing is rejected
+/// before the cache is touched, so a compromised source cannot re-sign archives with its own key.
 pub fn sync_marketplace_catalog(
     root: &CrustRoot,
     name: &str,
     source: &str,
     kind: MarketplaceKind,
+    pinned_public_key: Option<&str>,
 ) -> Result<MarketplaceCatalog, MarketplaceError> {
     let cache_dir = marketplace_cache_dir(root, name);
     fs::create_dir_all(&cache_dir).map_err(|source_err| MarketplaceError::Io {
@@ -136,6 +140,26 @@ pub fn sync_marketplace_catalog(
             MarketplaceCatalog::from_toml_str(&src_toml, &raw)?
         }
     };
+
+    if let Some(key) = &catalog.marketplace.public_key
+        && !(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(MarketplaceError::InvalidPublicKey {
+            marketplace: name.to_string(),
+            found: key.clone(),
+        });
+    }
+
+    if let Some(pinned) = pinned_public_key {
+        let found = catalog.marketplace.public_key.as_deref();
+        if !found.is_some_and(|key| key.eq_ignore_ascii_case(pinned)) {
+            return Err(MarketplaceError::PublicKeyChanged {
+                marketplace: name.to_string(),
+                pinned: pinned.to_string(),
+                found: found.unwrap_or("none").to_string(),
+            });
+        }
+    }
 
     let cached_toml = cached_catalog_path(root, name);
     let serialized = catalog.to_toml_string()?;
@@ -463,6 +487,8 @@ mod tests {
             name: "httpmkt".to_string(),
             source: "http://127.0.0.1:9999".to_string(),
             kind: MarketplaceKind::Http,
+            public_key: None,
+            key_pinned: true,
         };
         let err = fetch_archive_bytes(&root, &http_mkt, &format!("file://{}", outside.display()))
             .expect_err("reject file:// on http marketplace");
@@ -472,6 +498,8 @@ mod tests {
             name: "gitmkt".to_string(),
             source: "git+https://example.invalid/repo.git".to_string(),
             kind: MarketplaceKind::Git,
+            public_key: None,
+            key_pinned: true,
         };
         let err = fetch_archive_bytes(&root, &git_mkt, &format!("file://{}", outside.display()))
             .expect_err("reject file:// on git marketplace");
@@ -496,6 +524,8 @@ mod tests {
             name: "dirmkt".to_string(),
             source: dir_mkt_path.to_str().expect("utf8").to_string(),
             kind: MarketplaceKind::Directory,
+            public_key: None,
+            key_pinned: true,
         };
 
         // Allowed: file:// inside Directory marketplace
@@ -519,9 +549,14 @@ mod tests {
 
         // Rejected: marketplace.toml symlink escape during sync
         symlink(&outside, dir_mkt_path.join("marketplace.toml")).expect("toml symlink");
-        let err =
-            sync_marketplace_catalog(&root, "dirmkt", &dir_mkt.source, MarketplaceKind::Directory)
-                .expect_err("reject marketplace.toml symlink escape");
+        let err = sync_marketplace_catalog(
+            &root,
+            "dirmkt",
+            &dir_mkt.source,
+            MarketplaceKind::Directory,
+            None,
+        )
+        .expect_err("reject marketplace.toml symlink escape");
         assert!(matches!(err, MarketplaceError::FetchFailed { .. }));
     }
 
