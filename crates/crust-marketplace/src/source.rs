@@ -488,6 +488,7 @@ mod tests {
             source: "http://127.0.0.1:9999".to_string(),
             kind: MarketplaceKind::Http,
             public_key: None,
+            key_pinned: true,
         };
         let err = fetch_archive_bytes(&root, &http_mkt, &format!("file://{}", outside.display()))
             .expect_err("reject file:// on http marketplace");
@@ -498,6 +499,7 @@ mod tests {
             source: "git+https://example.invalid/repo.git".to_string(),
             kind: MarketplaceKind::Git,
             public_key: None,
+            key_pinned: true,
         };
         let err = fetch_archive_bytes(&root, &git_mkt, &format!("file://{}", outside.display()))
             .expect_err("reject file:// on git marketplace");
@@ -523,6 +525,7 @@ mod tests {
             source: dir_mkt_path.to_str().expect("utf8").to_string(),
             kind: MarketplaceKind::Directory,
             public_key: None,
+            key_pinned: true,
         };
 
         // Allowed: file:// inside Directory marketplace
