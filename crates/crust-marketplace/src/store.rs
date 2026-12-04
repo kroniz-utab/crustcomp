@@ -116,6 +116,7 @@ pub fn add_marketplace(
             .marketplace
             .public_key
             .map(|key| key.to_ascii_lowercase()),
+        key_pinned: true,
     };
     reg.marketplaces.push(entry.clone());
     save_marketplaces(root, &reg)?;
@@ -164,39 +165,41 @@ pub fn update_marketplaces(
     first_err.map_or(Ok(updated), Err)
 }
 
-/// Sync one Marketplace against its pinned key; returns `true` when a key was newly pinned.
+/// Sync one Marketplace against its pinned key; returns `true` when the registry entry changed.
 fn sync_pinned(
     root: &CrustRoot,
     mkt: &mut RegisteredMarketplace,
 ) -> Result<bool, MarketplaceError> {
-    // Registries written before key pinning fall back to the last synced catalog's key. With
-    // neither a pin nor a readable cache there is nothing to anchor trust to, so fail closed
-    // instead of trusting whatever key the source presents now.
-    let pinned = match &mkt.public_key {
-        Some(key) => Some(key.clone()),
-        None => {
-            load_cached_catalog(root, &mkt.name)
-                .map_err(|_| MarketplaceError::FetchFailed {
-                    origin: mkt.source.clone(),
-                    reason: format!(
-                        "marketplace '{0}' has no pinned public_key and no cached catalog to derive one from; \
-                         run `crustcomp marketplace remove {0}` and add it again",
-                        mkt.name
-                    ),
-                })?
-                .marketplace
-                .public_key
-        }
+    // Registries written before key pinning (`key_pinned == false`, `public_key == None`) fall
+    // back to the last synced catalog's key. With neither a recorded decision nor a readable cache
+    // there is nothing to anchor trust to, so fail closed instead of trusting whatever key the
+    // source presents now.
+    let pinned = match (&mkt.public_key, mkt.key_pinned) {
+        (Some(key), _) => Some(key.clone()),
+        (None, true) => None,
+        (None, false) => load_cached_catalog(root, &mkt.name)
+            .map_err(|_| MarketplaceError::FetchFailed {
+                origin: mkt.source.clone(),
+                reason: format!(
+                    "marketplace '{0}' has no pinned public_key and no cached catalog to derive one from; \
+                     run `crustcomp marketplace remove {0}` and add it again",
+                    mkt.name
+                ),
+            })?
+            .marketplace
+            .public_key,
     };
     let catalog =
         sync_marketplace_catalog(root, &mkt.name, &mkt.source, mkt.kind, pinned.as_deref())?;
+    let mut changed = !mkt.key_pinned;
+    mkt.key_pinned = true;
     if mkt.public_key.is_none()
         && let Some(key) = catalog.marketplace.public_key
     {
         mkt.public_key = Some(key.to_ascii_lowercase());
-        return Ok(true);
+        changed = true;
     }
-    Ok(false)
+    Ok(changed)
 }
 
 /// Unregister a Marketplace and remove its local catalog cache.
@@ -1096,14 +1099,7 @@ mod tests {
         assert_update_rejected("dropped key");
 
         // Registries written before key pinning existed fall back to the cached catalog's key.
-        let reg_path = marketplaces_registry_path(&root);
-        let legacy: String = fs::read_to_string(&reg_path)
-            .expect("read registry")
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("public_key"))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        fs::write(&reg_path, legacy).expect("write legacy registry");
+        write_legacy_registry_without_pins(&root);
         publish(Some([2; 32]), b"evil-bin");
         assert_update_rejected("legacy registry");
 
@@ -1386,6 +1382,20 @@ mod tests {
         add_marketplace(root, name, dir.to_str().expect("utf8")).expect("add mkt");
     }
 
+    fn write_legacy_registry_without_pins(root: &CrustRoot) {
+        let reg_path = marketplaces_registry_path(root);
+        let legacy: String = fs::read_to_string(&reg_path)
+            .expect("read registry")
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("public_key") && !trimmed.starts_with("key_pinned")
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&reg_path, legacy).expect("write legacy registry");
+    }
+
     fn assert_nothing_installed(root: &CrustRoot, names: &[&str]) {
         for name in names {
             assert!(!root.plugins_dir().join(name).exists(), "{name} installed");
@@ -1493,14 +1503,7 @@ mod tests {
         add_mkt(&root, "local", &mkt);
 
         // Legacy registry (no pin) whose cache has been deleted: nothing to anchor trust to.
-        let reg_path = marketplaces_registry_path(&root);
-        let legacy: String = fs::read_to_string(&reg_path)
-            .expect("read registry")
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("public_key"))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        fs::write(&reg_path, legacy).expect("write legacy registry");
+        write_legacy_registry_without_pins(&root);
         fs::remove_dir_all(marketplace_cache_dir(&root, "local")).expect("drop cache");
         publish_mkt(&mkt, &["seedcrust"], Some([2; 32]), b"evil");
 
@@ -1508,5 +1511,77 @@ mod tests {
         assert_eq!(pinned_key(&root, "local"), None);
         install_target(&root, "seedcrust@local", false, false).expect_err("no install");
         assert_nothing_installed(&root, &["seedcrust"]);
+    }
+
+    #[test]
+    fn unsigned_marketplace_updates_and_recreates_cache_after_cache_wipe() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = init_root(&temp);
+        let mkt = temp.path().join("mkt");
+        publish_mkt(&mkt, &["seedcrust"], None, b"bin-v1");
+        add_mkt(&root, "local", &mkt);
+        assert_eq!(pinned_key(&root, "local"), None);
+
+        fs::remove_dir_all(marketplace_cache_dir(&root, "local")).expect("drop cache");
+        publish_mkt(&mkt, &["seedcrust"], None, b"bin-v2");
+
+        let updated = update_marketplaces(&root, Some("local")).expect("update unsigned");
+        assert_eq!(updated, vec!["local"]);
+        assert!(crate::source::cached_catalog_path(&root, "local").is_file());
+        install_target(&root, "seedcrust@local", false, false).expect("install after cache wipe");
+        assert_eq!(
+            fs::read(root.plugins_dir().join("seedcrust/seedcrust")).expect("installed bin"),
+            b"bin-v2"
+        );
+    }
+
+    #[test]
+    fn signed_marketplace_rejects_rotated_key_even_after_cache_wipe() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = init_root(&temp);
+        let mkt = temp.path().join("mkt");
+        publish_mkt(&mkt, &["seedcrust"], Some([1; 32]), b"good-bin");
+        add_mkt(&root, "local", &mkt);
+        let pinned = pinned_key(&root, "local");
+        assert!(pinned.is_some());
+
+        fs::remove_dir_all(marketplace_cache_dir(&root, "local")).expect("drop cache");
+        publish_mkt(&mkt, &["seedcrust"], Some([2; 32]), b"evil-bin");
+
+        let err = update_marketplaces(&root, Some("local")).expect_err("rotated key must fail");
+        assert!(
+            matches!(err, MarketplaceError::PublicKeyChanged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(pinned_key(&root, "local"), pinned);
+        assert!(!crate::source::cached_catalog_path(&root, "local").is_file());
+        install_target(&root, "seedcrust@local", false, false).expect_err("no install");
+        assert_nothing_installed(&root, &["seedcrust"]);
+    }
+
+    #[test]
+    fn unsigned_marketplace_pins_key_when_later_added_and_rejects_subsequent_rotation() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = init_root(&temp);
+        let mkt = temp.path().join("mkt");
+        publish_mkt(&mkt, &["seedcrust"], None, b"bin-v1");
+        add_mkt(&root, "local", &mkt);
+        assert_eq!(pinned_key(&root, "local"), None);
+
+        // Catalog later introduces a signing key: update pins it.
+        publish_mkt(&mkt, &["seedcrust"], Some([1; 32]), b"bin-v2");
+        update_marketplaces(&root, Some("local")).expect("initial key adoption succeeds");
+        let (expected_key, _) = crate::archive::sign_ed25519_hex(&[1; 32], b"");
+        assert_eq!(pinned_key(&root, "local"), Some(expected_key.clone()));
+
+        // A subsequent update with a different key is rejected.
+        publish_mkt(&mkt, &["seedcrust"], Some([2; 32]), b"evil-bin");
+        let err = update_marketplaces(&root, Some("local"))
+            .expect_err("subsequent key rotation must be rejected");
+        assert!(
+            matches!(err, MarketplaceError::PublicKeyChanged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(pinned_key(&root, "local"), Some(expected_key));
     }
 }
