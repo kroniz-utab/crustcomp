@@ -770,3 +770,32 @@ fn connect_tls_subscriber_survives_idle_longer_than_handshake_timeout() {
     assert_eq!(frame.payload, b"late-tls");
     server.join().unwrap();
 }
+
+/// An accepted TLS server connection idles for longer than the 5 s default handshake timeout.
+#[test]
+fn accept_tls_survives_idle_longer_than_handshake_timeout() {
+    let t = tls_pair();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let addr = t.addr.clone();
+    let client_cfg = Arc::clone(&t.client_cfg);
+    let client = thread::spawn(move || {
+        let (mut conn, _) = connect_tls(&addr, "localhost", client_cfg, &Handshake::new("cli"))
+            .unwrap();
+        thread::sleep(DEFAULT_TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(1));
+        conn.send_frame(&Frame {
+            topic_id: TOPIC_EVENT,
+            flags: FLAG_NONE,
+            payload: b"late-from-client".to_vec(),
+        })
+        .unwrap();
+        let _ = done_rx.recv_timeout(GENEROUS);
+    });
+    let (tcp, _) = t.listener.accept().unwrap();
+    let (mut conn, _) = accept_tls(tcp, t.server_cfg, &Handshake::new("srv")).unwrap();
+    let frame = conn
+        .recv_frame()
+        .expect("idle accept_tls must still receive");
+    assert_eq!(frame.payload, b"late-from-client");
+    done_tx.send(()).unwrap();
+    client.join().unwrap();
+}

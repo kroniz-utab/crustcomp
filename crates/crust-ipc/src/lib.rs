@@ -635,17 +635,17 @@ mod tests {
                 "expected timeout Io error on TLS server side, got {err:?}"
             );
 
-            // 3. Default accept_tls configures DEFAULT_TLS_HANDSHAKE_TIMEOUT when unset.
+            // 3. Default accept_tls only guards the handshake: no timeout afterwards.
             let (tcp3, _) = listener.accept().expect("accept 3");
             let (conn3, _) = accept_tls(tcp3, server_cfg_clone, &Handshake::new("tls-server"))
                 .expect("accept 3");
             assert_eq!(
                 conn3.get_ref().sock.read_timeout().expect("read_timeout"),
-                Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+                None
             );
             assert_eq!(
                 conn3.get_ref().sock.write_timeout().expect("write_timeout"),
-                Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
+                None
             );
         });
 

@@ -781,6 +781,8 @@ pub fn connect_tls_with_timeout(
 
 /// Accept a remote TLS TCP connection and complete the versioned handshake over [`FrameConn`],
 /// configuring [`DEFAULT_TLS_HANDSHAKE_TIMEOUT`] when read/write timeouts are unset.
+/// Timeouts set here are removed again after the handshake; timeouts the caller had already
+/// set remain on the stream.
 pub fn accept_tls(
     tcp: TcpStream,
     config: Arc<ServerConfig>,
@@ -793,18 +795,29 @@ pub fn accept_tls(
     IpcError,
 > {
     tcp.set_nonblocking(false)?;
-    if tcp.read_timeout()?.is_none() {
+    let read_defaulted = tcp.read_timeout()?.is_none();
+    let write_defaulted = tcp.write_timeout()?.is_none();
+    if read_defaulted {
         tcp.set_read_timeout(Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT))?;
     }
-    if tcp.write_timeout()?.is_none() {
+    if write_defaulted {
         tcp.set_write_timeout(Some(DEFAULT_TLS_HANDSHAKE_TIMEOUT))?;
     }
     let deadline = Instant::now() + tcp.read_timeout()?.unwrap_or(DEFAULT_TLS_HANDSHAKE_TIMEOUT);
-    accept_tls_inner(tcp, deadline, config, local)
+    let (conn, peer) = accept_tls_inner(tcp, deadline, config, local)?;
+    // Defaults we set only guard the handshake; timeouts the caller set stay as I/O timeouts.
+    if read_defaulted {
+        conn.stream.sock.set_read_timeout(None)?;
+    }
+    if write_defaulted {
+        conn.stream.sock.set_write_timeout(None)?;
+    }
+    Ok((conn, peer))
 }
 
 /// Accept a remote TLS TCP connection with explicit read and write timeouts
-/// configured before TLS and IPC handshake exchange.
+/// configured before TLS and IPC handshake exchange. The timeout stays on the
+/// returned stream, so it also bounds later reads and writes.
 pub fn accept_tls_with_timeout(
     tcp: TcpStream,
     config: Arc<ServerConfig>,
