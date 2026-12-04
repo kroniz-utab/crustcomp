@@ -14,9 +14,8 @@ use tempfile::TempDir;
 use crust_ipc::{
     DEFAULT_TLS_HANDSHAKE_TIMEOUT, DEFAULT_UDS_HANDSHAKE_TIMEOUT, FLAG_JSON, FLAG_NONE, Frame,
     FrameConn, Handshake, IpcError, TOPIC_EVENT, accept_tls, accept_tls_with_timeout, accept_uds,
-    accept_uds_with_timeout, bind_uds_listener, connect_tls, connect_tls_with_timeout,
-    connect_uds, connect_uds_with_timeout, tls_client_config_from_ca_pem,
-    tls_server_config_from_pem,
+    accept_uds_with_timeout, bind_uds_listener, connect_tls, connect_tls_with_timeout, connect_uds,
+    connect_uds_with_timeout, tls_client_config_from_ca_pem, tls_server_config_from_pem,
 };
 
 /// Upper bound for anything that should complete "immediately" even on a loaded host.
@@ -726,9 +725,8 @@ fn accept_uds_with_timeout_keeps_its_timeout_as_steady_state() {
 
 fn serve_tls_handshake_then(
     t: TlsPair,
-    then: impl FnOnce(
-        FrameConn<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>>,
-    ) + Send
+    then: impl FnOnce(FrameConn<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>>)
+    + Send
     + 'static,
 ) -> (
     String,
@@ -741,9 +739,13 @@ fn serve_tls_handshake_then(
     let listener = t.listener;
     let server = thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
-        let (conn, _) =
-            accept_tls_with_timeout(tcp, server_cfg, &Handshake::new("srv"), Duration::from_secs(30))
-                .unwrap();
+        let (conn, _) = accept_tls_with_timeout(
+            tcp,
+            server_cfg,
+            &Handshake::new("srv"),
+            Duration::from_secs(30),
+        )
+        .unwrap();
         conn.get_ref().sock.set_read_timeout(None).unwrap();
         conn.get_ref().sock.set_write_timeout(None).unwrap();
         then(conn);
@@ -763,7 +765,8 @@ fn connect_tls_subscriber_survives_idle_longer_than_handshake_timeout() {
         })
         .unwrap();
     });
-    let (mut conn, _) = connect_tls(&addr, "localhost", client_cfg, &Handshake::new("sub")).unwrap();
+    let (mut conn, _) =
+        connect_tls(&addr, "localhost", client_cfg, &Handshake::new("sub")).unwrap();
     let frame = conn
         .recv_frame()
         .expect("idle TLS subscriber must still receive");
@@ -779,8 +782,8 @@ fn accept_tls_survives_idle_longer_than_handshake_timeout() {
     let addr = t.addr.clone();
     let client_cfg = Arc::clone(&t.client_cfg);
     let client = thread::spawn(move || {
-        let (mut conn, _) = connect_tls(&addr, "localhost", client_cfg, &Handshake::new("cli"))
-            .unwrap();
+        let (mut conn, _) =
+            connect_tls(&addr, "localhost", client_cfg, &Handshake::new("cli")).unwrap();
         thread::sleep(DEFAULT_TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(1));
         conn.send_frame(&Frame {
             topic_id: TOPIC_EVENT,
@@ -798,4 +801,40 @@ fn accept_tls_survives_idle_longer_than_handshake_timeout() {
     assert_eq!(frame.payload, b"late-from-client");
     done_tx.send(()).unwrap();
     client.join().unwrap();
+}
+
+/// Explicit `connect_tls_with_timeout` keeps its timeout as the steady-state read/write bound.
+#[test]
+fn connect_tls_with_timeout_keeps_timeout_as_steady_state_read_bound() {
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (addr, client_cfg, server) = serve_tls_handshake_then(tls_pair(), move |conn| {
+        let _ = release_rx.recv_timeout(GENEROUS); // silent: never sends a frame
+        drop(conn);
+    });
+    let (mut conn, _) = connect_tls_with_timeout(
+        &addr,
+        "localhost",
+        client_cfg,
+        &Handshake::new("probe"),
+        HANDSHAKE_TIMEOUT,
+    )
+    .unwrap();
+    let start = Instant::now();
+    let err = conn.recv_frame().expect_err("silent server must time out");
+    let took = start.elapsed();
+    assert!(is_timeout(&err), "expected a timeout error, got {err:?}");
+    assert!(
+        took >= Duration::from_millis(200),
+        "returned too early: {took:?}"
+    );
+    assert!(
+        took < HANDSHAKE_BOUND,
+        "timeout did not bound the read: {took:?}"
+    );
+    assert_eq!(
+        conn.get_ref().sock.read_timeout().unwrap(),
+        Some(HANDSHAKE_TIMEOUT)
+    );
+    release_tx.send(()).unwrap();
+    server.join().unwrap();
 }

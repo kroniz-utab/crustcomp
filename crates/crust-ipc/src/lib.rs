@@ -685,7 +685,10 @@ mod tests {
             &Handshake::new("tls-client"),
         )
         .expect("connect 3");
-        assert_eq!(conn.get_ref().sock.read_timeout().expect("read_timeout"), None);
+        assert_eq!(
+            conn.get_ref().sock.read_timeout().expect("read_timeout"),
+            None
+        );
         assert_eq!(
             conn.get_ref().sock.write_timeout().expect("write_timeout"),
             None
