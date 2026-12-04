@@ -19,6 +19,9 @@ pub const TARGET_OS: &str = "linux";
 pub const TARGET_ARCH: &str = "x86_64";
 
 /// Verify SHA-256 digest and optional Ed25519 signature for an archive fetched from a Marketplace.
+///
+/// Setting `force` to `true` skips SHA-256 and Ed25519 signature verification; never pass
+/// `force = true` for archives or Marketplaces from an untrusted or possibly compromised source.
 pub fn verify_catalog_archive_integrity(
     catalog: &MarketplaceCatalog,
     entry: &CatalogPluginEntry,
@@ -61,6 +64,9 @@ pub fn verify_catalog_archive_integrity(
 }
 
 /// Verify that a catalog entry matches the `plugin.toml` extracted from its archive.
+///
+/// Setting `force` to `true` skips catalog-to-manifest name and version verification; never pass
+/// `force = true` for untrusted or possibly compromised sources.
 pub fn verify_catalog_matches_manifest(
     entry: &CatalogPluginEntry,
     manifest: &PluginManifest,
@@ -87,6 +93,9 @@ pub fn verify_catalog_matches_manifest(
 }
 
 /// Enforce the pre-install compatibility gate against `plugin.toml` before activation.
+///
+/// Setting `force` to `true` skips platform, Core API, IPC protocol, and dependency compatibility
+/// checks; never pass `force = true` for untrusted or possibly compromised sources.
 pub fn verify_manifest_compatibility(
     manifest: &PluginManifest,
     installed_plugins: &BTreeSet<String>,

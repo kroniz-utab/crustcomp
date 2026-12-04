@@ -290,6 +290,19 @@ systemctl --user status crustcompd.service
    rm -rf "${CRUSTCOMP_ROOT:-$HOME/.crustcomp}"
    ```
 
+---
+
+## 8. Installing Plugins
+
+Functional **Plugins** are distributed separately through **Marketplaces** or local `.tar.zst` archives:
+
+```bash
+crustcomp marketplace add <name> <dir-or-url>
+crustcomp plugin install <plugin>@<marketplace>
+```
+
+Before activating a Plugin, `crustcomp plugin install` (and `plugin upgrade`) verifies the archive SHA-256 checksum, the Ed25519 signature against the Marketplace's pinned `public_key` when configured, the match between catalog metadata and `plugin.toml`, and platform/API/IPC/dependency compatibility. Passing `--force` bypasses all of these integrity and compatibility checks (and allows overwriting an existing install); never use `--force` with archives or Marketplaces from an untrusted or possibly compromised source.
+
 ## Next Steps
 
 - [02-folder-architecture.md](02-folder-architecture.md): Learn what each directory inside `$CRUSTCOMP_ROOT` stores and how runtime files and permissions work.

@@ -257,6 +257,10 @@ pub fn search_plugins(
 }
 
 /// Install a Plugin (`<plugin>@<marketplace>` or `<path.tar.zst>`) or a Bundle (`--bundle <bundle>@<marketplace>`).
+///
+/// Setting `force` to `true` skips SHA-256, Ed25519 signature, catalog-to-manifest, and
+/// compatibility checks (and allows overwriting an existing install); never pass `force = true`
+/// for archives or Marketplaces from an untrusted or possibly compromised source.
 pub fn install_target(
     root: &CrustRoot,
     target: &str,
@@ -283,6 +287,10 @@ pub fn install_target(
 }
 
 /// Upgrade an already-installed Plugin (`<name>@<marketplace>` or local `<path.tar.zst>`).
+///
+/// Setting `force` to `true` skips SHA-256, Ed25519 signature, catalog-to-manifest, and
+/// compatibility checks; never pass `force = true` for archives or Marketplaces from an
+/// untrusted or possibly compromised source.
 pub fn upgrade_target(
     root: &CrustRoot,
     target: &str,

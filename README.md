@@ -94,6 +94,8 @@ cargo test --workspace
    crustcomp plugin list
    ```
 
+   `crustcomp plugin install` (and `plugin upgrade`) verifies each archive's SHA-256 digest, its Ed25519 signature against the Marketplace's pinned `public_key` when configured, catalog-to-`plugin.toml` identity, and platform/API/IPC/dependency compatibility. Passing `--force` skips all of these checks (and overwrites an existing install); never use `--force` with archives or Marketplaces from an untrusted or possibly compromised source.
+
 3. **Load Inventory and inspect resolved configuration:**
 
    Drop FDSN StationXML, SeisComP SC3ML, or Dataless SEED files into `$CRUSTCOMP_ROOT/etc/inventory/` and compile the shared `mmap` cache:
