@@ -12,8 +12,8 @@ use crate::config::{InventoryConfig, InventorySourceConfig};
 use crate::error::InventoryError;
 use crate::model::{
     ArchivedChannel, ArchivedInventorySnapshot, ArchivedNetwork, ArchivedStation, Channel,
-    ChannelView, INVENTORY_SCHEMA_VERSION, InventorySnapshot, Network, NetworkView, Station,
-    StationView,
+    ChannelView, INVENTORY_SCHEMA_VERSION, InventorySnapshot, MergeIndex, Network, NetworkView,
+    Station, StationView,
 };
 use crate::parsers::parse_inventory_file;
 
@@ -500,9 +500,10 @@ fn compile_snapshot_from_dir(
     files.sort();
 
     let mut combined = InventorySnapshot::empty(source_label);
+    let mut index = MergeIndex::default();
     for path in &files {
         let parsed = parse_inventory_file(path)?;
-        combined.merge_from(parsed);
+        index.merge(&mut combined, parsed);
     }
     combined.normalize();
 
