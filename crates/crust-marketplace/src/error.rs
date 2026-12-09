@@ -183,7 +183,11 @@ pub enum MarketplaceError {
     },
 
     /// Catalog metadata did not match `plugin.toml` extracted from the archive.
-    #[error("catalog/manifest mismatch for '{field}': catalog='{catalog}', archive='{archive}'")]
+    #[error(
+        "catalog/manifest mismatch for '{field}': catalog='{}', archive='{}'",
+        crate::manifest::escape_control(.catalog),
+        crate::manifest::escape_control(.archive)
+    )]
     ManifestMismatch {
         /// Mismatched field name.
         field: &'static str,
