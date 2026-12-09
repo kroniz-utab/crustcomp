@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{
@@ -100,30 +101,32 @@ impl<S: Read + Write> FrameConn<S> {
     /// Grow `self.partial` to exactly `target` bytes, never reading past it.
     /// Returns `Ok(false)` only for EOF with nothing buffered when `eof_ok`.
     fn fill_partial(&mut self, target: usize, eof_ok: bool) -> Result<bool, IpcError> {
-        while self.partial.len() < target {
-            let start = self.partial.len();
-            self.partial.resize(target, 0);
-            let res = self.stream.read(&mut self.partial[start..]);
-            let n = match &res {
-                Ok(n) => *n,
-                Err(_) => 0,
-            };
-            self.partial.truncate(start + n);
-            match res {
-                Ok(0) if start == 0 && eof_ok => return Ok(false),
-                Ok(0) => {
-                    return Err(IpcError::Io(std::io::Error::from(ErrorKind::UnexpectedEof)));
-                }
-                Ok(_) => {}
+        let initial = self.partial.len();
+        if initial >= target {
+            return Ok(true);
+        }
+        // Zero the tail once; re-zeroing per read made large frames quadratic.
+        self.partial.resize(target, 0);
+        let mut filled = initial;
+        let result = loop {
+            if filled == target {
+                break Ok(true);
+            }
+            match self.stream.read(&mut self.partial[filled..]) {
+                Ok(0) if filled == 0 && eof_ok => break Ok(false),
+                Ok(0) => break Err(IpcError::Io(std::io::Error::from(ErrorKind::UnexpectedEof))),
+                Ok(n) => filled += n,
                 Err(err) if err.kind() == ErrorKind::Interrupted => {}
                 // rustls reports a TCP close without close_notify as UnexpectedEof.
-                Err(err) if start == 0 && eof_ok && err.kind() == ErrorKind::UnexpectedEof => {
-                    return Ok(false);
+                Err(err) if filled == 0 && eof_ok && err.kind() == ErrorKind::UnexpectedEof => {
+                    break Ok(false);
                 }
-                Err(err) => return Err(IpcError::Io(err)),
+                Err(err) => break Err(IpcError::Io(err)),
             }
-        }
-        Ok(true)
+        };
+        // Keep only real bytes so a timed-out frame resumes where it stopped.
+        self.partial.truncate(filled);
+        result
     }
 
     /// Serialize `value` as JSON and send it with `FLAG_JSON`.
@@ -546,8 +549,7 @@ pub fn accept_uds_with_timeout(
 }
 
 fn parse_certs_pem(cert_pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, IpcError> {
-    let mut cert_reader = BufReader::new(cert_pem);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| {
             IpcError::TlsConfig(format!("failed to parse {label} certificate PEM: {err}"))
@@ -561,14 +563,12 @@ fn parse_certs_pem(cert_pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'s
 }
 
 fn parse_private_key_pem(key_pem: &[u8], label: &str) -> Result<PrivateKeyDer<'static>, IpcError> {
-    let mut key_reader = BufReader::new(key_pem);
-    rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|err| {
-            IpcError::TlsConfig(format!("failed to parse {label} private key PEM: {err}"))
-        })?
-        .ok_or_else(|| {
+    PrivateKeyDer::from_pem_slice(key_pem).map_err(|err| match err {
+        pem::Error::NoItemsFound => {
             IpcError::TlsConfig(format!("{label} private key PEM contained no private key"))
-        })
+        }
+        err => IpcError::TlsConfig(format!("failed to parse {label} private key PEM: {err}")),
+    })
 }
 
 fn build_root_store_from_pem(ca_pem: &[u8], label: &str) -> Result<RootCertStore, IpcError> {
