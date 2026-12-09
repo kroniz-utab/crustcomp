@@ -230,6 +230,7 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
         }
         PluginCommands::Remove { name } => {
             remove_plugin(root, &name).map_err(|e| e.to_string())?;
+            crate::cmd_supervisor::remove_from_enabled(root, &name)?;
             println!("Removed plugin '{name}'");
         }
         PluginCommands::List => {

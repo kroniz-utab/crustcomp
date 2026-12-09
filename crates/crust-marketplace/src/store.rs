@@ -327,6 +327,18 @@ pub fn upgrade_target(
 pub fn remove_plugin(root: &CrustRoot, name: &str) -> Result<(), MarketplaceError> {
     validate_identifier("plugin", name)?;
     let mut reg = load_installed_registry(root)?;
+    let dependents: Vec<String> = reg
+        .plugins
+        .iter()
+        .filter(|p| p.name != name && p.dependencies.iter().any(|d| d == name))
+        .map(|p| p.name.clone())
+        .collect();
+    if !dependents.is_empty() {
+        return Err(MarketplaceError::PluginHasDependents {
+            plugin: name.to_string(),
+            dependents,
+        });
+    }
     let before = reg.plugins.len();
     reg.plugins.retain(|p| p.name != name);
 

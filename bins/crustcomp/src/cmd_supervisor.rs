@@ -221,6 +221,17 @@ fn save_enabled(root: &CrustRoot, enabled: &EnabledPlugins) -> Result<(), String
     write_file_atomic(&enabled_path(root), rendered.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// Drop `name` from `enabled.toml`; the file is rewritten only if the name was listed.
+pub(crate) fn remove_from_enabled(root: &CrustRoot, name: &str) -> Result<(), String> {
+    let mut enabled = load_enabled(root)?;
+    let before = enabled.plugins.len();
+    enabled.plugins.retain(|p| p != name);
+    if enabled.plugins.len() != before {
+        save_enabled(root, &enabled)?;
+    }
+    Ok(())
+}
+
 /// `crustcomp enable <plugins...>`
 pub fn run_enable(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     let installed = load_installed_registry(root).map_err(|e| e.to_string())?;

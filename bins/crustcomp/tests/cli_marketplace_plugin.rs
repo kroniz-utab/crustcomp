@@ -1119,3 +1119,71 @@ fn plugin_search_escapes_catalog_control_characters() {
     assert!(stdout.contains("a\\u{1b}[2Jb Gempa ü 地震"), "{stdout}");
     assert!(!stdout.contains("evil"), "{stdout}");
 }
+
+/// Install a local tarball for `name` (with `deps`) and return nothing; asserts success.
+fn install_local_plugin(root: &Path, scratch: &Path, name: &str, deps: &[&str]) {
+    let mut manifest = default_manifest(name, "0.1.0");
+    manifest.dependencies = deps.iter().map(|d| d.to_string()).collect();
+    let (_pub, arc) =
+        build_signed_plugin_archive(&manifest, None, b"#!/bin/sh\nexit 0\n", &[7_u8; 32]);
+    let tarball = scratch.join(&arc.filename);
+    fs::write(&tarball, &arc.bytes).expect("write tarball");
+    let out = run_cli(
+        root,
+        &["plugin", "install", tarball.to_str().expect("utf8 path")],
+    );
+    assert!(
+        out.status.success(),
+        "install {name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn remove_drops_plugin_from_enabled_toml() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+    install_local_plugin(&root, temp.path(), "alpha", &[]);
+    assert!(run_cli(&root, &["enable", "alpha"]).status.success());
+
+    let out = run_cli(&root, &["plugin", "remove", "alpha"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let enabled = fs::read_to_string(root.join("etc/enabled.toml")).expect("enabled.toml");
+    assert!(!enabled.contains("alpha"), "stale entry left: {enabled}");
+}
+
+#[test]
+fn remove_refuses_when_an_installed_plugin_depends_on_it() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+    install_local_plugin(&root, temp.path(), "alpha", &[]);
+    install_local_plugin(&root, temp.path(), "beta", &["alpha"]);
+    assert!(run_cli(&root, &["enable", "alpha", "beta"]).status.success());
+    let installed_before = fs::read(root.join("plugins/installed.toml")).expect("installed.toml");
+    let enabled_before = fs::read(root.join("etc/enabled.toml")).expect("enabled.toml");
+
+    let out = run_cli(&root, &["plugin", "remove", "alpha"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("beta"));
+    assert!(root.join("plugins/alpha").exists());
+    assert_eq!(installed_before, fs::read(root.join("plugins/installed.toml")).unwrap());
+    assert_eq!(enabled_before, fs::read(root.join("etc/enabled.toml")).unwrap());
+}
+
+#[test]
+fn remove_of_not_enabled_plugin_leaves_enabled_toml_untouched() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+    install_local_plugin(&root, temp.path(), "alpha", &[]);
+    install_local_plugin(&root, temp.path(), "beta", &[]);
+    assert!(run_cli(&root, &["enable", "beta"]).status.success());
+    let enabled_before = fs::read(root.join("etc/enabled.toml")).expect("enabled.toml");
+
+    let out = run_cli(&root, &["plugin", "remove", "alpha"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(enabled_before, fs::read(root.join("etc/enabled.toml")).unwrap());
+}

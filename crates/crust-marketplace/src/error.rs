@@ -52,6 +52,15 @@ pub enum MarketplaceError {
     #[error("plugin '{0}' is not installed")]
     PluginNotInstalled(String),
 
+    /// Other installed Plugins declare a dependency on the Plugin being removed.
+    #[error("cannot remove plugin '{plugin}': required by installed plugin(s) {}", .dependents.join(", "))]
+    PluginHasDependents {
+        /// Plugin that was asked to be removed.
+        plugin: String,
+        /// Installed Plugins that depend on it.
+        dependents: Vec<String>,
+    },
+
     /// Cyclic dependency detected within a Bundle install plan.
     #[error("dependency cycle detected in install plan: {}", .0.join(" -> "))]
     DependencyCycle(Vec<String>),
