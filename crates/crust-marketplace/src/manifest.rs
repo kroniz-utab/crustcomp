@@ -43,6 +43,21 @@ pub fn validate_identifier(kind: &'static str, value: &str) -> Result<(), Market
     Ok(())
 }
 
+/// Validate a Plugin name for install/enable/spawn: an identifier that is not the supervisor's own
+/// name (`crustcompd` owns `var/run/crustcompd.sock` and `var/log/crustcompd.log`).
+///
+/// Remove/disable/logs keep using [`validate_identifier`] so a pre-existing entry stays removable.
+pub fn validate_plugin_name(value: &str) -> Result<(), MarketplaceError> {
+    validate_identifier("plugin", value)?;
+    if value == "crustcompd" {
+        return Err(MarketplaceError::InvalidIdentifier {
+            kind: "plugin (reserved name)",
+            value: value.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Validate a relative path inside an archive or Marketplace directory without traversal.
 pub fn validate_relative_path(kind: &'static str, raw: &str) -> Result<PathBuf, MarketplaceError> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
@@ -334,6 +349,18 @@ mod tests {
             assert!(validate_identifier("plugin", bad).is_err(), "{bad:?}");
         }
         assert!(validate_identifier("plugin", "ünï-地震").is_ok());
+    }
+
+    #[test]
+    fn validate_plugin_name_rejects_crustcompd() {
+        assert!(validate_plugin_name("crustcompd").is_err());
+        assert!(validate_plugin_name("seedcrust").is_ok());
+    }
+
+    #[test]
+    fn validate_identifier_still_accepts_crustcompd() {
+        // remove/disable/logs of an already-present entry must keep working.
+        assert!(validate_identifier("plugin", "crustcompd").is_ok());
     }
 
     #[test]

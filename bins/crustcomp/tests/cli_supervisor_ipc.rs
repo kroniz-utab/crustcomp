@@ -78,6 +78,16 @@ fn build_plugin_tarball(
     defaults_toml: Option<&str>,
 ) -> PathBuf {
     let bin_bytes = fs::read(ref_plugin_bin()).expect("read ref_plugin binary");
+    build_tarball_with_bin(dir, name, dependencies, defaults_toml, &bin_bytes)
+}
+
+fn build_tarball_with_bin(
+    dir: &Path,
+    name: &str,
+    dependencies: Vec<String>,
+    defaults_toml: Option<&str>,
+    bin_bytes: &[u8],
+) -> PathBuf {
     let manifest = PluginManifest {
         name: name.to_string(),
         version: "0.1.0".to_string(),
@@ -94,7 +104,7 @@ fn build_plugin_tarball(
     let archive_bytes = build_plugin_archive_bytes(&PluginArchiveInput {
         manifest: &manifest,
         defaults_toml,
-        binary_bytes: &bin_bytes,
+        binary_bytes: bin_bytes,
     })
     .expect("build plugin .tar.zst");
     let archive_path = dir.join(format!("{name}-0.1.0.tar.zst"));
@@ -563,4 +573,71 @@ fn stop_honors_global_and_per_plugin_grace_timeout_overrides() {
     );
     assert!(!root.join("var/run/crustcompd.pid").exists());
     assert!(!root.join("var/run/crustcompd.sock").exists());
+}
+
+/// Kills the recorded pid on drop so a red run leaks no `sleep`.
+struct KillPid(PathBuf);
+
+impl Drop for KillPid {
+    fn drop(&mut self) {
+        if let Some(pid) = fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[test]
+fn plugin_receives_sigterm_when_supervisor_is_sigkilled() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    let _guard = SupervisorGuard::new(&root);
+    let plugin_pid_file = root.join("plugin.pid");
+    let _kill = KillPid(plugin_pid_file.clone());
+
+    assert!(run_cli(&root, &["init"]).status.success());
+    let script = b"#!/bin/sh\necho $$ > \"$CRUSTCOMP_ROOT/plugin.pid\"\nexec sleep 1000\n";
+    let archive = build_tarball_with_bin(tmp.path(), "sleeper", vec![], None, script);
+    assert!(
+        run_cli(
+            &root,
+            &["plugin", "install", archive.to_str().expect("utf8")]
+        )
+        .status
+        .success()
+    );
+    assert!(run_cli(&root, &["enable", "sleeper"]).status.success());
+    let start = run_cli(&root, &["start"]);
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let read_pid = |p: &Path| -> Option<i32> { fs::read_to_string(p).ok()?.trim().parse().ok() };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read_pid(&plugin_pid_file).is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let plugin_pid = read_pid(&plugin_pid_file).expect("plugin wrote its pid");
+    let daemon_pid = read_pid(&root.join("var/run/crustcompd.pid")).expect("daemon pid file");
+
+    assert_eq!(unsafe { libc::kill(daemon_pid, libc::SIGKILL) }, 0);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // A killed child may linger as a zombie until its reaper wakes; /proc state "Z" counts as gone.
+    let gone = |pid: i32| {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|s| s.rsplit(") ").next().is_some_and(|r| r.starts_with('Z')))
+            .unwrap_or(true)
+    };
+    while !gone(plugin_pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        gone(plugin_pid),
+        "plugin {plugin_pid} outlived a SIGKILLed supervisor"
+    );
 }

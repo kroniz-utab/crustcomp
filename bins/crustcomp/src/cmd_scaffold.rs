@@ -7,7 +7,7 @@ use crust_ipc::{IPC_PROTO_MAJOR, IPC_PROTO_MINOR};
 use crust_marketplace::{
     CORE_API_VERSION, CatalogPluginEntry, MarketplaceCatalog, MarketplaceMeta, PluginArchiveInput,
     PluginManifest, TARGET_ARCH, TARGET_OS, build_plugin_archive_bytes, sha256_hex,
-    validate_identifier, validate_relative_path,
+    validate_identifier, validate_plugin_name, validate_relative_path,
 };
 
 /// Options controlling `crustcomp plugin new` and MCP `scaffold_plugin`.
@@ -104,7 +104,7 @@ pub fn pack_plugin(
         .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
     let manifest =
         PluginManifest::from_toml_str(&manifest_path, &manifest_raw).map_err(|e| e.to_string())?;
-    validate_identifier("plugin", &manifest.name).map_err(|e| e.to_string())?;
+    validate_plugin_name(&manifest.name).map_err(|e| e.to_string())?;
     validate_identifier("version", &manifest.version).map_err(|e| e.to_string())?;
     let entrypoint_rel =
         validate_relative_path("entrypoint", &manifest.entrypoint).map_err(|e| e.to_string())?;
@@ -189,7 +189,7 @@ fn resolve_plugin_binary(
 }
 
 fn validate_plugin_package_name(name: &str) -> Result<(), String> {
-    validate_identifier("plugin", name).map_err(|e| e.to_string())?;
+    validate_plugin_name(name).map_err(|e| e.to_string())?;
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return Err("plugin name must not be empty".to_string());

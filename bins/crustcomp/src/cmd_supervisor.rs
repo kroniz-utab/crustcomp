@@ -17,6 +17,7 @@ use crust_ipc::{
 };
 use crust_marketplace::{
     InstalledPluginRecord, InstalledRegistry, load_installed_registry, validate_identifier,
+    validate_plugin_name,
 };
 use crust_plugin_sdk::{
     ControlRequest, ControlResponse, PluginSdkError, send_control_request,
@@ -238,7 +239,7 @@ pub fn run_enable(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> 
     let mut enabled = load_enabled(root)?;
 
     for name in &plugins {
-        validate_identifier("plugin", name).map_err(|e| e.to_string())?;
+        validate_plugin_name(name).map_err(|e| e.to_string())?;
         if !installed.plugins.iter().any(|p| p.name == *name) {
             return Err(format!("plugin '{name}' is not installed"));
         }
@@ -1015,7 +1016,7 @@ fn resolve_target_plugins(root: &CrustRoot, explicit: Vec<String>) -> Result<Vec
         return Ok(load_enabled(root)?.plugins);
     }
     for name in &explicit {
-        validate_identifier("plugin", name).map_err(|e| e.to_string())?;
+        validate_plugin_name(name).map_err(|e| e.to_string())?;
     }
     Ok(explicit)
 }
@@ -1421,9 +1422,12 @@ impl Supervisor {
         Ok(())
     }
 
+    // Must run on the supervisor's main thread: PDEATHSIG fires when the *spawning thread* exits.
+    // Callers are `start_ordered` and `tick_plugins`; the probe threads never spawn.
     fn spawn_plugin(&mut self, idx: usize) -> Result<(), String> {
         let managed = &mut self.plugins[idx];
         let name = &managed.record.name;
+        validate_plugin_name(name).map_err(|e| e.to_string())?;
         let bin_path = self
             .root
             .plugins_dir()
@@ -1456,12 +1460,31 @@ impl Supervisor {
             return Err(format!("failed to remove stale {}: {err}", sock.display()));
         }
 
-        let child = Command::new(&bin_path)
-            .env("CRUSTCOMP_ROOT", self.root.path())
+        // Trade-off (#38): plugins now stop with the supervisor (SIGTERM via PDEATHSIG), so a
+        // SIGKILLed/OOM-killed crustcompd takes its plugins down instead of leaving a second
+        // writer ingesting unsupervised. Deployments without systemd (`Restart=on-failure`) get
+        // no automatic restart of either; a human or external watchdog must run `crustcomp start`.
+        let supervisor_pid = std::process::id() as libc::pid_t;
+        let mut cmd = Command::new(&bin_path);
+        cmd.env("CRUSTCOMP_ROOT", self.root.path())
             .env("CRUSTCOMP_PLUGIN_NAME", name)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
+            .stderr(Stdio::from(stderr_file));
+        // SAFETY: only async-signal-safe calls (prctl, getppid) run between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The supervisor may have died before prctl took effect; don't outlive it.
+                if libc::getppid() != supervisor_pid {
+                    return Err(std::io::Error::from(ErrorKind::Interrupted));
+                }
+                Ok(())
+            });
+        }
+        let child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn plugin '{name}': {e}"))?;
 

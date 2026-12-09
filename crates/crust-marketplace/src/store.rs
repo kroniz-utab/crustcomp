@@ -14,6 +14,7 @@ use crate::gate::{
 use crate::manifest::{
     CatalogPluginEntry, InstalledPluginRecord, InstalledRegistry, MarketplaceCatalog,
     PluginManifest, RegisteredMarketplace, RegisteredMarketplaces, validate_identifier,
+    validate_plugin_name,
 };
 use crate::source::{
     classify_source, fetch_archive_bytes, load_cached_catalog, marketplace_cache_dir,
@@ -411,7 +412,7 @@ fn stage_marketplace_plugin(
     planned_names: &BTreeSet<String>,
     force: bool,
 ) -> Result<StagedPlugin, MarketplaceError> {
-    validate_identifier("plugin", &entry.name)?;
+    validate_plugin_name(&entry.name)?;
     let archive_bytes = fetch_archive_bytes(root, mkt, &entry.archive)?;
     let verified_sha = verify_catalog_archive_integrity(catalog, entry, &archive_bytes, force)?;
 
@@ -458,7 +459,7 @@ fn install_from_marketplace(
     expect_upgrade: bool,
     force: bool,
 ) -> Result<InstalledPluginSummary, MarketplaceError> {
-    validate_identifier("plugin", plugin_name)?;
+    validate_plugin_name(plugin_name)?;
     let (mkt, catalog) = lookup_marketplace(root, mkt_name)?;
     let entry = catalog
         .find_plugin(plugin_name)

@@ -8,7 +8,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::error::MarketplaceError;
-use crate::manifest::{PluginManifest, validate_identifier, validate_relative_path};
+use crate::manifest::{PluginManifest, validate_plugin_name, validate_relative_path};
 
 /// Maximum total extracted file bytes permitted from a single `.tar.zst` Plugin archive (256 MiB).
 pub const MAX_ARCHIVE_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
@@ -95,7 +95,7 @@ pub fn verify_ed25519_hex(
 pub fn build_plugin_archive_bytes(
     input: &PluginArchiveInput<'_>,
 ) -> Result<Vec<u8>, MarketplaceError> {
-    validate_identifier("plugin", &input.manifest.name)?;
+    validate_plugin_name(&input.manifest.name)?;
     let entrypoint = validate_relative_path("entrypoint", &input.manifest.entrypoint)?;
 
     let mut tar_buf = Vec::new();
@@ -365,7 +365,7 @@ pub fn extract_plugin_archive_with_limits(
         })?;
     let manifest = PluginManifest::from_toml_str(&manifest_path, &manifest_raw)?;
 
-    validate_identifier("plugin", &manifest.name)?;
+    validate_plugin_name(&manifest.name)?;
     let entrypoint_rel = validate_relative_path("entrypoint", &manifest.entrypoint)?;
     let entrypoint_path = dest_dir.join(&entrypoint_rel);
     if !entrypoint_path.is_file() {
@@ -472,6 +472,30 @@ fn unwrap_single_top_dir_if_needed(dest_dir: &Path) -> Result<(), MarketplaceErr
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn pack_refuses_the_reserved_name_crustcompd() {
+        let manifest = PluginManifest {
+            name: "crustcompd".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            entrypoint: "crustcompd".to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+        let err = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest: &manifest,
+            defaults_toml: None,
+            binary_bytes: b"x",
+        })
+        .expect_err("reserved name must be refused");
+        assert!(err.to_string().contains("reserved"), "{err}");
+    }
 
     #[test]
     fn extract_unwraps_single_top_dir_even_when_entrypoint_shares_dir_name() {

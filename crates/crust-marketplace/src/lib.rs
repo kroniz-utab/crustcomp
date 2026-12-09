@@ -21,7 +21,8 @@ pub use gate::{
 pub use manifest::{
     CatalogPluginEntry, InstalledPluginRecord, InstalledRegistry, MarketplaceCatalog,
     MarketplaceKind, MarketplaceMeta, PluginManifest, RegisteredMarketplace,
-    RegisteredMarketplaces, escape_control, validate_identifier, validate_relative_path,
+    RegisteredMarketplaces, escape_control, validate_identifier, validate_plugin_name,
+    validate_relative_path,
 };
 pub use store::{
     InstalledPluginSummary, PluginSearchHit, add_marketplace, install_target,
