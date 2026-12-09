@@ -1258,6 +1258,8 @@ struct ManagedPlugin {
     control_seen: bool,
     /// SIGKILL deadline after an unresponsive plugin was sent SIGTERM.
     term_deadline: Option<Instant>,
+    /// SIGKILL already sent for this run; later ticks only reap (never resend or block).
+    killed: bool,
     inventory_mapped: bool,
     inventory_stations: usize,
     fencing_generation: u64,
@@ -1302,6 +1304,7 @@ impl ManagedPlugin {
             unresponsive_since: None,
             control_seen: false,
             term_deadline: None,
+            killed: false,
             inventory_mapped: false,
             inventory_stations: 0,
             fencing_generation: 0,
@@ -1439,10 +1442,12 @@ impl Supervisor {
     }
 
     fn start_ordered(&mut self, ordered: &[InstalledPluginRecord]) -> Result<(), String> {
+        let mut still_stopping = Vec::new();
         for rec in ordered {
             if let Some(existing) = self.plugins.iter_mut().find(|p| p.record.name == rec.name) {
                 if existing.state == PluginState::Stopping {
-                    return Err(format!("plugin '{}' is still stopping", rec.name));
+                    still_stopping.push(format!("'{}'", rec.name));
+                    continue;
                 }
                 existing.record = rec.clone();
                 if existing.state == PluginState::Running {
@@ -1461,7 +1466,13 @@ impl Supervisor {
                 .ok_or_else(|| format!("missing plugin slot for '{}'", rec.name))?;
             self.spawn_and_wait_ready(idx)?;
         }
-        Ok(())
+        if still_stopping.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "plugin(s) still stopping, not started: {}",
+            still_stopping.join(", ")
+        ))
     }
 
     fn spawn_and_wait_ready(&mut self, idx: usize) -> Result<(), String> {
@@ -1554,6 +1565,7 @@ impl Supervisor {
         managed.unresponsive_since = None;
         managed.control_seen = false;
         managed.term_deadline = None;
+        managed.killed = false;
         Ok(())
     }
 
@@ -1733,7 +1745,8 @@ impl Supervisor {
                 }
             }
             Some(deadline) if Instant::now() >= deadline => {
-                if let Ok(Some(_)) = child.try_wait() {
+                // Sent once; `poll_child_exit` reaps it on a later pass, however long it takes.
+                if managed.killed || matches!(child.try_wait(), Ok(Some(_))) {
                     return;
                 }
                 let line = append_plugin_log_line(
@@ -1747,7 +1760,7 @@ impl Supervisor {
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
                 }
-                let _ = child.wait();
+                managed.killed = true;
             }
             Some(_) => {}
         }
@@ -2902,6 +2915,64 @@ mod tests {
         assert!(err.contains("stopping"), "{err}");
         assert_eq!(sup.plugins[0].child.as_ref().map(Child::id), Some(pid));
         wait_until_stopped(&mut sup, 0);
+    }
+
+    #[test]
+    fn start_reports_a_stopping_plugin_but_still_starts_the_rest() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        set_grace_secs(&root, "stubborn", 1);
+        push_stubborn(&mut sup, &tmp.path().join("armed"));
+        sup.stop_selected(&["stubborn".to_string()]);
+
+        // A real entrypoint that exits at once, so startup does not wait for readiness.
+        let bin_dir = root.plugins_dir().join("later");
+        fs::create_dir_all(&bin_dir).expect("mkdir");
+        let bin = bin_dir.join("later");
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("script");
+        fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+
+        let err = sup
+            .start_ordered(&[fake_record("stubborn", &[]), fake_record("later", &[])])
+            .expect_err("the stopping plugin is reported");
+        assert!(
+            err.contains("'stubborn'") && !err.contains("'later'"),
+            "{err}"
+        );
+        let later = sup.plugins.iter().find(|p| p.record.name == "later");
+        assert!(
+            later.is_some_and(|p| p.started_at.is_some()),
+            "plugins after the stopping one must still be started"
+        );
+        wait_until_stopped(&mut sup, 0);
+    }
+
+    #[test]
+    fn sigkill_is_sent_once_and_never_waited_on() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        let pid = push_stubborn(&mut sup, &tmp.path().join("armed"));
+
+        // Past its deadline and already SIGKILLed once: a later pass must neither resend SIGKILL
+        // nor block; the plugin here survives (as one stuck in D state would), so any resend shows.
+        sup.plugins[0].state = PluginState::Stopping;
+        sup.plugins[0].term_deadline = Some(Instant::now() - Duration::from_secs(1));
+        sup.plugins[0].killed = true;
+        tick(&mut sup);
+        assert!(pid_alive(pid), "SIGKILL was sent a second time");
+        let log = fs::read_to_string(plugin_log_path(&root, "stubborn")).unwrap_or_default();
+        assert!(!log.contains("sending SIGKILL"), "log: {log}");
+
+        sup.plugins[0].killed = false;
+        tick(&mut sup);
+        assert!(sup.plugins[0].killed, "first SIGKILL must mark the plugin");
+        wait_until_stopped(&mut sup, 0);
+        assert!(!pid_alive(pid));
     }
 
     #[test]
