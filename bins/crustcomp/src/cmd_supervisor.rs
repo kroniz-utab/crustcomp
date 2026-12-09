@@ -1543,7 +1543,7 @@ impl Supervisor {
         // SAFETY: only async-signal-safe calls (prctl, getppid) run between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 // The supervisor may have died before prctl took effect; don't outlive it.
