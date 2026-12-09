@@ -2,7 +2,7 @@
 # Run seedcrust's full test suite against THIS crustcomp checkout. See docs/agents/compat-gate.md.
 # Usage: scripts/compat-gate.sh [seedcrust-dir]   (env: SEEDCRUST_DIR, COMPAT_BASE=origin/development)
 # Exit: 0 pass or skipped, 1 seedcrust tests failed, 2 setup error.
-set -u
+set -u -o pipefail
 REPO=$(git rev-parse --show-toplevel) || exit 2
 SC=${1:-${SEEDCRUST_DIR:-$REPO/../seedcrust}}
 BASE=${COMPAT_BASE:-origin/development}
