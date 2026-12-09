@@ -283,6 +283,10 @@ impl CrustRoot {
         match self.resolve_shm_dir_from(env_shm_dir, shm_base, require_tmpfs) {
             ShmDirCandidate::Explicit(dir) => {
                 create_dir_all_0700(&dir)?;
+                secure_explicit_dir(&dir).map_err(|source| ConfigError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
                 Ok(dir)
             }
             #[cfg(target_os = "linux")]
@@ -479,10 +483,55 @@ fn validate_owned_tmpfs_dir_fd(fd_num: std::os::fd::RawFd, require_tmpfs: bool) 
         return false;
     }
     // SAFETY: `geteuid()` has no failure mode.
-    if st.st_uid != unsafe { libc::geteuid() } {
+    if verify_dir_owner(st.st_uid, unsafe { libc::geteuid() }).is_err() {
         return false;
     }
     is_writable_tmpfs_fd(fd_num, require_tmpfs)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_dir_owner(actual: u32, expected: u32) -> std::io::Result<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("directory is owned by uid {actual}, expected {expected}"),
+        ))
+    }
+}
+
+/// Fail-closed hardening for an explicit `shm_dir`: no symlink, own uid, not a shared sticky dir.
+#[cfg(target_os = "linux")]
+fn secure_explicit_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let fd = open_dir_fd(dir, true)?;
+    let fd_num = fd.as_raw_fd();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd_num` is an open directory fd and `st` is valid writable memory.
+    if unsafe { libc::fstat(fd_num, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `geteuid()` has no failure mode.
+    verify_dir_owner(st.st_uid, unsafe { libc::geteuid() })?;
+    // A sticky dir (`/dev/shm`, `/tmp`) is shared; chmod 0700 would lock out other users.
+    if st.st_mode & libc::S_ISVTX != 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing to chmod a sticky (shared) directory; use a dedicated subdirectory",
+        ));
+    }
+    // SAFETY: `fd_num` is a non-symlink directory owned by our euid.
+    if unsafe { libc::fchmod(fd_num, 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn secure_explicit_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -779,6 +828,63 @@ mod tests {
                 .into_path(),
             root.var_run_dir()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_dir_owner_rejects_foreign_uid() {
+        assert!(verify_dir_owner(1000, 0).is_err());
+        assert!(verify_dir_owner(1000, 1000).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_shm_dir_symlink_is_rejected() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        let target = tmp.path().join("real");
+        fs::create_dir(&target).expect("target");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let res = root.ensure_shm_dir_from(Some(link.as_os_str()), tmp.path(), false);
+        assert!(res.is_err(), "symlinked explicit shm_dir must be refused");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_shm_dir_own_0755_becomes_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        let dir = tmp.path().join("shm");
+        fs::create_dir(&dir).expect("dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("loosen");
+
+        let got = root
+            .ensure_shm_dir_from(Some(dir.as_os_str()), tmp.path(), false)
+            .expect("own dir accepted");
+        assert_eq!(got, dir);
+        let mode = fs::metadata(&dir).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_shm_dir_sticky_is_refused_not_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        let dir = tmp.path().join("shared");
+        fs::create_dir(&dir).expect("dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).expect("sticky");
+
+        let res = root.ensure_shm_dir_from(Some(dir.as_os_str()), tmp.path(), false);
+        assert!(res.is_err(), "sticky shared dir must be refused");
+        let mode = fs::metadata(&dir).expect("stat").permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o1777, "refused dir must not be chmodded");
     }
 
     #[cfg(target_os = "linux")]
