@@ -488,24 +488,32 @@ fn compute_stop_wait_timeout_for(grace_timeouts: &[Duration]) -> Duration {
 /// `crustcomp stop [plugins...]`
 pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     let sock_path = daemon_sock_path(root);
-    if !sock_path.exists() {
+    let not_running = |plugins: &[String]| {
         if plugins.is_empty() {
             println!("crustcompd is not running.");
             return Ok(());
         }
-        return Err("crustcompd is not running".to_string());
+        Err("crustcompd is not running".to_string())
+    };
+    if !sock_path.exists() {
+        return not_running(&plugins);
     }
 
     let stop_all = plugins.is_empty();
     // The daemon only signals plugins (SIGTERM, SIGKILL at the grace deadline) from its tick
     // loop, so the request itself returns at once; the wait for exit happens below.
-    let resp = send_daemon_request_with_timeout(
+    // A socket file left by a crashed daemon refuses connections: same as "not running".
+    let resp = match try_send_daemon_request_with_timeout(
         &sock_path,
         &DaemonRequest::StopPlugins {
             plugins: plugins.clone(),
         },
         Duration::from_secs(5),
-    )?;
+    ) {
+        Ok(resp) => resp,
+        Err(DaemonRpcError::Unreachable(_)) => return not_running(&plugins),
+        Err(err) => return Err(err.into_string()),
+    };
     if !resp.ok {
         return Err(resp.message.unwrap_or_else(|| "stop failed".to_string()));
     }

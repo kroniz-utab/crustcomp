@@ -711,3 +711,28 @@ fn status_answers_within_1s_while_a_stubborn_plugin_stops() {
         "plugin still alive after stop returned"
     );
 }
+
+#[test]
+fn stop_with_stale_socket_reports_not_running() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    assert!(run_cli(&root, &["init"]).status.success());
+    // Bind then drop: leaves a socket file nobody listens on, like a crashed daemon.
+    drop(
+        std::os::unix::net::UnixListener::bind(root.join("var/run/crustcompd.sock")).expect("bind"),
+    );
+
+    let all = run_cli(&root, &["stop"]);
+    assert!(
+        all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&all.stderr)
+    );
+    assert!(String::from_utf8_lossy(&all.stdout).contains("crustcompd is not running."));
+
+    let one = run_cli(&root, &["stop", "alpha"]);
+    assert!(!one.status.success());
+    let stderr = String::from_utf8_lossy(&one.stderr);
+    assert!(stderr.contains("crustcompd is not running"), "{stderr}");
+    assert!(!stderr.contains("Connection refused"), "{stderr}");
+}
