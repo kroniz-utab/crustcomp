@@ -660,37 +660,41 @@ fn copy_inventory_dir(
             path: dst.clone(),
             source,
         };
-        let tmp =
+        let mut tmp =
             tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(dst_root)).map_err(io_err)?;
-        // Open O_NOFOLLOW|O_NONBLOCK and fstat the handle: a file swapped for a symlink or FIFO
-        // after the `read_dir` type check is skipped instead of followed or blocked on.
         let src_err = |source| ImportError::Io {
             path: path.clone(),
             source,
         };
-        let mut src = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
-            Ok(f) if f.metadata().map_err(src_err)?.is_file() => f,
-            _ => {
-                report.warnings.push(ImportWarning {
-                    source: path,
-                    line: None,
-                    key: None,
-                    message: "skipped inventory file: not a regular file when opened".to_string(),
-                });
-                continue;
-            }
+        let Some(mut src) = open_regular_nofollow(&path).map_err(src_err)? else {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped inventory file: not a regular file when opened".to_string(),
+            });
+            continue;
         };
-        let mut tmp = tmp;
         std::io::copy(&mut src, tmp.as_file_mut()).map_err(io_err)?;
         tmp.persist(&dst).map_err(|e| io_err(e.error))?;
         report.inventory_files.push(rel.to_path_buf());
     }
 
     Ok(())
+}
+
+/// Open `path` read-only without following a symlink or blocking on a FIFO. `Ok(None)` means the
+/// path is a symlink (ELOOP) or not a regular file when opened; every other error is returned.
+fn open_regular_nofollow(path: &Path) -> std::io::Result<Option<fs::File>> {
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => Ok(f.metadata()?.is_file().then_some(f)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Wrap parsed binding parameters into a CrustComP Binding layer table.
@@ -2343,5 +2347,50 @@ foo = bar
         );
         assert_eq!(col_b_warnings.len(), 1);
         assert!(col_b_warnings[0].message.contains("foo._value"));
+    }
+
+    #[test]
+    fn open_regular_nofollow_skips_symlink_and_fifo_and_opens_files() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("f");
+        fs::write(&file, b"x").expect("write");
+        assert!(open_regular_nofollow(&file).expect("file").is_some());
+
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+        assert!(
+            open_regular_nofollow(&link)
+                .expect("symlink is not an error")
+                .is_none()
+        );
+
+        let fifo = dir.path().join("p");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("cstring");
+        // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert!(
+            open_regular_nofollow(&fifo)
+                .expect("fifo is not an error")
+                .is_none()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn open_regular_nofollow_returns_permission_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid()` has no failure mode.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root ignores file permissions");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("f");
+        fs::write(&file, b"x").expect("write");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let err = open_regular_nofollow(&file).expect_err("EACCES must be returned");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
     }
 }
