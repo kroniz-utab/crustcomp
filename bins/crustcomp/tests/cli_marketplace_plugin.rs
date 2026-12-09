@@ -994,3 +994,71 @@ fn cli_rejects_git_flag_injection_and_remote_file_archive_urls() {
         assert!(!root.join("plugins/seedcrust").exists());
     }
 }
+
+fn run_cli_in(cwd: &Path, root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(crustcomp_bin())
+        .current_dir(cwd)
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("execute crustcomp CLI")
+}
+
+#[test]
+fn at_target_ignores_same_named_local_file_on_install_and_upgrade() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).expect("cwd");
+    init_root(&root);
+    let key = [71_u8; 32];
+
+    // A real archive named like a `<plugin>@<marketplace>` target must not be treated as a path.
+    let (_, arc) = build_signed_plugin_archive(&default_manifest("x", "0.1.0"), None, b"v1", &key);
+    fs::write(cwd.join("x@y"), &arc.bytes).expect("write x@y");
+
+    let out = run_cli_in(&cwd, &root, &["plugin", "install", "x@y"]);
+    assert!(!out.status.success(), "install x@y must not use local file");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("marketplace 'y' is not registered"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!root.join("plugins/x").exists());
+
+    let local = temp.path().join("x-0.1.0.tar.zst");
+    fs::write(&local, &arc.bytes).expect("write local");
+    let ok = run_cli(&root, &["plugin", "install", local.to_str().expect("utf8")]);
+    assert!(ok.status.success());
+    let (_, v2) = build_signed_plugin_archive(&default_manifest("x", "0.2.0"), None, b"v2", &key);
+    fs::write(cwd.join("x@y"), &v2.bytes).expect("write v2");
+    let out = run_cli_in(&cwd, &root, &["plugin", "upgrade", "x@y"]);
+    assert!(!out.status.success(), "upgrade x@y must not use local file");
+    assert_eq!(fs::read(root.join("plugins/x/x")).expect("read"), b"v1");
+}
+
+#[test]
+fn explicit_local_archive_paths_still_install() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).expect("cwd");
+    init_root(&root);
+    let key = [72_u8; 32];
+
+    let (_, a) = build_signed_plugin_archive(&default_manifest("x", "0.1.0"), None, b"a", &key);
+    let (_, b) = build_signed_plugin_archive(&default_manifest("z", "0.1.0"), None, b"b", &key);
+    fs::write(cwd.join("x@y"), &a.bytes).expect("write");
+    fs::write(cwd.join("foo.tar.zst"), &b.bytes).expect("write");
+
+    for (target, plugin) in [("./x@y", "x"), ("foo.tar.zst", "z")] {
+        let out = run_cli_in(&cwd, &root, &["plugin", "install", target]);
+        assert!(
+            out.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(root.join("plugins").join(plugin).is_dir());
+    }
+}
