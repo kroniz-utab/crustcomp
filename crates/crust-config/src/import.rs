@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -162,7 +163,7 @@ pub fn import_seiscomp_with_force(
 
         let sc_inventory = sc_etc.join("inventory");
         if check_non_symlink_dir(&sc_inventory, &mut report.warnings)? {
-            import_inventory(&sc_inventory, crust_root, &mut report)?;
+            import_inventory(&sc_inventory, crust_root, force, &mut report)?;
         }
     }
 
@@ -547,12 +548,14 @@ fn import_key_bindings(
 fn import_inventory(
     sc_inventory: &Path,
     crust_root: &CrustRoot,
+    force: bool,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     copy_inventory_dir(
         sc_inventory,
         sc_inventory,
         &crust_root.inventory_dir(),
+        force,
         report,
     )
 }
@@ -561,6 +564,7 @@ fn copy_inventory_dir(
     base_src: &Path,
     current_src: &Path,
     dst_root: &Path,
+    force: bool,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let mut entries = Vec::new();
@@ -593,10 +597,16 @@ fn copy_inventory_dir(
             continue;
         }
         if file_type.is_dir() {
-            copy_inventory_dir(base_src, &path, dst_root, report)?;
+            copy_inventory_dir(base_src, &path, dst_root, force, report)?;
             continue;
         }
         if !file_type.is_file() {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped non-regular file in etc/inventory/".to_string(),
+            });
             continue;
         }
 
@@ -641,6 +651,9 @@ fn copy_inventory_dir(
             });
             continue;
         }
+        if keep_existing(&dst, &path, force, &mut report.warnings) {
+            continue;
+        }
         // Copy to a sibling temp file and rename over the target: never opens the existing
         // destination for writing, so read-only (0444) leftovers from an earlier import are replaced.
         let io_err = |source| ImportError::Io {
@@ -649,7 +662,30 @@ fn copy_inventory_dir(
         };
         let tmp =
             tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(dst_root)).map_err(io_err)?;
-        fs::copy(&path, tmp.path()).map_err(io_err)?;
+        // Open O_NOFOLLOW|O_NONBLOCK and fstat the handle: a file swapped for a symlink or FIFO
+        // after the `read_dir` type check is skipped instead of followed or blocked on.
+        let src_err = |source| ImportError::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut src = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(f) if f.metadata().map_err(src_err)?.is_file() => f,
+            _ => {
+                report.warnings.push(ImportWarning {
+                    source: path,
+                    line: None,
+                    key: None,
+                    message: "skipped inventory file: not a regular file when opened".to_string(),
+                });
+                continue;
+            }
+        };
+        let mut tmp = tmp;
+        std::io::copy(&mut src, tmp.as_file_mut()).map_err(io_err)?;
         tmp.persist(&dst).map_err(|e| io_err(e.error))?;
         report.inventory_files.push(rel.to_path_buf());
     }
