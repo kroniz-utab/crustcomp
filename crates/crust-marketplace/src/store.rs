@@ -235,6 +235,10 @@ pub fn search_plugins(
     for mkt in &reg.marketplaces {
         let catalog = load_cached_catalog(root, &mkt.name)?;
         for entry in catalog.plugins {
+            // A hostile catalog must not break (or inject into) the whole search.
+            if validate_identifier("plugin", &entry.name).is_err() {
+                continue;
+            }
             let matched = match &needle {
                 None => true,
                 Some(q) => {

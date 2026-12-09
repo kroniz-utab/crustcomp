@@ -1,9 +1,28 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::MarketplaceError;
+
+/// Render control characters (ESC, BEL, C1, ...) as `\u{..}` text so untrusted catalog strings
+/// cannot drive the terminal; printable Unicode is left untouched.
+pub fn escape_control(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return Cow::Borrowed(s);
+    }
+    s.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect::<String>()
+        .into()
+}
 
 /// Validate a safe single-segment identifier (Marketplace, Plugin, or Bundle name).
 pub fn validate_identifier(kind: &'static str, value: &str) -> Result<(), MarketplaceError> {
@@ -14,7 +33,7 @@ pub fn validate_identifier(kind: &'static str, value: &str) -> Result<(), Market
         || value.contains('\\')
         || value.contains('\0')
         || value.contains('@')
-        || value.chars().any(char::is_whitespace)
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(MarketplaceError::InvalidIdentifier {
             kind,
@@ -303,4 +322,32 @@ pub struct InstalledRegistry {
     /// Installed Plugin records.
     #[serde(default)]
     pub plugins: Vec<InstalledPluginRecord>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_identifier_rejects_control_characters() {
+        for bad in ["ev\x1bil", "a\x07b", "a\u{9b}b", "a\x7fb"] {
+            assert!(validate_identifier("plugin", bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_identifier("plugin", "ünï-地震").is_ok());
+    }
+
+    #[test]
+    fn invalid_identifier_message_escapes_control_characters() {
+        let msg = validate_identifier("plugin", "ev\x1b[2Jil")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("\\u{1b}[2Jil"), "{msg}");
+        assert!(!msg.contains('\x1b'), "{msg:?}");
+    }
+
+    #[test]
+    fn escape_control_keeps_printable_unicode() {
+        assert_eq!(escape_control("Gempa ü 地震"), "Gempa ü 地震");
+        assert_eq!(escape_control("a\x1b\x07b"), "a\\u{1b}\\u{7}b");
+    }
 }

@@ -6,7 +6,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum MarketplaceError {
     /// An identifier (Marketplace, Plugin, Bundle, or path segment) failed validation.
-    #[error("invalid {kind} identifier '{value}'")]
+    #[error("invalid {kind} identifier '{}'", crate::manifest::escape_control(.value))]
     InvalidIdentifier {
         /// Identifier category.
         kind: &'static str,

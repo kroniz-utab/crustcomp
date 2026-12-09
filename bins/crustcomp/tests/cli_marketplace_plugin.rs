@@ -1062,3 +1062,60 @@ fn explicit_local_archive_paths_still_install() {
         assert!(root.join("plugins").join(plugin).is_dir());
     }
 }
+
+#[test]
+fn plugin_search_escapes_catalog_control_characters() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let mkt_dir = temp.path().join("mkt");
+    init_root(&root);
+
+    let entry = |name: &str, version: &str, desc: &str| {
+        let mut e = CatalogPluginEntry::from_manifest(
+            &default_manifest("good", "1.0.0"),
+            "archives/x.tar.zst".to_string(),
+            "00".repeat(32),
+            None,
+        );
+        e.name = name.to_string();
+        e.version = version.to_string();
+        e.description = Some(desc.to_string());
+        e
+    };
+    let catalog = MarketplaceCatalog {
+        marketplace: MarketplaceMeta {
+            name: "m".to_string(),
+            description: None,
+            public_key: None,
+        },
+        plugins: vec![
+            entry("good", "1.0.0\u{7}", "a\u{1b}[2Jb Gempa ü 地震"),
+            entry("bad\u{1b}name", "1.0.0", "evil"),
+        ],
+        bundles: BTreeMap::new(),
+    };
+    write_catalog_to_dir(&mkt_dir, &catalog);
+    let add = run_cli(
+        &root,
+        &["marketplace", "add", "m", mkt_dir.to_str().expect("utf8")],
+    );
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let out = run_cli(&root, &["plugin", "search"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.stdout.iter().any(|b| *b == 0x1b || *b == 0x07),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("a\\u{1b}[2Jb Gempa ü 地震"), "{stdout}");
+    assert!(!stdout.contains("evil"), "{stdout}");
+}
