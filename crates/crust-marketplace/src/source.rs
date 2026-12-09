@@ -281,8 +281,9 @@ fn build_curl_args(url: &str, max_bytes: u64) -> Vec<String> {
         "--globoff".to_string(),
         "--proto".to_string(),
         "=http,https".to_string(),
+        // https-only: a redirect must not downgrade TLS to plaintext http.
         "--proto-redir".to_string(),
-        "=http,https".to_string(),
+        "=https".to_string(),
         "--max-filesize".to_string(),
         max_bytes.to_string(),
         "--connect-timeout".to_string(),
@@ -568,7 +569,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--proto", "=http,https"]));
         assert!(
             args.windows(2)
-                .any(|w| w == ["--proto-redir", "=http,https"])
+                .any(|w| w == ["--proto-redir", "=https"])
         );
         let limit = MAX_HTTP_DOWNLOAD_BYTES.to_string();
         assert!(args.windows(2).any(|w| w == ["--max-filesize", &limit]));
