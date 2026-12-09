@@ -641,3 +641,73 @@ fn plugin_receives_sigterm_when_supervisor_is_sigkilled() {
         "plugin {plugin_pid} outlived a SIGKILLed supervisor"
     );
 }
+
+#[test]
+fn status_answers_within_1s_while_a_stubborn_plugin_stops() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("root");
+    let _guard = SupervisorGuard::new(&root);
+    let pid_file = root.join("plugin.pid");
+    let _kill = KillPid(pid_file.clone());
+
+    assert!(run_cli(&root, &["init"]).status.success());
+    fs::write(
+        root.join("etc/plugins/gamma.toml"),
+        "[supervisor]\nstop_grace_timeout_secs = 4\n",
+    )
+    .expect("write grace override");
+    let script = b"#!/bin/sh\ntrap '' TERM\necho $$ > \"$CRUSTCOMP_ROOT/plugin.pid\"\nwhile :; do sleep 1; done\n";
+    let archive = build_tarball_with_bin(tmp.path(), "gamma", vec![], None, script);
+    assert!(
+        run_cli(
+            &root,
+            &["plugin", "install", archive.to_str().expect("utf8")]
+        )
+        .status
+        .success()
+    );
+    assert!(run_cli(&root, &["enable", "gamma"]).status.success());
+    assert!(run_cli(&root, &["start"]).status.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let pid: i32 = fs::read_to_string(&pid_file)
+        .expect("plugin pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    thread::sleep(Duration::from_millis(200)); // let the shell install its TERM trap
+
+    let stop_started = Instant::now();
+    let stopper = Command::new(crustcomp_bin())
+        .arg("--root")
+        .arg(&root)
+        .args(["stop", "gamma"])
+        .spawn()
+        .expect("spawn stop");
+    thread::sleep(Duration::from_millis(300));
+
+    let t = Instant::now();
+    let status = run_cli(&root, &["status"]);
+    assert!(status.status.success());
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "status blocked {:?} behind a stopping plugin",
+        t.elapsed()
+    );
+
+    let out = stopper.wait_with_output().expect("wait stop");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // `stop` returns only after the plugin is gone, i.e. after the SIGKILL at the 4 s grace.
+    assert!(stop_started.elapsed() >= Duration::from_secs(3));
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "plugin still alive after stop returned"
+    );
+}

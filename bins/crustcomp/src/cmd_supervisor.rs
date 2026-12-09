@@ -154,7 +154,7 @@ pub struct SupervisorStatus {
 pub struct PluginRuntimeStatus {
     /// Plugin name.
     pub name: String,
-    /// Lifecycle state: `running`, `backoff`, `stopped`, or `crashed`.
+    /// Lifecycle state: `running`, `backoff`, `stopping`, `stopped`, or `crashed`.
     pub state: String,
     /// OS PID when running.
     pub pid: Option<u32>,
@@ -497,21 +497,14 @@ pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     }
 
     let stop_all = plugins.is_empty();
-    let req_timeout = if stop_all {
-        Duration::from_secs(5)
-    } else {
-        let grace_timeouts: Vec<Duration> = plugins
-            .iter()
-            .map(|name| resolve_stop_grace_timeout(root, name))
-            .collect();
-        compute_stop_wait_timeout_for(&grace_timeouts)
-    };
+    // The daemon only signals plugins (SIGTERM, SIGKILL at the grace deadline) from its tick
+    // loop, so the request itself returns at once; the wait for exit happens below.
     let resp = send_daemon_request_with_timeout(
         &sock_path,
         &DaemonRequest::StopPlugins {
             plugins: plugins.clone(),
         },
-        req_timeout,
+        Duration::from_secs(5),
     )?;
     if !resp.ok {
         return Err(resp.message.unwrap_or_else(|| "stop failed".to_string()));
@@ -540,51 +533,73 @@ pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
         return Err("timed out waiting for crustcompd to shut down".to_string());
     }
 
+    // `stop X` must still return only after X has exited (deploys swap binaries right after).
+    let grace_timeouts: Vec<Duration> = plugins
+        .iter()
+        .map(|name| resolve_stop_grace_timeout(root, name))
+        .collect();
+    let deadline = Instant::now() + compute_stop_wait_timeout_for(&grace_timeouts);
+    let mut status = resp.status;
+    loop {
+        let alive = |s: &SupervisorStatus| {
+            s.plugins
+                .iter()
+                .any(|p| plugins.contains(&p.name) && p.pid.is_some())
+        };
+        if !status.as_ref().is_some_and(alive) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for plugin(s) to exit: {}",
+                plugins.join(", ")
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+        status = send_daemon_request_with_timeout(
+            &sock_path,
+            &DaemonRequest::Status,
+            Duration::from_secs(5),
+        )?
+        .status;
+    }
+
     println!("Stopped plugins: {}", plugins.join(", "));
     Ok(())
 }
 
 /// `crustcomp reload [--json] [plugins...]`
+///
+/// Every target is tried; failures are reported together after the successes are printed.
 pub fn run_reload(root: &CrustRoot, json: bool, plugins: Vec<String>) -> Result<(), String> {
+    let all_live = plugins.is_empty();
+    let targets = if all_live {
+        discover_live_plugins(root)
+    } else {
+        plugins
+    };
     let mut responses = Vec::new();
-    if plugins.is_empty() {
-        let targets = discover_live_plugins(root);
-        for name in targets {
-            let resp = send_plugin_control(root, &name, &ControlRequest::Reload)?;
-            responses.push(resp);
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for name in targets {
+        match send_plugin_control(root, &name, &ControlRequest::Reload) {
+            Ok(resp) => responses.push(resp),
+            Err(err) => failed.push((name, err)),
         }
-        if json {
-            let rendered = serde_json::to_string_pretty(&serde_json::json!({
-                "reloaded": responses,
-            }))
-            .map_err(|e| format!("failed to serialize reload JSON: {e}"))?;
-            println!("{rendered}");
-            return Ok(());
-        }
-        if responses.is_empty() {
-            println!("No running plugins to reload.");
-            return Ok(());
-        }
-        for resp in &responses {
-            println!(
-                "Reloaded plugin '{}' (pid={}, stations={})",
-                resp.plugin, resp.pid, resp.inventory.stations
-            );
-        }
-        return Ok(());
-    }
-
-    for name in &plugins {
-        let resp = send_plugin_control(root, name, &ControlRequest::Reload)?;
-        responses.push(resp);
     }
 
     if json {
+        let failures: Vec<_> = failed
+            .iter()
+            .map(|(plugin, error)| serde_json::json!({ "plugin": plugin, "error": error }))
+            .collect();
         let rendered = serde_json::to_string_pretty(&serde_json::json!({
             "reloaded": responses,
+            "failed": failures,
         }))
         .map_err(|e| format!("failed to serialize reload JSON: {e}"))?;
         println!("{rendered}");
+    } else if all_live && responses.is_empty() && failed.is_empty() {
+        println!("No running plugins to reload.");
     } else {
         for resp in &responses {
             println!(
@@ -593,7 +608,14 @@ pub fn run_reload(root: &CrustRoot, json: bool, plugins: Vec<String>) -> Result<
             );
         }
     }
-    Ok(())
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let detail: Vec<String> = failed
+        .iter()
+        .map(|(plugin, error)| format!("'{plugin}' ({error})"))
+        .collect();
+    Err(format!("reload failed for: {}", detail.join(", ")))
 }
 
 /// Notify all currently live Plugin sockets (`var/run/<plugin>.sock`) to reload compiled
@@ -1195,6 +1217,8 @@ fn try_send_daemon_request_with_timeout(
 enum PluginState {
     Running,
     Backoff,
+    /// SIGTERM sent by an explicit stop; the tick loop reaps it or SIGKILLs after `term_deadline`.
+    Stopping,
     Stopped,
     Crashed,
 }
@@ -1204,6 +1228,7 @@ impl PluginState {
         match self {
             Self::Running => "running",
             Self::Backoff => "backoff",
+            Self::Stopping => "stopping",
             Self::Stopped => "stopped",
             Self::Crashed => "crashed",
         }
@@ -1234,6 +1259,28 @@ struct ManagedPlugin {
 }
 
 impl ManagedPlugin {
+    /// SIGTERM the child and mark it `Stopping` without waiting; `tick_plugins` reaps it and
+    /// `terminate_if_unresponsive` SIGKILLs it at the grace deadline. An earlier deadline (e.g. from
+    /// an unresponsive-restart SIGTERM already in flight) is kept so the grace is never extended.
+    fn begin_stop(&mut self, grace: Duration) {
+        self.healthy = false;
+        self.next_restart_at = None;
+        let Some(child) = self.child.as_ref() else {
+            self.state = PluginState::Stopped;
+            return;
+        };
+        if self.state == PluginState::Stopping {
+            return;
+        }
+        let deadline = Instant::now() + grace;
+        self.term_deadline = Some(self.term_deadline.map_or(deadline, |d| d.min(deadline)));
+        self.state = PluginState::Stopping;
+        // SAFETY: the pid belongs to the live, not yet reaped `Child` owned by `self`.
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+    }
+
     fn new(record: InstalledPluginRecord) -> Self {
         Self {
             record,
@@ -1386,6 +1433,9 @@ impl Supervisor {
     fn start_ordered(&mut self, ordered: &[InstalledPluginRecord]) -> Result<(), String> {
         for rec in ordered {
             if let Some(existing) = self.plugins.iter_mut().find(|p| p.record.name == rec.name) {
+                if existing.state == PluginState::Stopping {
+                    return Err(format!("plugin '{}' is still stopping", rec.name));
+                }
                 existing.record = rec.clone();
                 if existing.state == PluginState::Running {
                     continue;
@@ -1509,7 +1559,8 @@ impl Supervisor {
                 managed.child = None;
                 managed.healthy = false;
                 managed.term_deadline = None;
-                if managed.state == PluginState::Stopped {
+                if matches!(managed.state, PluginState::Stopped | PluginState::Stopping) {
+                    managed.state = PluginState::Stopped;
                     return true;
                 }
                 let delay = managed.schedule_backoff(true);
@@ -1637,7 +1688,8 @@ impl Supervisor {
     /// stop grace expires, without blocking the loop; `poll_child_exit` schedules the restart.
     fn terminate_if_unresponsive(&mut self, idx: usize) {
         let managed = &mut self.plugins[idx];
-        if managed.state != PluginState::Running {
+        let stopping = managed.state == PluginState::Stopping;
+        if managed.state != PluginState::Running && !stopping {
             return;
         }
         let Some(child) = managed.child.as_mut() else {
@@ -1645,6 +1697,8 @@ impl Supervisor {
         };
         let pid = child.id() as libc::pid_t;
         match managed.term_deadline {
+            // A stopping plugin already got its SIGTERM from `begin_stop`.
+            None if stopping => {}
             None => {
                 let Some(since) = managed.unresponsive_since else {
                     return;
@@ -1678,7 +1732,7 @@ impl Supervisor {
                     &self.root,
                     &managed.record.name,
                     "WARN",
-                    "unresponsive plugin did not exit within its stop grace timeout; sending SIGKILL",
+                    "plugin did not exit within its stop grace timeout; sending SIGKILL",
                 );
                 eprintln!("{line}");
                 // SAFETY: `pid` belongs to the live, not yet reaped `Child` owned by `managed`.
@@ -1837,7 +1891,10 @@ impl Supervisor {
         }
 
         for i in 0..self.plugins.len() {
-            if self.plugins[i].state == PluginState::Running {
+            if matches!(
+                self.plugins[i].state,
+                PluginState::Running | PluginState::Stopping
+            ) {
                 self.poll_child_exit(i);
             }
         }
@@ -1886,7 +1943,7 @@ impl Supervisor {
                 } else {
                     Duration::ZERO
                 };
-                stop_managed_plugin(&self.root, &mut self.plugins[idx], grace);
+                self.plugins[idx].begin_stop(grace);
             }
         }
     }
@@ -2746,7 +2803,8 @@ mod tests {
         assert!(sup.plugins[0].term_deadline.is_some(), "SIGTERM not sent");
 
         sup.stop_selected(&["stubborn".to_string()]);
-        assert_eq!(sup.plugins[0].state, PluginState::Stopped);
+        assert_eq!(sup.plugins[0].state, PluginState::Stopping);
+        wait_until_stopped(&mut sup, 0);
         assert!(sup.plugins[0].child.is_none());
         assert!(!pid_alive(pid));
 
@@ -2760,6 +2818,97 @@ mod tests {
             "must stay stopped"
         );
         assert_eq!(sup.plugins[0].restart_count, 0);
+    }
+
+    /// Spawn a plugin that ignores SIGTERM and report its pid once its trap is armed.
+    fn push_stubborn(sup: &mut Supervisor, armed: &Path) -> u32 {
+        push_running(
+            sup,
+            "stubborn",
+            &format!(
+                "trap '' TERM; : > '{}'; while :; do sleep 1; done",
+                armed.display()
+            ),
+        );
+        let wait = Instant::now() + Duration::from_secs(5);
+        while !armed.exists() {
+            assert!(Instant::now() < wait, "script never armed its trap");
+            thread::sleep(Duration::from_millis(10));
+        }
+        sup.plugins
+            .last()
+            .expect("plugin")
+            .child
+            .as_ref()
+            .expect("child")
+            .id()
+    }
+
+    fn wait_until_stopped(sup: &mut Supervisor, idx: usize) {
+        let wait = Instant::now() + Duration::from_secs(4);
+        while sup.plugins[idx].state != PluginState::Stopped {
+            assert!(Instant::now() < wait, "plugin never reached Stopped");
+            tick(sup);
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn stop_selected_returns_immediately_and_tick_sigkills_after_grace() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        set_grace_secs(&root, "stubborn", 1);
+        let pid = push_stubborn(&mut sup, &tmp.path().join("armed"));
+
+        let t = Instant::now();
+        sup.stop_selected(&["stubborn".to_string()]);
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(sup.plugins[0].state, PluginState::Stopping);
+        assert!(pid_alive(pid));
+
+        wait_until_stopped(&mut sup, 0);
+        assert!(!pid_alive(pid));
+        assert!(sup.plugins[0].child.is_none());
+        assert_eq!(sup.plugins[0].restart_count, 0);
+    }
+
+    #[test]
+    fn start_while_stopping_does_not_spawn_a_second_copy() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        set_grace_secs(&root, "stubborn", 1);
+        let pid = push_stubborn(&mut sup, &tmp.path().join("armed"));
+        sup.stop_selected(&["stubborn".to_string()]);
+
+        let err = sup
+            .start_ordered(&[fake_record("stubborn", &[])])
+            .expect_err("start must be refused while stopping");
+        assert!(err.contains("stopping"), "{err}");
+        assert_eq!(sup.plugins[0].child.as_ref().map(Child::id), Some(pid));
+        wait_until_stopped(&mut sup, 0);
+    }
+
+    #[test]
+    fn reload_tries_every_plugin_and_names_only_failures() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crust_config::init_root(&root).expect("init_root");
+        let _a = FakeControl::serve(bind_stuck(&root, "a"), false, "error");
+        let _b = FakeControl::serve(bind_stuck(&root, "b"), true, "healthy");
+        let _c = FakeControl::serve(bind_stuck(&root, "c"), false, "error");
+
+        let names = ["a", "b", "c"].map(String::from).to_vec();
+        let err = run_reload(&root, false, names).expect_err("a and c fail");
+        assert!(err.contains("'a'") && err.contains("'c'"), "{err}");
+        assert!(!err.contains("'b'"), "{err}");
     }
 
     #[test]
