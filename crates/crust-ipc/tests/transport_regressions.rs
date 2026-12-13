@@ -838,3 +838,105 @@ fn connect_tls_with_timeout_keeps_timeout_as_steady_state_read_bound() {
     release_tx.send(()).unwrap();
     server.join().unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// #44: reading a large frame in small chunks must be linear, not re-zero the tail per read.
+// ---------------------------------------------------------------------------------------------
+
+struct Chunked {
+    data: std::io::Cursor<Vec<u8>>,
+    max: usize,
+}
+
+impl std::io::Read for Chunked {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.max);
+        self.data.read(&mut buf[..n])
+    }
+}
+
+impl Write for Chunked {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn large_frame_read_in_small_chunks_is_linear() {
+    let frame = Frame {
+        topic_id: TOPIC_EVENT,
+        flags: FLAG_NONE,
+        payload: (0..16 * 1024 * 1024).map(|i| i as u8).collect(),
+    };
+    let mut conn = FrameConn::new(Chunked {
+        data: std::io::Cursor::new(wire_bytes(&frame)),
+        max: 16 * 1024,
+    });
+    let start = Instant::now();
+    let got = conn.recv_frame().unwrap();
+    let took = start.elapsed();
+    assert!(got.payload == frame.payload, "payload corrupted");
+    eprintln!("16 MiB frame read in 16 KiB chunks: {took:?}");
+    // Timing only means something in an optimized build. Linear is ~15 ms, quadratic 550+ ms; the
+    // bound leaves headroom for a loaded CI host.
+    if !cfg!(debug_assertions) {
+        assert!(
+            took < Duration::from_millis(200),
+            "quadratic read: {took:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// #44: PEM parsing behavior, pinned across the rustls-pemfile -> rustls PEM API swap.
+// ---------------------------------------------------------------------------------------------
+
+fn tls_err(res: Result<Arc<rustls::ServerConfig>, IpcError>) -> String {
+    match res {
+        Err(IpcError::TlsConfig(msg)) => msg,
+        Err(other) => panic!("expected TlsConfig error, got {other:?}"),
+        Ok(_) => panic!("expected an error"),
+    }
+}
+
+fn rcgen_pair() -> (String, String) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    (cert.cert.pem(), cert.key_pair.serialize_pem())
+}
+
+#[test]
+fn pem_rcgen_pair_builds_server_config() {
+    let (cert, key) = rcgen_pair();
+    tls_server_config_from_pem(cert.as_bytes(), key.as_bytes()).unwrap();
+}
+
+#[test]
+fn pem_cert_without_certificates_is_rejected() {
+    let (_, key) = rcgen_pair();
+    let msg = tls_err(tls_server_config_from_pem(
+        b"not pem at all",
+        key.as_bytes(),
+    ));
+    assert!(msg.contains("contained no certificates"), "{msg}");
+}
+
+#[test]
+fn pem_key_missing_is_rejected() {
+    let (cert, _) = rcgen_pair();
+    let msg = tls_err(tls_server_config_from_pem(cert.as_bytes(), cert.as_bytes()));
+    assert!(msg.contains("contained no private key"), "{msg}");
+}
+
+#[test]
+fn pem_garbage_base64_is_rejected() {
+    let (_, key) = rcgen_pair();
+    let bad = "-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n";
+    let msg = tls_err(tls_server_config_from_pem(bad.as_bytes(), key.as_bytes()));
+    assert!(
+        msg.contains("failed to parse server certificate PEM"),
+        "{msg}"
+    );
+}

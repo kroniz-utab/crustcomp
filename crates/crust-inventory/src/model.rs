@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -30,27 +30,10 @@ impl InventorySnapshot {
     }
 
     /// Merge another snapshot's networks, stations, and channels into `self`.
+    ///
+    /// Builds a throwaway lookup index per call; the directory merge reuses one across files.
     pub fn merge_from(&mut self, other: InventorySnapshot) {
-        for incoming_net in other.networks {
-            if let Some(existing_net) = self
-                .networks
-                .iter_mut()
-                .find(|net| net.code == incoming_net.code)
-            {
-                if existing_net.description.is_none() {
-                    existing_net.description = incoming_net.description;
-                }
-                if existing_net.start.is_none() {
-                    existing_net.start = incoming_net.start;
-                }
-                if existing_net.end.is_none() {
-                    existing_net.end = incoming_net.end;
-                }
-                merge_stations(&mut existing_net.stations, incoming_net.stations);
-            } else {
-                self.networks.push(incoming_net);
-            }
-        }
+        MergeIndex::build(self).merge(self, other);
     }
 
     /// Deterministically sort networks, stations, and channels for reproducible builds and parity.
@@ -91,29 +74,94 @@ impl InventorySnapshot {
     }
 }
 
+fn merge_station_into(existing: &mut Station, sta: Station) {
+    if existing.site_name.is_empty() && !sta.site_name.is_empty() {
+        existing.site_name = sta.site_name;
+    }
+    if existing.end.is_none() {
+        existing.end = sta.end;
+    }
+    // shortcut: linear channel dedup, fine while a station has few channel epochs.
+    for ch in sta.channels {
+        if !existing
+            .channels
+            .iter()
+            .any(|c| c.location == ch.location && c.code == ch.code && c.start == ch.start)
+        {
+            existing.channels.push(ch);
+        }
+    }
+}
+
 fn merge_stations(target: &mut Vec<Station>, incoming: Vec<Station>) {
     for sta in incoming {
         if let Some(existing) = target
             .iter_mut()
             .find(|s| s.network == sta.network && s.code == sta.code && s.start == sta.start)
         {
-            if existing.site_name.is_empty() && !sta.site_name.is_empty() {
-                existing.site_name = sta.site_name;
-            }
-            if existing.end.is_none() {
-                existing.end = sta.end;
-            }
-            for ch in sta.channels {
-                if !existing
-                    .channels
-                    .iter()
-                    .any(|c| c.location == ch.location && c.code == ch.code && c.start == ch.start)
-                {
-                    existing.channels.push(ch);
-                }
-            }
+            merge_station_into(existing, sta);
         } else {
             target.push(sta);
+        }
+    }
+}
+
+type StationKey = (usize, String, String, Option<String>);
+
+/// Position index over one snapshot so repeated merges avoid a linear scan per network/station.
+/// First-seen wins on duplicate keys, matching the linear `find` it replaces. Only valid while the
+/// snapshot is mutated through [`MergeIndex::merge`].
+#[derive(Default)]
+pub(crate) struct MergeIndex {
+    nets: HashMap<String, usize>,
+    stas: HashMap<StationKey, usize>,
+}
+
+impl MergeIndex {
+    pub(crate) fn build(snapshot: &InventorySnapshot) -> Self {
+        let mut index = Self::default();
+        for (i, net) in snapshot.networks.iter().enumerate() {
+            index.add_network(i, net);
+        }
+        index
+    }
+
+    fn add_network(&mut self, i: usize, net: &Network) {
+        self.nets.entry(net.code.clone()).or_insert(i);
+        for (j, sta) in net.stations.iter().enumerate() {
+            self.stas
+                .entry((i, sta.network.clone(), sta.code.clone(), sta.start.clone()))
+                .or_insert(j);
+        }
+    }
+
+    pub(crate) fn merge(&mut self, into: &mut InventorySnapshot, other: InventorySnapshot) {
+        for incoming_net in other.networks {
+            let Some(&i) = self.nets.get(&incoming_net.code) else {
+                self.add_network(into.networks.len(), &incoming_net);
+                into.networks.push(incoming_net);
+                continue;
+            };
+            let existing_net = &mut into.networks[i];
+            if existing_net.description.is_none() {
+                existing_net.description = incoming_net.description;
+            }
+            if existing_net.start.is_none() {
+                existing_net.start = incoming_net.start;
+            }
+            if existing_net.end.is_none() {
+                existing_net.end = incoming_net.end;
+            }
+            for sta in incoming_net.stations {
+                let key = (i, sta.network.clone(), sta.code.clone(), sta.start.clone());
+                match self.stas.get(&key) {
+                    Some(&j) => merge_station_into(&mut existing_net.stations[j], sta),
+                    None => {
+                        self.stas.insert(key, existing_net.stations.len());
+                        existing_net.stations.push(sta);
+                    }
+                }
+            }
         }
     }
 }

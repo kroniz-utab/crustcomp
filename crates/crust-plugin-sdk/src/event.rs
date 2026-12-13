@@ -130,7 +130,9 @@ pub struct EventStoreProvider {
     pub socket_exists: bool,
 }
 
-#[derive(Debug, Default)]
+// No `deny_unknown_fields`: plugin.toml carries many keys discovery does not care about.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct ProviderManifestEntry {
     name: String,
     version: String,
@@ -138,631 +140,28 @@ struct ProviderManifestEntry {
     provides: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum TomlVal {
-    Str(String),
-    Array(Vec<TomlVal>),
-    Table(Vec<(String, TomlVal)>),
-    Other,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TomlSection {
-    TopLevel,
-    PluginsArrayItem,
-    Other,
-}
-
-struct TomlScanner<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> TomlScanner<'a> {
-    fn new(src: &'a str) -> Self {
-        Self {
-            bytes: src.strip_prefix('\u{feff}').unwrap_or(src).as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn starts_with(&self, prefix: &[u8]) -> bool {
-        self.bytes[self.pos..].starts_with(prefix)
-    }
-
-    fn skip_inline_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if b == b' ' || b == b'\t' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn skip_ws_and_comments(&mut self) {
-        loop {
-            while let Some(b) = self.peek() {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-            if self.peek() == Some(b'#') {
-                while let Some(b) = self.peek() {
-                    self.pos += 1;
-                    if b == b'\n' {
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn expect_line_end(&mut self) -> Result<(), String> {
-        self.skip_inline_ws();
-        match self.peek() {
-            None => Ok(()),
-            Some(b'\n') => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(b'\r') => {
-                self.pos += 1;
-                if self.peek() == Some(b'\n') {
-                    self.pos += 1;
-                }
-                Ok(())
-            }
-            Some(b'#') => {
-                while let Some(b) = self.peek() {
-                    self.pos += 1;
-                    if b == b'\n' {
-                        break;
-                    }
-                }
-                Ok(())
-            }
-            Some(other) => Err(format!("unexpected trailing byte '{}'", other as char)),
-        }
-    }
-
-    fn parse_unicode_escape(&mut self, digits: usize) -> Result<char, String> {
-        if self.bytes.len() - self.pos < digits {
-            return Err("unterminated unicode escape in string".to_string());
-        }
-        let slice = &self.bytes[self.pos..self.pos + digits];
-        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid hex digit in unicode escape".to_string());
-        }
-        let hex = std::str::from_utf8(slice).map_err(|e| e.to_string())?;
-        let code = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
-        self.pos += digits;
-        char::from_u32(code).ok_or_else(|| format!("invalid unicode scalar U+{code:04X}"))
-    }
-
-    fn parse_basic_escape(&mut self) -> Result<char, String> {
-        self.pos += 1;
-        let esc = self
-            .peek()
-            .ok_or_else(|| "unterminated escape in string".to_string())?;
-        self.pos += 1;
-        match esc {
-            b'"' => Ok('"'),
-            b'\\' => Ok('\\'),
-            b'b' => Ok('\u{0008}'),
-            b'f' => Ok('\u{000C}'),
-            b'n' => Ok('\n'),
-            b'r' => Ok('\r'),
-            b't' => Ok('\t'),
-            b'u' => self.parse_unicode_escape(4),
-            b'U' => self.parse_unicode_escape(8),
-            other => Err(format!("invalid escape sequence '\\{}'", other as char)),
-        }
-    }
-
-    fn parse_single_line_string(&mut self) -> Result<String, String> {
-        let quote = self.peek().ok_or_else(|| "unexpected EOF".to_string())?;
-        self.pos += 1;
-        if quote == b'\'' {
-            let start = self.pos;
-            while let Some(b) = self.peek() {
-                if b == b'\'' {
-                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|e| e.to_string())?;
-                    self.pos += 1;
-                    return Ok(s.to_string());
-                }
-                if matches!(b, b'\r' | b'\n') {
-                    return Err("unterminated single-quoted string".to_string());
-                }
-                self.pos += 1;
-            }
-            return Err("unterminated single-quoted string".to_string());
-        }
-        if quote != b'"' {
-            return Err("expected string".to_string());
-        }
-
-        let mut out = String::new();
-        while let Some(b) = self.peek() {
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                out.push(self.parse_basic_escape()?);
-                continue;
-            }
-            if matches!(b, b'\r' | b'\n') {
-                return Err("unterminated double-quoted string".to_string());
-            }
-            let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|e| e.to_string())?;
-            let ch = rest
-                .chars()
-                .next()
-                .ok_or_else(|| "unexpected EOF in string".to_string())?;
-            out.push(ch);
-            self.pos += ch.len_utf8();
-        }
-        Err("unterminated double-quoted string".to_string())
-    }
-
-    fn parse_multiline_basic_string(&mut self) -> Result<String, String> {
-        self.pos += 3;
-        // TOML trims a single newline immediately following the opening """ delimiter.
-        if self.peek() == Some(b'\n') {
-            self.pos += 1;
-        } else if self.starts_with(b"\r\n") {
-            self.pos += 2;
-        }
-
-        let mut out = String::new();
-        while let Some(b) = self.peek() {
-            if b == b'"' {
-                let mut q_count = 0usize;
-                while self.bytes.get(self.pos + q_count) == Some(&b'"') {
-                    q_count += 1;
-                }
-                if q_count < 3 {
-                    for _ in 0..q_count {
-                        out.push('"');
-                    }
-                    self.pos += q_count;
-                    continue;
-                }
-                if q_count <= 5 {
-                    for _ in 0..(q_count - 3) {
-                        out.push('"');
-                    }
-                    self.pos += q_count;
-                    return Ok(out);
-                }
-                return Err("too many consecutive quotes in multi-line basic string".to_string());
-            }
-            if b == b'\\' {
-                let mut ws_end = self.pos + 1;
-                while let Some(&ws) = self.bytes.get(ws_end) {
-                    if ws == b' ' || ws == b'\t' {
-                        ws_end += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if self.bytes.get(ws_end) == Some(&b'\n')
-                    || (self.bytes.get(ws_end) == Some(&b'\r')
-                        && self.bytes.get(ws_end + 1) == Some(&b'\n'))
-                {
-                    self.pos = ws_end;
-                    while let Some(wb) = self.peek() {
-                        if matches!(wb, b' ' | b'\t' | b'\n') {
-                            self.pos += 1;
-                        } else if self.starts_with(b"\r\n") {
-                            self.pos += 2;
-                        } else {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                out.push(self.parse_basic_escape()?);
-                continue;
-            }
-            if b == b'\r' {
-                if self.starts_with(b"\r\n") {
-                    out.push_str("\r\n");
-                    self.pos += 2;
-                    continue;
-                }
-                return Err("bare carriage return in multi-line basic string".to_string());
-            }
-            let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|e| e.to_string())?;
-            let ch = rest
-                .chars()
-                .next()
-                .ok_or_else(|| "unexpected EOF in string".to_string())?;
-            out.push(ch);
-            self.pos += ch.len_utf8();
-        }
-        Err("unterminated multi-line basic string".to_string())
-    }
-
-    fn parse_multiline_literal_string(&mut self) -> Result<String, String> {
-        self.pos += 3;
-        // TOML trims a single newline immediately following the opening ''' delimiter.
-        if self.peek() == Some(b'\n') {
-            self.pos += 1;
-        } else if self.starts_with(b"\r\n") {
-            self.pos += 2;
-        }
-
-        let mut out = String::new();
-        while let Some(b) = self.peek() {
-            if b == b'\'' {
-                let mut q_count = 0usize;
-                while self.bytes.get(self.pos + q_count) == Some(&b'\'') {
-                    q_count += 1;
-                }
-                if q_count < 3 {
-                    for _ in 0..q_count {
-                        out.push('\'');
-                    }
-                    self.pos += q_count;
-                    continue;
-                }
-                if q_count <= 5 {
-                    for _ in 0..(q_count - 3) {
-                        out.push('\'');
-                    }
-                    self.pos += q_count;
-                    return Ok(out);
-                }
-                return Err(
-                    "too many consecutive apostrophes in multi-line literal string".to_string(),
-                );
-            }
-            if b == b'\r' {
-                if self.starts_with(b"\r\n") {
-                    out.push_str("\r\n");
-                    self.pos += 2;
-                    continue;
-                }
-                return Err("bare carriage return in multi-line literal string".to_string());
-            }
-            let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|e| e.to_string())?;
-            let ch = rest
-                .chars()
-                .next()
-                .ok_or_else(|| "unexpected EOF in string".to_string())?;
-            out.push(ch);
-            self.pos += ch.len_utf8();
-        }
-        Err("unterminated multi-line literal string".to_string())
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.starts_with(b"\"\"\"") {
-            self.parse_multiline_basic_string()
-        } else if self.starts_with(b"'''") {
-            self.parse_multiline_literal_string()
-        } else {
-            self.parse_single_line_string()
-        }
-    }
-
-    fn parse_simple_key(&mut self) -> Result<String, String> {
-        match self.peek() {
-            Some(b'"') if self.starts_with(b"\"\"\"") => {
-                Err("multi-line basic string cannot be used as a key".to_string())
-            }
-            Some(b'\'') if self.starts_with(b"'''") => {
-                Err("multi-line literal string cannot be used as a key".to_string())
-            }
-            Some(b'"' | b'\'') => self.parse_single_line_string(),
-            Some(_) => {
-                let start = self.pos;
-                while let Some(b) = self.peek() {
-                    if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if self.pos == start {
-                    return Err("expected key".to_string());
-                }
-                let key =
-                    std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
-                Ok(key.to_string())
-            }
-            None => Err("unexpected EOF reading key".to_string()),
-        }
-    }
-
-    fn parse_dotted_key(&mut self) -> Result<Vec<String>, String> {
-        let mut parts = vec![self.parse_simple_key()?];
-        loop {
-            self.skip_inline_ws();
-            if self.peek() == Some(b'.') {
-                self.pos += 1;
-                self.skip_inline_ws();
-                parts.push(self.parse_simple_key()?);
-            } else {
-                break;
-            }
-        }
-        Ok(parts)
-    }
-
-    fn parse_value(&mut self) -> Result<TomlVal, String> {
-        self.skip_inline_ws();
-        match self.peek() {
-            Some(b'"' | b'\'') => self.parse_string().map(TomlVal::Str),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_inline_table(),
-            Some(_) => {
-                let start = self.pos;
-                while let Some(b) = self.peek() {
-                    if matches!(b, b',' | b']' | b'}' | b'#' | b'\r' | b'\n') {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|e| e.to_string())?
-                    .trim();
-                if raw.is_empty() {
-                    return Err("missing value".to_string());
-                }
-                Ok(TomlVal::Other)
-            }
-            None => Err("unexpected EOF reading value".to_string()),
-        }
-    }
-
-    fn parse_array(&mut self) -> Result<TomlVal, String> {
-        self.pos += 1;
-        let mut items = Vec::new();
-        loop {
-            self.skip_ws_and_comments();
-            match self.peek() {
-                None => return Err("unterminated array".to_string()),
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(TomlVal::Array(items));
-                }
-                Some(_) => {
-                    items.push(self.parse_value()?);
-                    self.skip_ws_and_comments();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Ok(TomlVal::Array(items));
-                        }
-                        _ => return Err("expected ',' or ']' in array".to_string()),
-                    }
-                }
-            }
-        }
-    }
-
-    fn parse_inline_table(&mut self) -> Result<TomlVal, String> {
-        self.pos += 1;
-        let mut pairs = Vec::new();
-        loop {
-            self.skip_inline_ws();
-            match self.peek() {
-                None | Some(b'\r' | b'\n') => return Err("unterminated inline table".to_string()),
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(TomlVal::Table(pairs));
-                }
-                Some(_) => {
-                    let key_parts = self.parse_dotted_key()?;
-                    let key_label = key_parts.join(".");
-                    self.skip_inline_ws();
-                    if self.peek() != Some(b'=') {
-                        return Err(format!("expected '=' after '{key_label}' in inline table"));
-                    }
-                    self.pos += 1;
-                    let val = self.parse_value()?;
-                    if key_parts.len() == 1 {
-                        pairs.push((key_parts[0].clone(), val));
-                    }
-                    self.skip_inline_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
-                            self.pos += 1;
-                            return Ok(TomlVal::Table(pairs));
-                        }
-                        _ => return Err("expected ',' or '}' in inline table".to_string()),
-                    }
-                }
-            }
-        }
-    }
-
-    fn parse_section_header(&mut self) -> Result<(bool, Vec<String>), String> {
-        let is_array = self.starts_with(b"[[");
-        self.pos += if is_array { 2 } else { 1 };
-        self.skip_inline_ws();
-        let segments = self.parse_dotted_key()?;
-        self.skip_inline_ws();
-        if is_array {
-            if !self.starts_with(b"]]") {
-                return Err("unterminated array-of-tables header".to_string());
-            }
-            self.pos += 2;
-        } else if self.peek() == Some(b']') {
-            self.pos += 1;
-        } else {
-            return Err("unterminated table header".to_string());
-        }
-        self.expect_line_end()?;
-        Ok((is_array, segments))
-    }
-}
-
-fn extract_string(val: TomlVal, key: &str) -> Result<String, String> {
-    match val {
-        TomlVal::Str(s) => Ok(s),
-        _ => Err(format!("expected string for '{key}'")),
-    }
-}
-
-fn extract_string_array(val: TomlVal, key: &str) -> Result<Vec<String>, String> {
-    match val {
-        TomlVal::Array(items) => items
-            .into_iter()
-            .map(|item| extract_string(item, key))
-            .collect(),
-        _ => Err(format!("expected string array for '{key}'")),
-    }
-}
-
-fn apply_manifest_field(
-    entry: &mut ProviderManifestEntry,
-    key: &[String],
-    val: TomlVal,
-) -> Result<(), String> {
-    if key.len() != 1 {
-        return Ok(());
-    }
-    match key[0].as_str() {
-        "name" => entry.name = extract_string(val, "name")?,
-        "version" => entry.version = extract_string(val, "version")?,
-        "ipc_proto" => entry.ipc_proto = extract_string(val, "ipc_proto")?,
-        "provides" => entry.provides = extract_string_array(val, "provides")?,
-        _ => {}
-    }
-    Ok(())
-}
-
 fn parse_enabled_plugins_toml(raw: &str) -> Result<BTreeSet<String>, String> {
-    let mut scanner = TomlScanner::new(raw);
-    let mut enabled = BTreeSet::new();
-    let mut section = TomlSection::TopLevel;
-
-    loop {
-        scanner.skip_ws_and_comments();
-        let Some(b) = scanner.peek() else {
-            break;
-        };
-        if b == b'[' {
-            let _ = scanner.parse_section_header()?;
-            section = TomlSection::Other;
-            continue;
-        }
-        let key = scanner.parse_dotted_key()?;
-        scanner.skip_inline_ws();
-        if scanner.peek() != Some(b'=') {
-            return Err(format!("expected '=' after '{}'", key.join(".")));
-        }
-        scanner.pos += 1;
-        let val = scanner.parse_value()?;
-        scanner.expect_line_end()?;
-        if section == TomlSection::TopLevel && key.len() == 1 && key[0] == "plugins" {
-            for plugin in extract_string_array(val, "plugins")? {
-                enabled.insert(plugin);
-            }
-        }
+    #[derive(Deserialize)]
+    struct Enabled {
+        #[serde(default)]
+        plugins: Vec<String>,
     }
-    Ok(enabled)
+    let parsed: Enabled = toml::from_str(raw).map_err(|e| e.to_string())?;
+    Ok(parsed.plugins.into_iter().collect())
 }
 
 fn parse_installed_registry_toml(raw: &str) -> Result<Vec<ProviderManifestEntry>, String> {
-    let mut scanner = TomlScanner::new(raw);
-    let mut entries = Vec::new();
-    let mut section = TomlSection::TopLevel;
-
-    loop {
-        scanner.skip_ws_and_comments();
-        let Some(b) = scanner.peek() else {
-            break;
-        };
-        if b == b'[' {
-            let (is_array, segments) = scanner.parse_section_header()?;
-            if is_array && segments.len() == 1 && segments[0] == "plugins" {
-                entries.push(ProviderManifestEntry::default());
-                section = TomlSection::PluginsArrayItem;
-            } else {
-                section = TomlSection::Other;
-            }
-            continue;
-        }
-        let key = scanner.parse_dotted_key()?;
-        scanner.skip_inline_ws();
-        if scanner.peek() != Some(b'=') {
-            return Err(format!("expected '=' after '{}'", key.join(".")));
-        }
-        scanner.pos += 1;
-        let val = scanner.parse_value()?;
-        scanner.expect_line_end()?;
-
-        match section {
-            TomlSection::PluginsArrayItem => {
-                if let Some(current) = entries.last_mut() {
-                    apply_manifest_field(current, &key, val)?;
-                }
-            }
-            TomlSection::TopLevel if key.len() == 1 && key[0] == "plugins" => {
-                let TomlVal::Array(items) = val else {
-                    return Err("expected array for 'plugins'".to_string());
-                };
-                for item in items {
-                    let TomlVal::Table(pairs) = item else {
-                        return Err("expected inline table element in 'plugins'".to_string());
-                    };
-                    let mut entry = ProviderManifestEntry::default();
-                    for (field, field_val) in pairs {
-                        apply_manifest_field(&mut entry, &[field], field_val)?;
-                    }
-                    entries.push(entry);
-                }
-            }
-            TomlSection::TopLevel | TomlSection::Other => {}
-        }
+    #[derive(Deserialize)]
+    struct Installed {
+        #[serde(default)]
+        plugins: Vec<ProviderManifestEntry>,
     }
-    Ok(entries)
+    let parsed: Installed = toml::from_str(raw).map_err(|e| e.to_string())?;
+    Ok(parsed.plugins)
 }
 
 fn parse_plugin_manifest_toml(raw: &str) -> Result<ProviderManifestEntry, String> {
-    let mut scanner = TomlScanner::new(raw);
-    let mut entry = ProviderManifestEntry::default();
-    let mut section = TomlSection::TopLevel;
-
-    loop {
-        scanner.skip_ws_and_comments();
-        let Some(b) = scanner.peek() else {
-            break;
-        };
-        if b == b'[' {
-            let _ = scanner.parse_section_header()?;
-            section = TomlSection::Other;
-            continue;
-        }
-        let key = scanner.parse_dotted_key()?;
-        scanner.skip_inline_ws();
-        if scanner.peek() != Some(b'=') {
-            return Err(format!("expected '=' after '{}'", key.join(".")));
-        }
-        scanner.pos += 1;
-        let val = scanner.parse_value()?;
-        scanner.expect_line_end()?;
-        if section == TomlSection::TopLevel {
-            apply_manifest_field(&mut entry, &key, val)?;
-        }
-    }
-    Ok(entry)
+    toml::from_str(raw).map_err(|e| e.to_string())
 }
 
 /// Discover installed Plugins providing [`CAPABILITY_EVENT_STORE`] under `root`.
@@ -2661,7 +2060,52 @@ mod tests {
     }
 
     #[test]
-    fn toml_scanner_supports_multiline_strings_unicode_escapes_and_quoted_headers() {
+    fn discovery_parses_seedcrust_real_plugin_manifests() {
+        // Verbatim copies of seedcrust's shipped plugin.toml files.
+        let cases = [
+            (
+                include_str!("../tests/fixtures/seedcrust/seedcrust/plugin.toml"),
+                "seedcrust",
+                vec!["seedlink-server", "waveform-shm"],
+            ),
+            (
+                include_str!("../tests/fixtures/seedcrust/crustarc/plugin.toml"),
+                "crustarc",
+                vec![],
+            ),
+            (
+                include_str!("../tests/fixtures/seedcrust/crust-fdsnws/plugin.toml"),
+                "crust-fdsnws",
+                vec!["fdsnws"],
+            ),
+            (
+                include_str!("../tests/fixtures/seedcrust/crust-watcher/plugin.toml"),
+                "crust-watcher",
+                vec![],
+            ),
+        ];
+        for (raw, name, provides) in cases {
+            let m = parse_plugin_manifest_toml(raw).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(m.name, name);
+            assert_eq!(m.version, "0.1.2");
+            assert_eq!(m.ipc_proto, "1.0");
+            assert_eq!(m.provides, provides, "{name}");
+        }
+    }
+
+    #[test]
+    fn discovery_rejects_wrong_value_types() {
+        assert!(parse_enabled_plugins_toml("plugins = \"str\"").is_err());
+        assert!(parse_enabled_plugins_toml("plugins = [1]").is_err());
+        assert!(parse_plugin_manifest_toml("name = 42").is_err());
+        assert!(parse_plugin_manifest_toml("provides = \"x\"").is_err());
+        assert!(parse_installed_registry_toml("plugins = [{ name = 1 }]").is_err());
+        // The old scanner kept the last duplicate key; TOML says it is an error.
+        assert!(parse_plugin_manifest_toml("name = \"a\"\nname = \"b\"").is_err());
+    }
+
+    #[test]
+    fn toml_discovery_supports_multiline_strings_unicode_escapes_and_quoted_headers() {
         let manifest = parse_plugin_manifest_toml(
             "name = \"bus\\u002d1\"\n\
              version = \"0.1.0\\U000003A9\"\n\
@@ -2685,44 +2129,6 @@ mod tests {
         assert_eq!(manifest.name, "bus-1");
         assert_eq!(manifest.version, "0.1.0\u{03A9}");
         assert_eq!(manifest.provides, vec!["event-store".to_string()]);
-
-        let mut scanner = TomlScanner::new(
-            "a = \"\"\"\nhello\nworld\"\"\"\"\"\n\
-             b = \"\"\"\\n   \\\r\n   joined\"\"\"\n\
-             c = '''\n\\n'''\n\
-             d = \"\"\"\"\"\"\n",
-        );
-        scanner.skip_ws_and_comments();
-        assert_eq!(scanner.parse_dotted_key().expect("key a"), vec!["a"]);
-        scanner.pos += 2;
-        assert_eq!(
-            scanner.parse_value().expect("val a"),
-            TomlVal::Str("hello\nworld\"\"".to_string())
-        );
-        scanner.expect_line_end().expect("eol a");
-
-        assert_eq!(scanner.parse_dotted_key().expect("key b"), vec!["b"]);
-        scanner.pos += 2;
-        assert_eq!(
-            scanner.parse_value().expect("val b"),
-            TomlVal::Str("\n   joined".to_string())
-        );
-        scanner.expect_line_end().expect("eol b");
-
-        assert_eq!(scanner.parse_dotted_key().expect("key c"), vec!["c"]);
-        scanner.pos += 2;
-        assert_eq!(
-            scanner.parse_value().expect("val c"),
-            TomlVal::Str("\\n".to_string())
-        );
-        scanner.expect_line_end().expect("eol c");
-
-        assert_eq!(scanner.parse_dotted_key().expect("key d"), vec!["d"]);
-        scanner.pos += 2;
-        assert_eq!(
-            scanner.parse_value().expect("val d"),
-            TomlVal::Str(String::new())
-        );
 
         let installed_quoted = parse_installed_registry_toml(
             r#"

@@ -14,6 +14,7 @@ use crate::gate::{
 use crate::manifest::{
     CatalogPluginEntry, InstalledPluginRecord, InstalledRegistry, MarketplaceCatalog,
     PluginManifest, RegisteredMarketplace, RegisteredMarketplaces, validate_identifier,
+    validate_plugin_name,
 };
 use crate::source::{
     classify_source, fetch_archive_bytes, load_cached_catalog, marketplace_cache_dir,
@@ -235,6 +236,10 @@ pub fn search_plugins(
     for mkt in &reg.marketplaces {
         let catalog = load_cached_catalog(root, &mkt.name)?;
         for entry in catalog.plugins {
+            // A hostile catalog must not break (or inject into) the whole search.
+            if validate_identifier("plugin", &entry.name).is_err() {
+                continue;
+            }
             let matched = match &needle {
                 None => true,
                 Some(q) => {
@@ -276,7 +281,7 @@ pub fn install_target(
     }
 
     let tarball_path = Path::new(target);
-    if target.ends_with(".tar.zst") || tarball_path.is_file() {
+    if is_local_archive_target(target) {
         let summary = install_from_local_tarball(root, tarball_path, false, force)?;
         return Ok(vec![summary]);
     }
@@ -287,6 +292,12 @@ pub fn install_target(
     }
 
     Err(MarketplaceError::InvalidTarget(target.to_string()))
+}
+
+/// Decided by the string alone, never the filesystem: a stray file named `x@y` in the cwd must
+/// not hijack a `<plugin>@<marketplace>` target. Use `./x@y` for an extensionless local archive.
+fn is_local_archive_target(target: &str) -> bool {
+    target.ends_with(".tar.zst") || target.contains('/')
 }
 
 /// Upgrade an already-installed Plugin (`<name>@<marketplace>` or local `<path.tar.zst>`).
@@ -300,7 +311,7 @@ pub fn upgrade_target(
     force: bool,
 ) -> Result<InstalledPluginSummary, MarketplaceError> {
     let tarball_path = Path::new(target);
-    if target.ends_with(".tar.zst") || tarball_path.is_file() {
+    if is_local_archive_target(target) {
         return install_from_local_tarball(root, tarball_path, true, force);
     }
 
@@ -317,6 +328,18 @@ pub fn upgrade_target(
 pub fn remove_plugin(root: &CrustRoot, name: &str) -> Result<(), MarketplaceError> {
     validate_identifier("plugin", name)?;
     let mut reg = load_installed_registry(root)?;
+    let dependents: Vec<String> = reg
+        .plugins
+        .iter()
+        .filter(|p| p.name != name && p.dependencies.iter().any(|d| d == name))
+        .map(|p| p.name.clone())
+        .collect();
+    if !dependents.is_empty() {
+        return Err(MarketplaceError::PluginHasDependents {
+            plugin: name.to_string(),
+            dependents,
+        });
+    }
     let before = reg.plugins.len();
     reg.plugins.retain(|p| p.name != name);
 
@@ -389,7 +412,7 @@ fn stage_marketplace_plugin(
     planned_names: &BTreeSet<String>,
     force: bool,
 ) -> Result<StagedPlugin, MarketplaceError> {
-    validate_identifier("plugin", &entry.name)?;
+    validate_plugin_name(&entry.name)?;
     let archive_bytes = fetch_archive_bytes(root, mkt, &entry.archive)?;
     let verified_sha = verify_catalog_archive_integrity(catalog, entry, &archive_bytes, force)?;
 
@@ -436,7 +459,7 @@ fn install_from_marketplace(
     expect_upgrade: bool,
     force: bool,
 ) -> Result<InstalledPluginSummary, MarketplaceError> {
-    validate_identifier("plugin", plugin_name)?;
+    validate_plugin_name(plugin_name)?;
     let (mkt, catalog) = lookup_marketplace(root, mkt_name)?;
     let entry = catalog
         .find_plugin(plugin_name)

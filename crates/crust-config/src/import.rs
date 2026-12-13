@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -162,7 +163,7 @@ pub fn import_seiscomp_with_force(
 
         let sc_inventory = sc_etc.join("inventory");
         if check_non_symlink_dir(&sc_inventory, &mut report.warnings)? {
-            import_inventory(&sc_inventory, crust_root, &mut report)?;
+            import_inventory(&sc_inventory, crust_root, force, &mut report)?;
         }
     }
 
@@ -547,12 +548,14 @@ fn import_key_bindings(
 fn import_inventory(
     sc_inventory: &Path,
     crust_root: &CrustRoot,
+    force: bool,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     copy_inventory_dir(
         sc_inventory,
         sc_inventory,
         &crust_root.inventory_dir(),
+        force,
         report,
     )
 }
@@ -561,6 +564,7 @@ fn copy_inventory_dir(
     base_src: &Path,
     current_src: &Path,
     dst_root: &Path,
+    force: bool,
     report: &mut ImportReport,
 ) -> Result<(), ImportError> {
     let mut entries = Vec::new();
@@ -593,10 +597,16 @@ fn copy_inventory_dir(
             continue;
         }
         if file_type.is_dir() {
-            copy_inventory_dir(base_src, &path, dst_root, report)?;
+            copy_inventory_dir(base_src, &path, dst_root, force, report)?;
             continue;
         }
         if !file_type.is_file() {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped non-regular file in etc/inventory/".to_string(),
+            });
             continue;
         }
 
@@ -641,20 +651,50 @@ fn copy_inventory_dir(
             });
             continue;
         }
+        if keep_existing(&dst, &path, force, &mut report.warnings) {
+            continue;
+        }
         // Copy to a sibling temp file and rename over the target: never opens the existing
         // destination for writing, so read-only (0444) leftovers from an earlier import are replaced.
         let io_err = |source| ImportError::Io {
             path: dst.clone(),
             source,
         };
-        let tmp =
+        let mut tmp =
             tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(dst_root)).map_err(io_err)?;
-        fs::copy(&path, tmp.path()).map_err(io_err)?;
+        let src_err = |source| ImportError::Io {
+            path: path.clone(),
+            source,
+        };
+        let Some(mut src) = open_regular_nofollow(&path).map_err(src_err)? else {
+            report.warnings.push(ImportWarning {
+                source: path,
+                line: None,
+                key: None,
+                message: "skipped inventory file: not a regular file when opened".to_string(),
+            });
+            continue;
+        };
+        std::io::copy(&mut src, tmp.as_file_mut()).map_err(io_err)?;
         tmp.persist(&dst).map_err(|e| io_err(e.error))?;
         report.inventory_files.push(rel.to_path_buf());
     }
 
     Ok(())
+}
+
+/// Open `path` read-only without following a symlink or blocking on a FIFO. `Ok(None)` means the
+/// path is a symlink (ELOOP) or not a regular file when opened; every other error is returned.
+fn open_regular_nofollow(path: &Path) -> std::io::Result<Option<fs::File>> {
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => Ok(f.metadata()?.is_file().then_some(f)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Wrap parsed binding parameters into a CrustComP Binding layer table.
@@ -2307,5 +2347,50 @@ foo = bar
         );
         assert_eq!(col_b_warnings.len(), 1);
         assert!(col_b_warnings[0].message.contains("foo._value"));
+    }
+
+    #[test]
+    fn open_regular_nofollow_skips_symlink_and_fifo_and_opens_files() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("f");
+        fs::write(&file, b"x").expect("write");
+        assert!(open_regular_nofollow(&file).expect("file").is_some());
+
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+        assert!(
+            open_regular_nofollow(&link)
+                .expect("symlink is not an error")
+                .is_none()
+        );
+
+        let fifo = dir.path().join("p");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("cstring");
+        // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert!(
+            open_regular_nofollow(&fifo)
+                .expect("fifo is not an error")
+                .is_none()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn open_regular_nofollow_returns_permission_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid()` has no failure mode.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root ignores file permissions");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("f");
+        fs::write(&file, b"x").expect("write");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let err = open_regular_nofollow(&file).expect_err("EACCES must be returned");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
     }
 }

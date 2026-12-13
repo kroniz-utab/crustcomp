@@ -284,3 +284,35 @@ fn import_survives_non_utf8_station_index_with_warning() {
 fn cli_override_rejects_blank_key_segment() {
     assert!(CliOverride::parse("a. =1").is_err());
 }
+
+/// A FIFO in the source inventory must be skipped, never opened blocking.
+#[test]
+fn inventory_fifo_is_skipped_without_blocking() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let sc = TempDir::new().unwrap();
+    let cr = TempDir::new().unwrap();
+    write(&sc.path().join("etc/inventory/ok.xml"), "<seiscomp/>");
+    let fifo = sc.path().join("etc/inventory/pipe.xml");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+    let root = CrustRoot::from_path(cr.path()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sc_path = sc.path().to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(import_seiscomp(&sc_path, &root));
+    });
+    let report = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("import blocked on FIFO")
+        .unwrap();
+    assert!(cr.path().join("etc/inventory/ok.xml").exists());
+    assert!(!cr.path().join("etc/inventory/pipe.xml").exists());
+    assert!(
+        report.warnings.iter().any(|w| w.source == fifo),
+        "{:?}",
+        report.warnings
+    );
+}

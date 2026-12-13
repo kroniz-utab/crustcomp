@@ -6,7 +6,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum MarketplaceError {
     /// An identifier (Marketplace, Plugin, Bundle, or path segment) failed validation.
-    #[error("invalid {kind} identifier '{value}'")]
+    #[error("invalid {kind} identifier '{}'", crate::manifest::escape_control(.value))]
     InvalidIdentifier {
         /// Identifier category.
         kind: &'static str,
@@ -51,6 +51,15 @@ pub enum MarketplaceError {
     /// Plugin is not installed (for `upgrade` or `remove`).
     #[error("plugin '{0}' is not installed")]
     PluginNotInstalled(String),
+
+    /// Other installed Plugins declare a dependency on the Plugin being removed.
+    #[error("cannot remove plugin '{plugin}': required by installed plugin(s) {}", .dependents.join(", "))]
+    PluginHasDependents {
+        /// Plugin that was asked to be removed.
+        plugin: String,
+        /// Installed Plugins that depend on it.
+        dependents: Vec<String>,
+    },
 
     /// Cyclic dependency detected within a Bundle install plan.
     #[error("dependency cycle detected in install plan: {}", .0.join(" -> "))]
@@ -174,7 +183,11 @@ pub enum MarketplaceError {
     },
 
     /// Catalog metadata did not match `plugin.toml` extracted from the archive.
-    #[error("catalog/manifest mismatch for '{field}': catalog='{catalog}', archive='{archive}'")]
+    #[error(
+        "catalog/manifest mismatch for '{field}': catalog='{}', archive='{}'",
+        crate::manifest::escape_control(.catalog),
+        crate::manifest::escape_control(.archive)
+    )]
     ManifestMismatch {
         /// Mismatched field name.
         field: &'static str,

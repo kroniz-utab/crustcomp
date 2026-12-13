@@ -8,7 +8,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::error::MarketplaceError;
-use crate::manifest::{PluginManifest, validate_identifier, validate_relative_path};
+use crate::manifest::{
+    PluginManifest, validate_identifier, validate_plugin_name, validate_relative_path,
+};
 
 /// Maximum total extracted file bytes permitted from a single `.tar.zst` Plugin archive (256 MiB).
 pub const MAX_ARCHIVE_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
@@ -95,7 +97,7 @@ pub fn verify_ed25519_hex(
 pub fn build_plugin_archive_bytes(
     input: &PluginArchiveInput<'_>,
 ) -> Result<Vec<u8>, MarketplaceError> {
-    validate_identifier("plugin", &input.manifest.name)?;
+    validate_plugin_name(&input.manifest.name)?;
     let entrypoint = validate_relative_path("entrypoint", &input.manifest.entrypoint)?;
 
     let mut tar_buf = Vec::new();
@@ -365,7 +367,8 @@ pub fn extract_plugin_archive_with_limits(
         })?;
     let manifest = PluginManifest::from_toml_str(&manifest_path, &manifest_raw)?;
 
-    validate_identifier("plugin", &manifest.name)?;
+    validate_plugin_name(&manifest.name)?;
+    validate_identifier("version", &manifest.version)?;
     let entrypoint_rel = validate_relative_path("entrypoint", &manifest.entrypoint)?;
     let entrypoint_path = dest_dir.join(&entrypoint_rel);
     if !entrypoint_path.is_file() {
@@ -474,6 +477,30 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn pack_refuses_the_reserved_name_crustcompd() {
+        let manifest = PluginManifest {
+            name: "crustcompd".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            entrypoint: "crustcompd".to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+        let err = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest: &manifest,
+            defaults_toml: None,
+            binary_bytes: b"x",
+        })
+        .expect_err("reserved name must be refused");
+        assert!(err.to_string().contains("reserved"), "{err}");
+    }
+
+    #[test]
     fn extract_unwraps_single_top_dir_even_when_entrypoint_shares_dir_name() {
         let manifest = PluginManifest {
             name: "seedcrust".to_string(),
@@ -516,6 +543,47 @@ mod tests {
         assert_eq!(extracted.name, "seedcrust");
         assert!(dest.path().join("plugin.toml").is_file());
         assert!(dest.path().join("seedcrust").is_file());
+    }
+
+    #[test]
+    fn extract_rejects_control_characters_in_manifest_version() {
+        let manifest = PluginManifest {
+            name: "seedcrust".to_string(),
+            version: "1.0\u{1b}[2J".to_string(),
+            description: None,
+            entrypoint: "seedcrust".to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let toml_bytes = manifest.to_toml_string().expect("toml").into_bytes();
+            append_tar_file(&mut builder, Path::new("plugin.toml"), &toml_bytes, 0o644)
+                .expect("append manifest");
+            append_tar_file(&mut builder, Path::new("seedcrust"), b"x", 0o755)
+                .expect("append binary");
+            builder.finish().expect("finish tar");
+        }
+        let zst_bytes = zstd::stream::encode_all(Cursor::new(tar_buf), 3).expect("zstd encode");
+        let dest = TempDir::new().expect("tempdir");
+        let err = extract_plugin_archive(&zst_bytes, dest.path()).expect_err("hostile version");
+        assert!(
+            matches!(
+                err,
+                MarketplaceError::InvalidIdentifier {
+                    kind: "version",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains('\u{1b}'), "{err}");
     }
 
     #[test]

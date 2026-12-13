@@ -683,3 +683,35 @@ fn import_seiscomp_reimport_keeps_operator_edits_unless_forced() {
             .contains("filter")
     );
 }
+
+#[test]
+fn reimport_keeps_edited_inventory_unless_forced() {
+    let temp = TempDir::new().expect("tempdir");
+    let sc = temp.path().join("seiscomp");
+    let crust_root = temp.path().join("crust");
+    write_file(&sc.join("etc/inventory/net.xml"), b"ORIGINAL");
+    let run = |extra: &[&str]| {
+        let out = Command::new(crustcomp_bin())
+            .args(["import", "seiscomp", sc.to_str().expect("utf8")])
+            .args(extra)
+            .args(["--root", crust_root.to_str().expect("utf8")])
+            .output()
+            .expect("run import seiscomp");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&[]);
+    let inv = crust_root.join("etc/inventory/net.xml");
+    fs::write(&inv, "EDITED").expect("edit inventory");
+
+    let stdout = run(&[]);
+    assert!(stdout.contains("not overwritten"), "{stdout}");
+    assert_eq!(fs::read_to_string(&inv).expect("read"), "EDITED");
+
+    run(&["--force"]);
+    assert_eq!(fs::read_to_string(&inv).expect("read"), "ORIGINAL");
+}
