@@ -567,10 +567,7 @@ mod tests {
         let args = build_curl_args(url, MAX_HTTP_DOWNLOAD_BYTES);
         assert!(args.contains(&"--globoff".to_string()));
         assert!(args.windows(2).any(|w| w == ["--proto", "=http,https"]));
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--proto-redir", "=https"])
-        );
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
         let limit = MAX_HTTP_DOWNLOAD_BYTES.to_string();
         assert!(args.windows(2).any(|w| w == ["--max-filesize", &limit]));
         assert!(args.windows(2).any(|w| w == ["--", url]));
