@@ -10,16 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crust_config::{CrustRoot, StationId, write_file_atomic};
-use crust_ipc::{
+use crustcomp_sdk::config::{CrustRoot, StationId, write_file_atomic};
+use crustcomp_sdk::ipc::{
     FLAG_ERROR, FLAG_JSON, Frame, FrameConn, Handshake, IpcError, TOPIC_CONTROL_REQ,
     TOPIC_CONTROL_RESP, connect_uds,
 };
-use crust_marketplace::{
+use crustcomp_sdk::marketplace::{
     InstalledPluginRecord, InstalledRegistry, load_installed_registry, validate_identifier,
     validate_plugin_name,
 };
-use crust_plugin_sdk::{
+use crustcomp_sdk::plugin::{
     ControlRequest, ControlResponse, PluginSdkError, send_control_request,
     send_control_request_with_timeout,
 };
@@ -1435,7 +1435,7 @@ impl Supervisor {
         if self.listener.is_some() {
             return Ok(());
         }
-        let listener = crust_ipc::bind_uds_listener(&self.sock_path)
+        let listener = crustcomp_sdk::ipc::bind_uds_listener(&self.sock_path)
             .map_err(|e| format!("failed to bind {}: {e}", self.sock_path.display()))?;
         self.listener = Some(listener);
         Ok(())
@@ -1799,7 +1799,7 @@ impl Supervisor {
     }
 
     fn handle_client(&mut self, stream: std::os::unix::net::UnixStream) {
-        if crust_ipc::verify_uds_peer_cred(&stream).is_err() {
+        if crustcomp_sdk::ipc::verify_uds_peer_cred(&stream).is_err() {
             return;
         }
         let mut conn = FrameConn::new(DeadlineStream {
@@ -2036,7 +2036,7 @@ fn stop_managed_plugin(root: &CrustRoot, managed: &mut ManagedPlugin, grace_time
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crust_ipc::accept_uds;
+    use crustcomp_sdk::ipc::accept_uds;
 
     fn fake_record(name: &str, deps: &[&str]) -> InstalledPluginRecord {
         InstalledPluginRecord {
@@ -2230,7 +2230,7 @@ mod tests {
     fn resolve_stop_grace_timeout_precedence_and_validation() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
 
         // 1. Default when no config overrides exist
         assert_eq!(
@@ -2322,7 +2322,7 @@ mod tests {
     fn stop_managed_plugin_honors_grace_timeout_before_sigkill() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
 
         let spawn_trapping_child = |sentinel: &Path| {
             Command::new("sh")
@@ -2376,7 +2376,7 @@ mod tests {
     fn unresponsive_plugin_is_restarted_without_stalling_the_supervisor_loop() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
 
         // Three plugins whose processes are alive but whose control loops are stuck:
@@ -2457,7 +2457,7 @@ mod tests {
     fn plugin_without_control_socket_is_never_restarted_for_health() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
 
         let mut plug = ManagedPlugin::new(fake_record("socketless", &[]));
@@ -2582,7 +2582,7 @@ mod tests {
     fn sigterm_ignoring_plugin_is_sigkilled_after_grace_without_blocking_ticks() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
         set_grace_secs(&root, "stubborn", 3);
 
@@ -2640,7 +2640,7 @@ mod tests {
     fn plugin_that_recovers_before_the_threshold_is_not_restarted() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
 
         let listener = bind_stuck(&root, "flaky");
@@ -2672,7 +2672,7 @@ mod tests {
     fn plugin_that_removes_its_socket_after_answering_is_restarted() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
 
         let sock = root.var_run_dir().join("vanisher.sock");
@@ -2705,7 +2705,7 @@ mod tests {
     fn plugin_answering_unhealthy_is_marked_but_never_restarted() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
 
         // One reports `ok:false` in a normal response, the other an `error` response.
@@ -2741,7 +2741,7 @@ mod tests {
     fn refresh_status_does_not_probe_a_plugin_being_terminated() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
         set_grace_secs(&root, "dying", 30);
 
@@ -2768,7 +2768,7 @@ mod tests {
     fn repeated_hang_restarts_count_once_and_reset_backoff_after_long_uptime() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
 
         let _stuck = bind_stuck(&root, "hangs-again");
@@ -2799,7 +2799,7 @@ mod tests {
     fn explicit_stop_of_a_plugin_mid_termination_does_not_double_kill() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
         set_grace_secs(&root, "stubborn", 1);
 
@@ -2878,7 +2878,7 @@ mod tests {
     fn stop_selected_returns_immediately_and_tick_sigkills_after_grace() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
         set_grace_secs(&root, "stubborn", 1);
         let pid = push_stubborn(&mut sup, &tmp.path().join("armed"));
@@ -2903,7 +2903,7 @@ mod tests {
     fn start_while_stopping_does_not_spawn_a_second_copy() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
         set_grace_secs(&root, "stubborn", 1);
         let pid = push_stubborn(&mut sup, &tmp.path().join("armed"));
@@ -2921,7 +2921,7 @@ mod tests {
     fn start_reports_a_stopping_plugin_but_still_starts_the_rest() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
         set_grace_secs(&root, "stubborn", 1);
         push_stubborn(&mut sup, &tmp.path().join("armed"));
@@ -2954,7 +2954,7 @@ mod tests {
     fn sigkill_is_sent_once_and_never_waited_on() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
         let pid = push_stubborn(&mut sup, &tmp.path().join("armed"));
 
@@ -2979,7 +2979,7 @@ mod tests {
     fn reload_tries_every_plugin_and_names_only_failures() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let _a = FakeControl::serve(bind_stuck(&root, "a"), false, "error");
         let _b = FakeControl::serve(bind_stuck(&root, "b"), true, "healthy");
         let _c = FakeControl::serve(bind_stuck(&root, "c"), false, "error");
@@ -2994,7 +2994,7 @@ mod tests {
     fn restarted_hung_plugin_gets_a_fresh_run_without_the_stale_socket() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let mut sup = Supervisor::new(root.clone()).expect("supervisor");
 
         // A real entrypoint that never binds a control socket.
@@ -3084,7 +3084,7 @@ mod tests {
     fn run_start_does_not_fall_through_on_live_daemon_error_or_timeout() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
-        crust_config::init_root(&root).expect("init_root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
         let sock_path = daemon_sock_path(&root);
 
         // 1. Live daemon returns ok=false: must return daemon error without falling through to topo_sort_plugins.

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crust_marketplace::{PluginArchiveInput, PluginManifest, build_plugin_archive_bytes};
+use crustcomp_sdk::marketplace::{PluginArchiveInput, PluginManifest, build_plugin_archive_bytes};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -27,7 +27,7 @@ fn ref_plugin_bin() -> &'static PathBuf {
             .args([
                 "build",
                 "--package",
-                "crust-plugin-sdk",
+                "crustcomp",
                 "--example",
                 "ref_plugin",
                 "--target-dir",

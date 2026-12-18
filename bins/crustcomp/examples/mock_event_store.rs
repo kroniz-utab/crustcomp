@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use crust_plugin_sdk::{
+use crustcomp_sdk::plugin::{
     ArrivalRecord, EventErrorCode, EventIpcError, EventQuery, EventQueryPage, EventRecord,
     EventStoreHandler, EventSubscriptionFilter, MagnitudeRecord, OriginRecord, PluginContext,
     PluginHooks, PluginRuntime, ResponseInventoryReader, expand_event_types, log_structured,

@@ -7,16 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use crust_config::{
+use crustcomp_sdk::config::{
     CrustRoot, ResolveRequest, StationId, resolve_config, resolve_station_tags_batch,
 };
-use crust_inventory::{
+use crustcomp_sdk::inventory::{
     ChannelResponse, DirectInventory, DirectResponseInventory, INVENTORY_SCHEMA_VERSION,
     InventoryConfig, InventoryError, InventoryReader, MmapInventory, MmapResponseInventory,
     RESPONSE_CACHE_FILE_NAME, RESPONSE_INVENTORY_SCHEMA_VERSION, ResponseFilter,
     ResponseInventoryReader, RestrictedStatus, sync_inventory, sync_response_inventory,
 };
-use crust_plugin_sdk::{PluginContext, PluginSdkError, ScopeFilter, ScopeRule, ScopedStation};
+use crustcomp_sdk::plugin::{PluginContext, PluginSdkError, ScopeFilter, ScopeRule, ScopedStation};
 use e2e_common::{
     GLOBAL_SQLITE_SOURCE_TOML, GLOBAL_SYNC_RESPONSES_TRUE_TOML, fix_sc3ml_01, fix_seed_01,
     fix_seed_dangling_dict, fix_seed_malformed_stage, fix_stxml_01, fix_stxml_01_minimal,

@@ -12,5 +12,5 @@ It builds this checkout's `crustcomp`, exports `CRUSTCOMP_BIN` to it, and runs `
 - Exit `1`: seedcrust tests failed. Exit `2`: setup error (seedcrust not found, unresolved `COMPAT_BASE`, build failed).
 - Paste the final line of the output in the PR description.
 - Not `--locked`: seedcrust's `Cargo.lock` may update. If seedcrust is the sibling `../crustcomp` layout, that lock change lands in your seedcrust checkout; `git checkout -- Cargo.lock` there afterwards.
-- In a git worktree (checkout is not seedcrust's `../crustcomp`) the script runs on a temp copy of seedcrust beside a symlink to this checkout, so seedcrust is never modified. Otherwise cargo would silently build the other crustcomp.
+- The script always runs on a temp copy of seedcrust and rewrites its old `../crustcomp/crates/*` path dependencies to the published crates.io versions, so seedcrust is never modified.
 - Set `CARGO_TARGET_DIR` to keep builds out of `/tmp`; it is also used to locate the built binary.

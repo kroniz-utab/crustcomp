@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use crust_config::CrustRoot;
-use crust_marketplace::{
+use crustcomp_sdk::config::CrustRoot;
+use crustcomp_sdk::marketplace::{
     add_marketplace, escape_control, install_target, list_installed_plugins, list_marketplaces,
     remove_marketplace, remove_plugin, search_plugins, update_marketplaces, upgrade_target,
 };
@@ -79,7 +79,7 @@ pub enum PluginCommands {
         /// Target output directory (defaults to ./<name>)
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
-        /// Optional local path override to crates/crust-plugin-sdk
+        /// Optional local path override to a crustcomp-sdk checkout
         #[arg(long, value_name = "PATH")]
         sdk_path: Option<PathBuf>,
     },

@@ -9,14 +9,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crust_config::CrustRoot;
-use crust_ipc::{
+use crustcomp_sdk::config::CrustRoot;
+use crustcomp_sdk::ipc::{
     FLAG_ERROR, FLAG_JSON, FLAG_NONE, Frame, FrameConn, Handshake, IPC_MAGIC, IpcError,
     MAX_FRAME_PAYLOAD_LEN, TOPIC_EVENT, accept_tls, accept_uds, bind_uds_listener, connect_tls,
     connect_uds, tls_client_config_mtls, tls_server_config_mtls,
 };
-use crust_marketplace::{PluginManifest, load_installed_registry};
-use crust_plugin_sdk::{
+use crustcomp_sdk::marketplace::{PluginManifest, load_installed_registry};
+use crustcomp_sdk::plugin::{
     ArrivalRecord, CAPABILITY_EVENT_STORE, EventBusNotification, EventErrorCode, EventGeoFilter,
     EventIpcError, EventOrderBy, EventQuery, EventQueryPage, EventRecord, EventStoreHandler,
     EventStoreRequest, EventStoreResponse, EventSubscriptionFilter, MagnitudeRecord, OriginRecord,

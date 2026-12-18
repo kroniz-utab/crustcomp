@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use crust_config::CrustRoot;
-use crust_config::import::import_seiscomp_with_force;
+use crustcomp_sdk::config::CrustRoot;
+use crustcomp_sdk::config::import::import_seiscomp_with_force;
 
 #[derive(Debug, Subcommand)]
 pub enum ImportCommands {

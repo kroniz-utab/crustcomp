@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use crust_config::CrustRoot;
+use crustcomp_sdk::config::CrustRoot;
 
 /// `crustcomp systemd` subcommands.
 #[derive(Debug, Subcommand)]
@@ -31,7 +31,7 @@ pub fn run(root: &CrustRoot, command: SystemdCommands) -> Result<(), String> {
                     fs::create_dir_all(&dir)
                         .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
                     let unit_path = dir.join("crustcompd.service");
-                    crust_config::write_file_atomic(&unit_path, unit.as_bytes())
+                    crustcomp_sdk::config::write_file_atomic(&unit_path, unit.as_bytes())
                         .map_err(|e| e.to_string())?;
                     println!("Wrote systemd unit to {}", unit_path.display());
                 }

@@ -3,16 +3,16 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use crust_config::CrustRoot;
-use crust_inventory::{
+use crustcomp_sdk::config::CrustRoot;
+use crustcomp_sdk::inventory::{
     INVENTORY_SCHEMA_VERSION, RESPONSE_CACHE_FILE_NAME, RESPONSE_INVENTORY_SCHEMA_VERSION,
 };
-use crust_ipc::{
+use crustcomp_sdk::ipc::{
     IPC_MAGIC, IPC_PROTO_MAJOR, IPC_PROTO_MINOR, TOPIC_CONTROL_REQ, TOPIC_CONTROL_RESP,
     TOPIC_EVENT, TOPIC_HEARTBEAT, TOPIC_WAVEFORM,
 };
-use crust_marketplace::{CORE_API_VERSION, SUPPORTED_IPC_MAJOR, TARGET_ARCH, TARGET_OS};
-use crust_plugin_sdk::CAPABILITY_EVENT_STORE;
+use crustcomp_sdk::marketplace::{CORE_API_VERSION, SUPPORTED_IPC_MAJOR, TARGET_ARCH, TARGET_OS};
+use crustcomp_sdk::plugin::CAPABILITY_EVENT_STORE;
 use serde_json::json;
 
 /// Embedded AI agent skill guide for authoring CrustComP Plugins and Marketplaces.
@@ -92,7 +92,7 @@ pub fn export_agent_pack(
 
     let skill_path = skill_dir.join("SKILL.md");
     if force {
-        crust_config::write_file_atomic(&skill_path, EMBEDDED_SKILL_MD.as_bytes())
+        crustcomp_sdk::config::write_file_atomic(&skill_path, EMBEDDED_SKILL_MD.as_bytes())
             .map_err(|e| e.to_string())?;
         return Ok(ExportReport {
             skill_path,
@@ -166,7 +166,7 @@ pub fn plugin_contract_json() -> serde_json::Value {
             "capability": CAPABILITY_EVENT_STORE,
             "topic_name": "TOPIC_EVENT",
             "topic_id": TOPIC_EVENT,
-            "sdk_module": "crust_plugin_sdk::event",
+            "sdk_module": "crustcomp_sdk::plugin::event",
             "handler_trait": "EventStoreHandler",
             "runtime_hook": "PluginRuntime::with_event_handler",
             "discovery_fn": "discover_event_store_providers",
@@ -206,7 +206,7 @@ pub fn plugin_contract_json() -> serde_json::Value {
             "DirectResponseInventory",
             "ResponseInventoryReader",
             "CAPABILITY_EVENT_STORE",
-            "crust_plugin_sdk::event",
+            "crustcomp_sdk::plugin::event",
             "EventStoreProvider",
             "EventErrorCode",
             "EventRecord",

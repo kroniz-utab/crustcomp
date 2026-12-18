@@ -1,8 +1,8 @@
 use std::io::ErrorKind;
 
 use clap::{Subcommand, ValueEnum};
-use crust_config::{CrustRoot, StationId};
-use crust_inventory::{
+use crustcomp_sdk::config::{CrustRoot, StationId};
+use crustcomp_sdk::inventory::{
     DirectInventory, DirectResponseInventory, InventoryConfig, InventoryError, InventoryReader,
     MmapInventory, MmapResponseInventory, RESPONSE_CACHE_FILE_NAME, ReadMode,
     ResponseInventoryReader, ResponseStation, RestrictedStatus, StationView,

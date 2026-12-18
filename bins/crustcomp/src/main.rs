@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use crust_config::{CliOverride, CrustRoot, ResolveRequest, StationId, init_root, resolve_config};
+use crustcomp_sdk::config::{
+    CliOverride, CrustRoot, ResolveRequest, StationId, init_root, resolve_config,
+};
 
 const DISPLAY_VERSION: &str = match option_env!("CRUSTCOMP_BUILD_VERSION") {
     Some(v) if !v.is_empty() => v,

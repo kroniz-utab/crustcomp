@@ -142,7 +142,7 @@ fn handle_request(id: Value, method: &str, params: Option<Value>) -> Value {
                                 },
                                 "sdk_path": {
                                     "type": "string",
-                                    "description": "Optional local path override to crust-plugin-sdk"
+                                    "description": "Optional local path override to a crustcomp-sdk checkout"
                                 }
                             },
                             "required": ["name"],

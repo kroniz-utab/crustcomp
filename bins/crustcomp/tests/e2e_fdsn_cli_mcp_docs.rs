@@ -4,11 +4,11 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use crust_config::CrustRoot;
-use crust_inventory::{INVENTORY_SCHEMA_VERSION, InventoryConfig, ReadMode};
-use crust_ipc::IPC_PROTO_MAJOR;
-use crust_marketplace::{CORE_API_VERSION, load_installed_registry};
-use crust_plugin_sdk::CAPABILITY_EVENT_STORE;
+use crustcomp_sdk::config::CrustRoot;
+use crustcomp_sdk::inventory::{INVENTORY_SCHEMA_VERSION, InventoryConfig, ReadMode};
+use crustcomp_sdk::ipc::IPC_PROTO_MAJOR;
+use crustcomp_sdk::marketplace::{CORE_API_VERSION, load_installed_registry};
+use crustcomp_sdk::plugin::CAPABILITY_EVENT_STORE;
 use e2e_common::{
     build_plugin_tarball, crustcomp_bin, mock_event_store_bin, resolve_seedcrust_fdsnws, run_cli,
     short_temp_root, workspace_root,
@@ -166,7 +166,9 @@ fn t1_f11_05_research_and_migration_docs_reference_fdsn_contracts() {
         migration.contains("--with-responses") || migration.contains("inventory-responses.rkyv")
     );
     assert!(g4.contains("--with-responses") || g4.contains("inventory-responses.rkyv"));
-    assert!(map.contains("inventory-responses.rkyv") && map.contains("crust_plugin_sdk::event"));
+    assert!(
+        map.contains("inventory-responses.rkyv") && map.contains("crustcomp_sdk::plugin::event")
+    );
 }
 
 #[test]
@@ -373,7 +375,6 @@ fn t3_07_mcp_contract_matches_event_store_install_gate() {
 fn t3_13_plugin_new_scaffold_with_event_store_and_open_response_inventory_compiles_offline() {
     let tmp = TempDir::new().expect("tempdir");
     let plug_dir = tmp.path().join("fdsn-plug");
-    let sdk = workspace_root().join("crates/crust-plugin-sdk");
     let scaffold = run_cli(
         None,
         &[
@@ -382,8 +383,6 @@ fn t3_13_plugin_new_scaffold_with_event_store_and_open_response_inventory_compil
             "fdsn-plug",
             "--out",
             plug_dir.to_str().expect("utf8"),
-            "--sdk-path",
-            sdk.to_str().expect("utf8"),
         ],
     );
     assert!(
@@ -396,9 +395,9 @@ fn t3_13_plugin_new_scaffold_with_event_store_and_open_response_inventory_compil
     main_rs.push_str(
         r#"
 #[allow(dead_code)]
-fn _fdsn_contract_smoke(ctx: &crust_plugin_sdk::PluginContext) -> &'static str {
+fn _fdsn_contract_smoke(ctx: &crustcomp_sdk::plugin::PluginContext) -> &'static str {
     let _ = ctx.open_response_inventory();
-    crust_plugin_sdk::CAPABILITY_EVENT_STORE
+    crustcomp_sdk::plugin::CAPABILITY_EVENT_STORE
 }
 "#,
     );

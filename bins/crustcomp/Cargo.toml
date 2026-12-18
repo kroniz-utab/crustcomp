@@ -6,11 +6,7 @@ license.workspace = true
 
 [dependencies]
 clap = { workspace = true }
-crust-config = { path = "../../crates/crust-config" }
-crust-inventory = { path = "../../crates/crust-inventory" }
-crust-ipc = { path = "../../crates/crust-ipc" }
-crust-marketplace = { path = "../../crates/crust-marketplace" }
-crust-plugin-sdk = { path = "../../crates/crust-plugin-sdk" }
+crustcomp-sdk = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -18,7 +14,5 @@ tempfile = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
-crust-marketplace = { path = "../../crates/crust-marketplace" }
-crust-plugin-sdk = { path = "../../crates/crust-plugin-sdk" }
 rcgen = "0.13"
 serde_json = { workspace = true }
