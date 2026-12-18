@@ -13,10 +13,10 @@ Generate a ready-to-build Plugin or Marketplace skeleton directly with `crustcom
 
 ```bash
 # Single-Plugin repository
-crustcomp plugin new my-plugin [--out <dir>] [--sdk-path <path-to-crust-plugin-sdk>]
+crustcomp plugin new my-plugin [--out <dir>] [--sdk-path <path-to-crustcomp-sdk>]
 
 # Multi-Plugin Marketplace repository (includes marketplace.toml, [bundles], workspace Cargo.toml)
-crustcomp plugin new my-plugin --marketplace [--out <dir>] [--sdk-path <path-to-crust-plugin-sdk>]
+crustcomp plugin new my-plugin --marketplace [--out <dir>] [--sdk-path <path-to-crustcomp-sdk>]
 
 # Package compiled Plugin into a .tar.zst archive
 crustcomp plugin pack <plugin_dir> [--bin <path-to-binary>] [--out <file.tar.zst>]
@@ -79,7 +79,7 @@ dependencies = []
 default = ["my-plugin"]
 ```
 
-## 3. `crust-plugin-sdk` Runtime Contract
+## 3. `crustcomp_sdk::plugin` Runtime Contract
 
 All production Rust code MUST forbid panics in non-test builds:
 
@@ -87,7 +87,9 @@ All production Rust code MUST forbid panics in non-test builds:
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 ```
 
-Key SDK primitives (`crust_plugin_sdk`):
+Generated plugins depend on the facade crate `crustcomp-sdk = "0.1.1"` from crates.io.
+
+Key SDK primitives (`crustcomp_sdk::plugin`):
 
 - **`PluginContext`**:
   - `PluginContext::load(plugin_name)` / `PluginContext::load_with_root(root, plugin_name)` resolves `$CRUSTCOMP_ROOT` (default `~/.crustcomp`), merges the 6-layer TOML config (`plugins/<name>/defaults.toml` -> `etc/global.toml` -> `etc/plugins/<name>.toml` -> `Binding Profile`s -> `Station Binding` -> CLI `--set`), and maps `var/cache/inventory.rkyv` read-only via `MmapInventory` if present.
@@ -116,13 +118,13 @@ Key SDK primitives (`crust_plugin_sdk`):
   - Replaceable via `runtime.with_scope_provider(...)` or `runtime.set_scope_provider(...)`.
 - **`log_structured(level, plugin, msg)`**:
   - Emits structured JSON lines to stdout, captured by `crustcompd` into `var/log/<plugin>.log`.
-- **Canonical Event/Catalog Contract (`crust_plugin_sdk::event`)**:
+- **Canonical Event/Catalog Contract (`crustcomp_sdk::plugin::event`)**:
   - Capability token: `CAPABILITY_EVENT_STORE = "event-store"`; discovery via `discover_event_store_providers(&root)`.
   - Data model: `EventRecord`, `OriginRecord`, `MagnitudeRecord`, `ArrivalRecord`.
   - Query & pub/sub envelopes over `TOPIC_EVENT = 4`: `EventQuery` (0-based `offset`, `EventGeoFilter`, `EventOrderBy`, `validate()`), `EventSubscriptionFilter`, `EventStoreRequest`, `EventStoreResponse`, `EventBusNotification`, `EventIpcError`.
   - Server/client helpers: `EventStoreHandler` trait, `handle_event_connection` / `serve_event_connection` / `dispatch_event_request`, `send_event_request`, `send_event_request_uds`, `send_event_response`, `send_event_error`, `send_event_notification`, `recv_event_notification`.
 
-## 4. IPC Protocol & Versioning (`crust-ipc`)
+## 4. IPC Protocol & Versioning (`crustcomp_sdk::ipc`)
 
 - Wire magic: `IPC_MAGIC = b"CRST"`.
 - Protocol version constants: `IPC_PROTO_MAJOR = 1`, `IPC_PROTO_MINOR = 0`.

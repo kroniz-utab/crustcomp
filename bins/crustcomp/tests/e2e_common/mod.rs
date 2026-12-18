@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crust_ipc::{
+use crustcomp_sdk::ipc::{
     FrameConn, Handshake, TOPIC_EVENT, accept_tls, accept_uds, bind_uds_listener,
     tls_server_config_mtls,
 };
-use crust_marketplace::{PluginArchiveInput, PluginManifest, build_plugin_archive_bytes};
-use crust_plugin_sdk::{
+use crustcomp_sdk::marketplace::{PluginArchiveInput, PluginManifest, build_plugin_archive_bytes};
+use crustcomp_sdk::plugin::{
     ArrivalRecord, CAPABILITY_EVENT_STORE, EventBusNotification, EventErrorCode, EventIpcError,
     EventQuery, EventQueryPage, EventRecord, EventStoreHandler, EventStoreRequest,
     EventStoreResponse, EventSubscriptionFilter, MagnitudeRecord, OriginRecord,
@@ -320,7 +320,7 @@ pub fn mock_event_store_bin() -> &'static PathBuf {
             .args([
                 "build",
                 "--package",
-                "crust-plugin-sdk",
+                "crustcomp",
                 "--example",
                 "mock_event_store",
                 "--target-dir",
@@ -2095,7 +2095,7 @@ fn serve_conn<S: Read + Write>(
         match conn.try_recv_frame() {
             Ok(Some(frame)) => {
                 if frame.topic_id != TOPIC_EVENT {
-                    let _ = crust_plugin_sdk::send_event_error(
+                    let _ = crustcomp_sdk::plugin::send_event_error(
                         &mut conn,
                         &EventIpcError::bad_request(format!(
                             "expected event topic {TOPIC_EVENT}, got {}",
@@ -2107,7 +2107,7 @@ fn serve_conn<S: Read + Write>(
                 let req: EventStoreRequest = match serde_json::from_slice(&frame.payload) {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = crust_plugin_sdk::send_event_error(
+                        let _ = crustcomp_sdk::plugin::send_event_error(
                             &mut conn,
                             &EventIpcError::bad_request(format!("invalid event JSON: {e}")),
                         );
@@ -2126,7 +2126,7 @@ fn serve_conn<S: Read + Write>(
                 }
             }
             Ok(None) => return,
-            Err(crust_ipc::IpcError::Io(ref err))
+            Err(crustcomp_sdk::ipc::IpcError::Io(ref err))
                 if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(_) => return,
         }

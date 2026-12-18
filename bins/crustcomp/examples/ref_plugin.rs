@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, log_structured};
+use crustcomp_sdk::plugin::{PluginContext, PluginHooks, PluginRuntime, log_structured};
 
 struct RefPluginHooks {
     shutdown_delay_ms: u64,

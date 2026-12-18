@@ -8,8 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crust_config::{CrustRoot, StationId};
-use crust_plugin_sdk::{
+use crustcomp_sdk::config::{CrustRoot, StationId};
+use crustcomp_sdk::plugin::{
     CAPABILITY_EVENT_STORE, EventOrderBy, EventQuery, EventStoreRequest, EventStoreResponse,
     discover_event_store_providers, send_event_request_uds,
 };
@@ -853,7 +853,7 @@ fn t3_10_event_query_contract_and_crust_fdsnws_event_semantic_parity() {
         &sock,
         "p",
         &EventStoreRequest::Query(EventQuery {
-            geo: Some(crust_plugin_sdk::EventGeoFilter::BBox {
+            geo: Some(crustcomp_sdk::plugin::EventGeoFilter::BBox {
                 min_lat: Some(-40.0),
                 max_lat: Some(40.0),
                 min_lon: Some(170.0),

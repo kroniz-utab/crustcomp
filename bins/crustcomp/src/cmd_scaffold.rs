@@ -3,8 +3,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crust_ipc::{IPC_PROTO_MAJOR, IPC_PROTO_MINOR};
-use crust_marketplace::{
+use crustcomp_sdk::ipc::{IPC_PROTO_MAJOR, IPC_PROTO_MINOR};
+use crustcomp_sdk::marketplace::{
     CORE_API_VERSION, CatalogPluginEntry, MarketplaceCatalog, MarketplaceMeta, PluginArchiveInput,
     PluginManifest, TARGET_ARCH, TARGET_OS, build_plugin_archive_bytes, sha256_hex,
     validate_identifier, validate_plugin_name, validate_relative_path,
@@ -19,7 +19,7 @@ pub struct ScaffoldOptions {
     pub marketplace: bool,
     /// Target output directory (defaults to `./<name>` when `None`).
     pub out_dir: Option<PathBuf>,
-    /// Optional local path override to `crates/crust-plugin-sdk`.
+    /// Optional local path override to a `crustcomp-sdk` checkout.
     pub sdk_path: Option<PathBuf>,
 }
 
@@ -140,7 +140,8 @@ pub fn pack_plugin(
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    crust_config::write_file_atomic(&archive_path, &archive_bytes).map_err(|e| e.to_string())?;
+    crustcomp_sdk::config::write_file_atomic(&archive_path, &archive_bytes)
+        .map_err(|e| e.to_string())?;
 
     Ok(PackReport {
         plugin_name: manifest.name,
@@ -222,12 +223,9 @@ fn render_sdk_dependency(sdk_path: Option<&Path>) -> Result<String, String> {
                 .to_string_lossy()
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"");
-            Ok(format!("crust-plugin-sdk = {{ path = \"{escaped}\" }}"))
+            Ok(format!("crustcomp-sdk = {{ path = \"{escaped}\" }}"))
         }
-        None => Ok(
-            "crust-plugin-sdk = { git = \"https://github.com/kroniz-utab/crustcomp.git\" }"
-                .to_string(),
-        ),
+        None => Ok("crustcomp-sdk = \"0.1.1\"".to_string()),
     }
 }
 
@@ -343,7 +341,7 @@ fn render_plugin_main_rs(name: &str) -> String {
 
 use std::process::ExitCode;
 
-use crust_plugin_sdk::{{PluginContext, PluginHooks, PluginRuntime, log_structured}};
+use crustcomp_sdk::plugin::{{PluginContext, PluginHooks, PluginRuntime, log_structured}};
 
 const DEFAULT_PLUGIN_NAME: &str = "{name}";
 
@@ -429,7 +427,7 @@ use std::process::{{Child, Command, Stdio}};
 use std::thread;
 use std::time::{{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
-use crust_plugin_sdk::{{ControlRequest, send_control_request}};
+use crustcomp_sdk::plugin::{{ControlRequest, send_control_request}};
 
 struct ChildGuard {{
     child: Option<Child>,

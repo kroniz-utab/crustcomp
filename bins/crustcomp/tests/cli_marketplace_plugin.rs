@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crust_marketplace::{
+use crustcomp_sdk::marketplace::{
     CatalogPluginEntry, MarketplaceCatalog, MarketplaceMeta, PluginArchiveInput, PluginManifest,
     build_plugin_archive_bytes, sha256_hex, sign_ed25519_hex,
 };
