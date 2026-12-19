@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use crust_config::CrustRoot;
-use crust_marketplace::{
-    add_marketplace, install_target, list_installed_plugins, list_marketplaces, remove_marketplace,
-    remove_plugin, search_plugins, update_marketplaces, upgrade_target,
+use crustcomp_sdk::config::CrustRoot;
+use crustcomp_sdk::marketplace::{
+    add_marketplace, escape_control, install_target, list_installed_plugins, list_marketplaces,
+    remove_marketplace, remove_plugin, search_plugins, update_marketplaces, upgrade_target,
 };
 
 use crate::cmd_scaffold::{ScaffoldOptions, pack_plugin, scaffold_project};
@@ -48,7 +48,8 @@ pub enum PluginCommands {
         /// Install every Plugin in the named Bundle from the target Marketplace
         #[arg(long)]
         bundle: bool,
-        /// Override compatibility and integrity gates (for development testing only)
+        /// Skip SHA-256, signature, manifest, and compatibility checks (also overwrites existing installs).
+        /// Never use with archives or Marketplaces from an untrusted or possibly compromised source.
         #[arg(long)]
         force: bool,
     },
@@ -56,7 +57,8 @@ pub enum PluginCommands {
     Upgrade {
         /// Target specifier (<name>@<marketplace> or <path.tar.zst>)
         target: String,
-        /// Override compatibility and integrity gates (for development testing only)
+        /// Skip SHA-256, signature, manifest, and compatibility checks.
+        /// Never use with archives or Marketplaces from an untrusted or possibly compromised source.
         #[arg(long)]
         force: bool,
     },
@@ -77,7 +79,7 @@ pub enum PluginCommands {
         /// Target output directory (defaults to ./<name>)
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
-        /// Optional local path override to crates/crust-plugin-sdk
+        /// Optional local path override to a crustcomp-sdk checkout
         #[arg(long, value_name = "PATH")]
         sdk_path: Option<PathBuf>,
     },
@@ -187,16 +189,14 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                 println!("No matching plugins found.");
             } else {
                 for hit in hits {
-                    let desc = hit.entry.description.as_deref().unwrap_or("");
+                    let desc = escape_control(hit.entry.description.as_deref().unwrap_or(""));
+                    let version = escape_control(&hit.entry.version);
                     if desc.is_empty() {
-                        println!(
-                            "{}@{} {}",
-                            hit.entry.name, hit.marketplace, hit.entry.version
-                        );
+                        println!("{}@{} {}", hit.entry.name, hit.marketplace, version);
                     } else {
                         println!(
                             "{}@{} {} - {}",
-                            hit.entry.name, hit.marketplace, hit.entry.version, desc
+                            hit.entry.name, hit.marketplace, version, desc
                         );
                     }
                 }
@@ -230,6 +230,7 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
         }
         PluginCommands::Remove { name } => {
             remove_plugin(root, &name).map_err(|e| e.to_string())?;
+            crate::cmd_supervisor::remove_from_enabled(root, &name)?;
             println!("Removed plugin '{name}'");
         }
         PluginCommands::List => {

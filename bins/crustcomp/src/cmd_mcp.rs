@@ -109,7 +109,7 @@ fn handle_request(id: Value, method: &str, params: Option<Value>) -> Value {
                 "tools": [
                     {
                         "name": "get_plugin_contract",
-                        "description": "Return the CrustComP Plugin authoring contract, manifest schemas (plugin.toml, marketplace.toml), IPC version constants, and verification steps.",
+                        "description": "Return the CrustComP Plugin authoring contract, manifest schemas (plugin.toml, marketplace.toml), IPC version/topic constants (including TOPIC_EVENT and \"event-store\"), opt-in response inventory accessors, and verification steps.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -142,7 +142,7 @@ fn handle_request(id: Value, method: &str, params: Option<Value>) -> Value {
                                 },
                                 "sdk_path": {
                                     "type": "string",
-                                    "description": "Optional local path override to crust-plugin-sdk"
+                                    "description": "Optional local path override to a crustcomp-sdk checkout"
                                 }
                             },
                             "required": ["name"],

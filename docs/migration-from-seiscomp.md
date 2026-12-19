@@ -10,9 +10,9 @@ CrustComP includes a non-destructive importer (`crustcomp import seiscomp`) that
 | `etc/global.cfg` + `etc/<module>.cfg` + `seiscomp update-config` | `etc/global.toml` + `etc/plugins/<name>.toml` | Parsed directly at startup and live `reload`; no translation step |
 | `etc/key/<module>/profile_<name>` | `etc/bindings/profiles/<module>_<name>.toml` | Reusable **Binding Profiles**; `global` stays top-level, others scope under `[plugins.<module>]` |
 | `etc/key/station_<NET>_<STA>` + `etc/key/<module>/station_<NET>_<STA>` | `etc/bindings/stations/<NET>_<STA>.toml` | **Station Bindings** referencing ordered `profiles = [...]` (`global` profiles ordered first) |
-| `etc/inventory/` + `scxmldump` / SQL DB | `etc/inventory/` + `var/cache/inventory.rkyv` | Native StationXML, SC3ML, and Dataless SEED compiled into a shared zero-copy `mmap` cache |
+| `etc/inventory/` + `scxmldump` / SQL DB | `etc/inventory/` + `var/cache/inventory.rkyv` (+ opt-in `inventory-responses.rkyv`) | Native StationXML, SC3ML, and Dataless SEED compiled into shared zero-copy `mmap` caches (`--with-responses` for full responses) |
 | C++ `.so` dynamic plugins (`plugins = ...`) | Out-of-process static Rust **Plugins** (`$CRUSTCOMP_ROOT/plugins/<name>/`) | Installed from **Marketplaces** or `.tar.zst` archives; C++ `.so` libs are not ABI-compatible |
-| Loopback TCP / `scmp://` | UDS (`var/run/<plugin>.sock`), `shm://` (`CrustRoot::shm_dir()`), or TLS | Transport-transparent dual-plane IPC |
+| Loopback TCP / `scmp://` | UDS (`var/run/<plugin>.sock`), `shm://` (`CrustRoot::shm_dir()`), or TLS (`TOPIC_EVENT = 4`, `"event-store"`) | Transport-transparent dual-plane IPC |
 
 ## Step-by-Step Migration
 
@@ -32,16 +32,17 @@ Point `crustcomp import seiscomp` at your existing `$SEISCOMP_ROOT` directory:
 crustcomp import seiscomp /opt/seiscomp
 ```
 
-What the importer reads and writes (never mutating `/opt/seiscomp`):
+What the importer reads and writes (never mutating `/opt/seiscomp`). Re-running it never overwrites existing plugin overrides, binding profiles or station bindings (each is reported as a warning); pass `--force` to overwrite them:
 
 - **Global config:** Parses `etc/global.cfg` and deep-merges it into `$CRUSTCOMP_ROOT/etc/global.toml` (preserving existing keys not overwritten by `global.cfg`).
-- **Module configs:** Parses every non-symlink `etc/<module>.cfg` into `$CRUSTCOMP_ROOT/etc/plugins/<module>.toml`.
+- **SeisComP module configs:** Parses every non-symlink `etc/<module>.cfg` into `$CRUSTCOMP_ROOT/etc/plugins/<module>.toml`.
   - Handles SeisComP `{ ... }` namespace blocks, `#` comments, `\` line continuations, `include` directives (contained strictly inside `$SEISCOMP_ROOT`), `del <key>` removals, and comma-separated lists.
   - Preserves leading-zero strings such as location codes `"00"` and `"01"` as strings rather than integers.
 - **Binding Profiles & Station Bindings (`etc/key/`):**
   - Converts `etc/key/<module>/profile_<name>` into `etc/bindings/profiles/<module>_<name>.toml`.
   - Converts `etc/key/station_<NET>_<STA>` index files and per-module `etc/key/<module>/station_<NET>_<STA>` overrides into `etc/bindings/stations/<NET>_<STA>.toml`.
   - `global` binding entries stay at the top level of the profile/station TOML so all Plugins inherit them; module-specific entries are scoped under `[plugins.<module>]`.
+  - When a SeisComP prefix key has both a scalar/list value and nested dotted child keys (for example `sources = RPSR` together with `sources.RPSR.address = ...`, or `routes = ...` with `routes.<name>.*`), it is promoted into a TOML table with the prefix value preserved under `_value` alongside the nested child tables.
   - Skips symlinks in `etc/`, `etc/key/`, and `etc/inventory/`, emitting warnings instead of following external links.
 - **Inventory (`etc/inventory/`):**
   - Recursively copies files with extensions `.xml`, `.sc3ml`, `.scml`, `.stationxml`, `.dataless`, `.seed`, and `.dlsv` into `$CRUSTCOMP_ROOT/etc/inventory/` (skipping symlinks and non-inventory files).
@@ -57,11 +58,11 @@ What the importer reads and writes (never mutating `/opt/seiscomp`):
 
 ### 4. Compile Inventory and Verify Configuration Resolution
 
-Rebuild the shared `mmap` Inventory cache (`var/cache/inventory.rkyv`):
+Rebuild the shared `mmap` Inventory cache (`var/cache/inventory.rkyv`, or both Tier 1 and Tier 2 `var/cache/inventory-responses.rkyv` with `--with-responses`):
 
 ```bash
-crustcomp inventory sync
-crustcomp inventory list
+crustcomp inventory sync [--with-responses]
+crustcomp inventory list [--with-responses]
 ```
 
 Inspect the effective 6-layer TOML configuration for any Plugin and station before starting services:

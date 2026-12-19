@@ -1,0 +1,309 @@
+# Installing CrustComP from Zero
+
+This guide walks through installing the CrustComP core platform (`crustcomp` CLI and `crustcompd` **Supervisor**) on a fresh Linux `x86_64` host, initializing `$CRUSTCOMP_ROOT`, verifying the installation, and optionally configuring `systemd`.
+
+## 1. System Requirements
+
+CrustComP core supports **Linux `x86_64`** (`x86_64` / `amd64`, target triple `x86_64-unknown-linux-musl`). The installer exits with an error on other operating systems or CPU architectures.
+
+### Required for Prebuilt Binary Installation
+
+- `bash`
+- `curl`
+- `tar`
+- `sha256sum` (optional, used to verify release checksums when present)
+
+### Additional Requirements for Building from Source
+
+If no matching prebuilt release archive is available, or if you pass `--from-source` or `--source-dir`, the host also needs:
+
+- **A C linker (`cc`, `gcc`, or `clang`):**
+  - Debian / Ubuntu: `sudo apt-get update && sudo apt-get install -y curl tar build-essential`
+  - RHEL / Fedora / Rocky: `sudo dnf install -y curl tar gcc`
+- **Rust toolchain (`cargo` supporting Rust edition `2024`):** If `cargo` is not already installed, [install.sh](../../install.sh) installs a minimal `rustup` toolchain (`--profile minimal`) automatically unless `--no-rustup` is passed.
+- **`git` (optional):** Used by `install.sh` as a fallback if GitHub source archive downloads are unavailable (for example, private access via SSH).
+
+---
+
+## 2. Method 1: One-Line Installer (Recommended)
+
+Run the official installer script from the repository:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+```
+
+By default, `install.sh`:
+
+1. When `--branch stable` or `--version <tag>` is selected (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive (and verifies `.sha256` if `sha256sum` is available).
+2. For non-`stable` branches (`development`, `nightly`) without `--version`, or when no prebuilt release is found, skips `/releases/latest` lookup on non-`stable` branches, downloads source from the selected branch/tag, and compiles `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set appropriately for the channel or tag.
+3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`.
+4. Runs `crustcomp --root "$CRUSTCOMP_ROOT" init`.
+5. Appends `$BIN_DIR` to `~/.profile`, `~/.bashrc`, and `~/.zshrc` when `$BIN_DIR` is not already in `PATH`.
+6. Verifies the installation by running `crustcomp version` and `crustcomp help`.
+
+### Common Installer Invocations
+
+```bash
+# Install from the stable branch
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch stable
+
+# Install a specific release tag (falls back to building that tag from source if no binary asset exists)
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --version 0.1.0
+
+# Force building from source instead of checking prebuilt releases
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --from-source
+
+# Custom root directory and binary path
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- \
+  --root /var/lib/crustcomp \
+  --bin-dir /usr/local/bin
+```
+
+### Installer Flags and Environment Variables
+
+| CLI Flag | Environment Variable | Default | Behavior |
+| :--- | :--- | :--- | :--- |
+| `--branch <name>` | `CRUSTCOMP_BRANCH` | `development` | Git branch used when building from source (non-`stable` branches skip `/releases/latest` unless `--version` is passed) |
+| `--version <tag>` | `CRUSTCOMP_VERSION` | Latest release (on `stable`) | Specific release tag to download or build from source |
+| `--from-source` | _(none)_ | Off (`0`) | Skip release lookup and build `--release --locked` from source |
+| `--source-dir <path>` | `CRUSTCOMP_SRC_DIR` | _(unset)_ | Build and install from an existing local checkout (implies `--from-source`) |
+| `--root <path>` | `CRUSTCOMP_ROOT` | `~/.crustcomp` | Target `$CRUSTCOMP_ROOT` directory |
+| `--bin-dir <path>` | `CRUSTCOMP_BIN_DIR` | `~/.local/bin` (`root`: `/usr/local/bin`) | Target directory for the `crustcomp` command |
+| `--no-init` | _(none)_ | Off (`0`) | Skip running `crustcomp init` after installing the binary |
+| `--no-modify-path` | _(none)_ | Off (`0`) | Do not append `$BIN_DIR` to `~/.profile`, `~/.bashrc`, or `~/.zshrc` |
+| `--no-rustup` | _(none)_ | Off (`0`) | Fail instead of installing Rust via `rustup` when `cargo` is missing |
+| `-h`, `--help` | _(none)_ | _(none)_ | Print usage help and exit |
+
+You can also export `CRUSTCOMP_BUILD_VERSION` before running `install.sh` (or `cargo build`) to pin an explicit display version string such as `0.1.0a-nightly`.
+
+If GitHub API rate limits apply or you are pulling from a private mirror, `install.sh` also checks `CRUSTCOMP_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token` (in that order) and attaches an `Authorization: Bearer` header to GitHub requests.
+
+---
+
+## 3. Method 2: Installing from a Local Source Checkout
+
+If you have cloned the repository or want to build directly from source on the machine:
+
+```bash
+git clone https://github.com/kroniz-utab/crustcomp.git
+cd crustcomp
+./install.sh --source-dir .
+```
+
+You can combine `--source-dir .` with `--root` and `--bin-dir`, for example:
+
+```bash
+./install.sh --source-dir . --root /opt/crustcomp-data --bin-dir /usr/local/bin
+```
+
+### Manual Cargo Build (Without `install.sh`)
+
+If you prefer manual installation without running `install.sh`:
+
+```bash
+cargo build --release --locked --bin crustcomp
+install -Dm0755 target/release/crustcomp "$HOME/.local/bin/crustcomp"
+install -Dm0755 target/release/crustcomp "$HOME/.crustcomp/bin/crustcomp"
+crustcomp init
+```
+
+### Release Channels and Version Format
+
+CrustComP build version strings follow the convention defined in [docs/agents/versioning.md](../agents/versioning.md):
+
+- `development` branch builds: `<x.y.z>-dev` (or experiment-tagged `x.y.za-dev`, e.g. `0.1.0-dev` / `0.1.0a-dev`)
+- `nightly` branch builds: `<x.y.z>-nightly` (or experiment-tagged `x.y.za-nightly`, e.g. `0.1.0-nightly` / `0.1.0a-nightly`)
+- `stable` branch builds: `<x.y.z>` (for example `0.1.0`)
+
+At compile time, setting `CRUSTCOMP_BUILD_VERSION` overrides the version string reported by `crustcomp version` (when unset, `CARGO_PKG_VERSION` from [Cargo.toml](../../Cargo.toml) is used). When `install.sh` builds from source, it preserves any non-empty caller-supplied `CRUSTCOMP_BUILD_VERSION`, otherwise derives the version from `--version <tag>` (stripping a leading `v`), or maps `--branch development` to `<x.y.z>-dev`, `--branch nightly` to `<x.y.z>-nightly`, and leaves `CRUSTCOMP_BUILD_VERSION` unset for `stable`.
+
+---
+
+## 4. Initializing `$CRUSTCOMP_ROOT` and Shell Setup
+
+If your shell did not already have `~/.local/bin` on `PATH` during installation, reload your profile or export `PATH` in your current session:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+To initialize a new root directory manually (or when `--no-init` was passed):
+
+```bash
+# Initialize default ~/.crustcomp (or $CRUSTCOMP_ROOT if exported)
+crustcomp init
+
+# Or initialize an explicit directory
+crustcomp --root /srv/crustcomp init
+```
+
+`crustcomp init` is idempotent:
+
+- Creates missing subdirectories (`bin/`, `plugins/`, `etc/...`, `var/...`).
+- Enforces `0700` permissions on `var/run/`.
+- Writes the default `etc/global.toml` only if it does not already exist; existing `etc/global.toml` files are never overwritten.
+
+If you use a non-default root path in daily operations, export `CRUSTCOMP_ROOT` in your shell profile or `systemd` environment so every `crustcomp` command targets that directory automatically:
+
+```bash
+export CRUSTCOMP_ROOT="/srv/crustcomp"
+```
+
+---
+
+## 5. Verifying the Installation
+
+Run the following checks to confirm the binary and directory tree are ready:
+
+```bash
+crustcomp version
+crustcomp help
+crustcomp status
+```
+
+Expected behavior on a fresh host:
+
+- `crustcomp version` prints `crustcomp <version>`.
+- `crustcomp help` prints the available core subcommands.
+- `crustcomp status` prints `crustcompd: stopped`.
+
+Inspect the initialized root and starter global configuration:
+
+```bash
+ls -la "${CRUSTCOMP_ROOT:-$HOME/.crustcomp}"
+cat "${CRUSTCOMP_ROOT:-$HOME/.crustcomp}/etc/global.toml"
+```
+
+The newly created `etc/global.toml` contains:
+
+```toml
+[node]
+id = "default"
+
+[inventory]
+source = "files"
+read_mode = "rkyv"
+
+[logging]
+level = "info"
+```
+
+---
+
+## 6. Setting Up `systemd` for `crustcompd` (Optional)
+
+CrustComP generates a ready-to-use `systemd` unit file (`crustcompd.service`) pinned to the resolved `$CRUSTCOMP_ROOT` and the current `crustcomp` executable path.
+
+### Preview the Unit File
+
+```bash
+crustcomp systemd generate
+```
+
+Generated output looks like this:
+
+```ini
+[Unit]
+Description=CrustComP Supervisor Daemon (crustcompd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+Environment="CRUSTCOMP_ROOT=/home/user/.crustcomp"
+ExecStart=/home/user/.local/bin/crustcomp start --foreground
+ExecReload=/home/user/.local/bin/crustcomp reload
+ExecStop=/home/user/.local/bin/crustcomp stop
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### Install as a System Service
+
+```bash
+sudo crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
+sudo systemctl daemon-reload
+sudo systemctl enable --now crustcompd.service
+sudo systemctl status crustcompd.service
+```
+
+### Install as a User Service
+
+Pass `--user` to target `WantedBy=default.target` instead of `multi-user.target`:
+
+```bash
+crustcomp systemd generate --user --out "$HOME/.config/systemd/user"
+systemctl --user daemon-reload
+systemctl --user enable --now crustcompd.service
+systemctl --user status crustcompd.service
+```
+
+---
+
+## 7. Upgrading and Uninstalling CrustComP Core
+
+### Upgrading
+
+1. Stop the running **Supervisor** cleanly before replacing the binary:
+
+   ```bash
+   crustcomp stop
+   ```
+
+2. Re-run `install.sh` with your target channel, version, or `--source-dir`:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+   ```
+
+   Because `crustcomp init` preserves existing `etc/global.toml`, `etc/plugins/`, `etc/bindings/`, and `etc/inventory/` files, your configuration stays intact.
+
+3. Verify the updated binary and restart `crustcompd`:
+
+   ```bash
+   crustcomp version
+   crustcomp start
+   crustcomp status
+   ```
+
+### Uninstalling
+
+1. Stop `crustcompd` and remove any `systemd` unit if installed:
+
+   ```bash
+   crustcomp stop
+   # If using a system unit:
+   # sudo systemctl disable --now crustcompd.service
+   # sudo rm -f /etc/systemd/system/crustcompd.service && sudo systemctl daemon-reload
+   ```
+
+2. Back up `$CRUSTCOMP_ROOT/etc/` if you want to keep your TOML configuration and **Inventory** files.
+3. Remove the binary and root directory:
+
+   ```bash
+   rm -f "${HOME}/.local/bin/crustcomp"
+   rm -rf "${CRUSTCOMP_ROOT:-$HOME/.crustcomp}"
+   ```
+
+---
+
+## 8. Installing Plugins
+
+Functional **Plugins** are distributed separately through **Marketplaces** or local `.tar.zst` archives:
+
+```bash
+crustcomp marketplace add <name> <dir-or-url>
+crustcomp plugin install <plugin>@<marketplace>
+```
+
+Before activating a Plugin, `crustcomp plugin install` (and `plugin upgrade`) verifies the archive SHA-256 checksum, the Ed25519 signature against the Marketplace's pinned `public_key` when configured, the match between catalog metadata and `plugin.toml`, and platform/API/IPC/dependency compatibility. Passing `--force` bypasses all of these integrity and compatibility checks (and allows overwriting an existing install); never use `--force` with archives or Marketplaces from an untrusted or possibly compromised source.
+
+## Next Steps
+
+- [02-folder-architecture.md](02-folder-architecture.md): Learn what each directory inside `$CRUSTCOMP_ROOT` stores and how runtime files and permissions work.
+- [03-toml-configuration.md](03-toml-configuration.md): Configure `etc/global.toml`, **Binding Profiles**, and **Station Bindings**.

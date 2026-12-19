@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crust_marketplace::{
+use crustcomp_sdk::marketplace::{
     CatalogPluginEntry, MarketplaceCatalog, MarketplaceMeta, PluginArchiveInput, PluginManifest,
     build_plugin_archive_bytes, sha256_hex, sign_ed25519_hex,
 };
@@ -993,4 +993,218 @@ fn cli_rejects_git_flag_injection_and_remote_file_archive_urls() {
         );
         assert!(!root.join("plugins/seedcrust").exists());
     }
+}
+
+fn run_cli_in(cwd: &Path, root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(crustcomp_bin())
+        .current_dir(cwd)
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("execute crustcomp CLI")
+}
+
+#[test]
+fn at_target_ignores_same_named_local_file_on_install_and_upgrade() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).expect("cwd");
+    init_root(&root);
+    let key = [71_u8; 32];
+
+    // A real archive named like a `<plugin>@<marketplace>` target must not be treated as a path.
+    let (_, arc) = build_signed_plugin_archive(&default_manifest("x", "0.1.0"), None, b"v1", &key);
+    fs::write(cwd.join("x@y"), &arc.bytes).expect("write x@y");
+
+    let out = run_cli_in(&cwd, &root, &["plugin", "install", "x@y"]);
+    assert!(!out.status.success(), "install x@y must not use local file");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("marketplace 'y' is not registered"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!root.join("plugins/x").exists());
+
+    let local = temp.path().join("x-0.1.0.tar.zst");
+    fs::write(&local, &arc.bytes).expect("write local");
+    let ok = run_cli(&root, &["plugin", "install", local.to_str().expect("utf8")]);
+    assert!(ok.status.success());
+    let (_, v2) = build_signed_plugin_archive(&default_manifest("x", "0.2.0"), None, b"v2", &key);
+    fs::write(cwd.join("x@y"), &v2.bytes).expect("write v2");
+    let out = run_cli_in(&cwd, &root, &["plugin", "upgrade", "x@y"]);
+    assert!(!out.status.success(), "upgrade x@y must not use local file");
+    assert_eq!(fs::read(root.join("plugins/x/x")).expect("read"), b"v1");
+}
+
+#[test]
+fn explicit_local_archive_paths_still_install() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let cwd = temp.path().join("cwd");
+    fs::create_dir_all(&cwd).expect("cwd");
+    init_root(&root);
+    let key = [72_u8; 32];
+
+    let (_, a) = build_signed_plugin_archive(&default_manifest("x", "0.1.0"), None, b"a", &key);
+    let (_, b) = build_signed_plugin_archive(&default_manifest("z", "0.1.0"), None, b"b", &key);
+    fs::write(cwd.join("x@y"), &a.bytes).expect("write");
+    fs::write(cwd.join("foo.tar.zst"), &b.bytes).expect("write");
+
+    for (target, plugin) in [("./x@y", "x"), ("foo.tar.zst", "z")] {
+        let out = run_cli_in(&cwd, &root, &["plugin", "install", target]);
+        assert!(
+            out.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(root.join("plugins").join(plugin).is_dir());
+    }
+}
+
+#[test]
+fn plugin_search_escapes_catalog_control_characters() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let mkt_dir = temp.path().join("mkt");
+    init_root(&root);
+
+    let entry = |name: &str, version: &str, desc: &str| {
+        let mut e = CatalogPluginEntry::from_manifest(
+            &default_manifest("good", "1.0.0"),
+            "archives/x.tar.zst".to_string(),
+            "00".repeat(32),
+            None,
+        );
+        e.name = name.to_string();
+        e.version = version.to_string();
+        e.description = Some(desc.to_string());
+        e
+    };
+    let catalog = MarketplaceCatalog {
+        marketplace: MarketplaceMeta {
+            name: "m".to_string(),
+            description: None,
+            public_key: None,
+        },
+        plugins: vec![
+            entry("good", "1.0.0\u{7}", "a\u{1b}[2Jb Gempa ü 地震"),
+            entry("bad\u{1b}name", "1.0.0", "evil"),
+        ],
+        bundles: BTreeMap::new(),
+    };
+    write_catalog_to_dir(&mkt_dir, &catalog);
+    let add = run_cli(
+        &root,
+        &["marketplace", "add", "m", mkt_dir.to_str().expect("utf8")],
+    );
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let out = run_cli(&root, &["plugin", "search"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.stdout.iter().any(|b| *b == 0x1b || *b == 0x07),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("a\\u{1b}[2Jb Gempa ü 地震"), "{stdout}");
+    assert!(!stdout.contains("evil"), "{stdout}");
+}
+
+/// Install a local tarball for `name` (with `deps`) and return nothing; asserts success.
+fn install_local_plugin(root: &Path, scratch: &Path, name: &str, deps: &[&str]) {
+    let mut manifest = default_manifest(name, "0.1.0");
+    manifest.dependencies = deps.iter().map(|d| d.to_string()).collect();
+    let (_pub, arc) =
+        build_signed_plugin_archive(&manifest, None, b"#!/bin/sh\nexit 0\n", &[7_u8; 32]);
+    let tarball = scratch.join(&arc.filename);
+    fs::write(&tarball, &arc.bytes).expect("write tarball");
+    let out = run_cli(
+        root,
+        &["plugin", "install", tarball.to_str().expect("utf8 path")],
+    );
+    assert!(
+        out.status.success(),
+        "install {name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn remove_drops_plugin_from_enabled_toml() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+    install_local_plugin(&root, temp.path(), "alpha", &[]);
+    assert!(run_cli(&root, &["enable", "alpha"]).status.success());
+
+    let out = run_cli(&root, &["plugin", "remove", "alpha"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let enabled = fs::read_to_string(root.join("etc/enabled.toml")).expect("enabled.toml");
+    assert!(!enabled.contains("alpha"), "stale entry left: {enabled}");
+}
+
+#[test]
+fn remove_refuses_when_an_installed_plugin_depends_on_it() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+    install_local_plugin(&root, temp.path(), "alpha", &[]);
+    install_local_plugin(&root, temp.path(), "beta", &["alpha"]);
+    assert!(
+        run_cli(&root, &["enable", "alpha", "beta"])
+            .status
+            .success()
+    );
+    let installed_before = fs::read(root.join("plugins/installed.toml")).expect("installed.toml");
+    let enabled_before = fs::read(root.join("etc/enabled.toml")).expect("enabled.toml");
+
+    let out = run_cli(&root, &["plugin", "remove", "alpha"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("beta"));
+    assert!(root.join("plugins/alpha").exists());
+    assert_eq!(
+        installed_before,
+        fs::read(root.join("plugins/installed.toml")).unwrap()
+    );
+    assert_eq!(
+        enabled_before,
+        fs::read(root.join("etc/enabled.toml")).unwrap()
+    );
+}
+
+#[test]
+fn remove_of_not_enabled_plugin_leaves_enabled_toml_untouched() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+    install_local_plugin(&root, temp.path(), "alpha", &[]);
+    install_local_plugin(&root, temp.path(), "beta", &[]);
+    assert!(run_cli(&root, &["enable", "beta"]).status.success());
+    let enabled_before = fs::read(root.join("etc/enabled.toml")).expect("enabled.toml");
+
+    let out = run_cli(&root, &["plugin", "remove", "alpha"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        enabled_before,
+        fs::read(root.join("etc/enabled.toml")).unwrap()
+    );
 }

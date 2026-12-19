@@ -2,7 +2,7 @@
 
 CrustComP is a modular, low-footprint seismological data acquisition, archiving, monitoring, and real-time processing platform written in Rust (Apache-2.0, Linux `x86_64`).
 
-This repository (`kroniz-utab/crustcomp`) holds the agnostic **core platform** (`crustcomp` CLI and `crustcompd` **Supervisor**) and the **Plugin SDK** (`crates/crust-plugin-sdk` + shared core libraries). Functional **Plugins** (such as acquisition, archiving, monitoring, messaging, and processing services) live in separate **Marketplace** repositories and are installed selectively into `$CRUSTCOMP_ROOT/plugins/<name>/` (see [ADR-0009](docs/adr/0009-marketplace-plugin-distribution.md)).
+This repository (`kroniz-utab/crustcomp`) holds the agnostic **core platform** (`crustcomp` CLI and `crustcompd` **Supervisor**). The **Plugin SDK** crates are published on crates.io from [`kroniz-utab/crustcomp-sdk`](https://github.com/kroniz-utab/crustcomp-sdk) and consumed here through the `crustcomp-sdk` facade. Functional **Plugins** (such as acquisition, archiving, monitoring, messaging, and processing services) live in separate **Marketplace** repositories and are installed selectively into `$CRUSTCOMP_ROOT/plugins/<name>/` (see [ADR-0009](docs/adr/0009-marketplace-plugin-distribution.md)).
 
 ## Install `crustcomp`
 
@@ -48,18 +48,15 @@ crustcomp help
 ```text
 crustcomp/
 ├── bins/crustcomp/            # `crustcomp` CLI, Marketplace installer, scaffolder, MCP server, and `crustcompd` Supervisor
-├── crates/
-│   ├── crust-config/          # `$CRUSTCOMP_ROOT` layout, 6-layer TOML config resolver, `/dev/shm` placement, SeisComP importer
-│   ├── crust-inventory/       # StationXML, SC3ML, and Dataless SEED parsers + atomic `inventory.rkyv` mmap cache
-│   ├── crust-ipc/             # Versioned UDS/TLS framing and lock-free `shm://` mmap ringbuffer
-│   ├── crust-marketplace/     # Marketplace catalog syncing, SHA-256/Ed25519 verification, compat gate, `.tar.zst` unpacking
-│   └── crust-plugin-sdk/      # Out-of-process Plugin runtime, control RPC (`reload`, `assign-stations`, `Scope`), `MmapInventory`
 └── docs/
+    ├── dependency-footprint.md
     ├── migration-from-seiscomp.md
     ├── PLAN.md
     ├── adr/
     └── research/
 ```
+
+All Rust SDK dependencies resolve from crates.io through `crustcomp-sdk`. See [Dependency Footprint](docs/dependency-footprint.md) for the exact crate versions and where to file crate-level bug tickets.
 
 ### Build & Test From Source
 
@@ -94,15 +91,19 @@ cargo test --workspace
    crustcomp plugin list
    ```
 
+   `crustcomp plugin install` (and `plugin upgrade`) verifies each archive's SHA-256 digest, its Ed25519 signature against the Marketplace's pinned `public_key` when configured, catalog-to-`plugin.toml` identity, and platform/API/IPC/dependency compatibility. Passing `--force` skips all of these checks (and overwrites an existing install); never use `--force` with archives or Marketplaces from an untrusted or possibly compromised source.
+
 3. **Load Inventory and inspect resolved configuration:**
 
    Drop FDSN StationXML, SeisComP SC3ML, or Dataless SEED files into `$CRUSTCOMP_ROOT/etc/inventory/` and compile the shared `mmap` cache:
 
    ```bash
-   crustcomp inventory sync
-   crustcomp inventory list [--station NET.STA] [--json]
+   crustcomp inventory sync [--with-responses]
+   crustcomp inventory list [--station NET.STA] [--with-responses] [--json]
    crustcomp config show <plugin> [--station NET.STA] [--set key=value]
    ```
+
+   By default, `crustcomp inventory sync` writes only lightweight `var/cache/inventory.rkyv`; pass `--with-responses` (or set `[inventory].sync_responses = true` in `etc/global.toml`) to also build the opt-in Tier 2 response cache (`var/cache/inventory-responses.rkyv`) for full response cascades and `restrictedStatus`.
 
    Configuration resolves in strict ascending precedence (`plugins/<name>/defaults.toml` -> `etc/global.toml` -> `etc/plugins/<name>.toml` -> `etc/bindings/profiles/<profile>.toml` -> `etc/bindings/stations/<NET>_<STA>.toml` -> `--set` CLI overrides).
 
@@ -130,7 +131,7 @@ cargo test --workspace
 5. **Scaffold and package new Plugins (SDK):**
 
    ```bash
-   crustcomp plugin new <name> [--marketplace] [--sdk-path <path-to-crust-plugin-sdk>]
+   crustcomp plugin new <name> [--marketplace] [--sdk-path <path-to-crustcomp-sdk>]
    crustcomp plugin pack <plugin-dir> [--bin <path>] [--out <archive.tar.zst>]
    ```
 
@@ -143,7 +144,9 @@ cargo test --workspace
 
 ## Documentation
 
+- [Core Guides](docs/guides/README.md): Installation from zero, folder architecture, TOML configuration, SeisComP migration, and configuration recommendations
 - [Migrating from SeisComP](docs/migration-from-seiscomp.md) — Converting `.cfg`, `etc/key/`, and `etc/inventory/` into CrustComP
+- [Dependency Footprint](docs/dependency-footprint.md) — crates.io SDK dependency source map and crate-level bug ticket routing
 - [Glossary](GLOSSARY.md) — Canonical domain terms (`Plugin`, `Marketplace`, `Bundle`, `Supervisor`, `Inventory`, `Station Binding`, `Binding Profile`, `Orchestrator`, `Assignment`, `Scope`)
 - [Architecture & Roadmap](docs/PLAN.md) — Core workspace design and phased plan
-- [Architectural Decision Records](docs/adr/) — Accepted design decisions (`0001`–`0009`)
+- [Architectural Decision Records](docs/adr/) — Accepted design decisions (`0001`–`0011`)

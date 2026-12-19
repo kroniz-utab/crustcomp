@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crust_marketplace::{MarketplaceCatalog, PluginManifest};
+use crustcomp_sdk::marketplace::{MarketplaceCatalog, PluginManifest};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -20,10 +20,6 @@ fn workspace_root() -> PathBuf {
         .parent()
         .expect("workspace root")
         .to_path_buf()
-}
-
-fn sdk_path() -> PathBuf {
-    workspace_root().join("crates").join("crust-plugin-sdk")
 }
 
 struct SupervisorGuard {
@@ -89,7 +85,6 @@ fn read_vm_rss_kb(pid: u64) -> Option<u64> {
 fn plugin_new_single_builds_packs_installs_and_runs_under_crustcompd() {
     let tmp = TempDir::new().expect("tempdir");
     let plug_dir = tmp.path().join("demo-plug");
-    let sdk = sdk_path();
 
     let scaffold = run_cli(
         None,
@@ -99,8 +94,6 @@ fn plugin_new_single_builds_packs_installs_and_runs_under_crustcompd() {
             "demo-plug",
             "--out",
             plug_dir.to_str().expect("utf8 plug_dir"),
-            "--sdk-path",
-            sdk.to_str().expect("utf8 sdk_path"),
         ],
     );
     assert!(
@@ -132,6 +125,8 @@ fn plugin_new_single_builds_packs_installs_and_runs_under_crustcompd() {
     assert_eq!(manifest.os, "linux");
     assert_eq!(manifest.arch, "x86_64");
 
+    let cargo_toml = fs::read_to_string(plug_dir.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(cargo_toml.contains("crustcomp-sdk = \"0.1.1\""));
     let main_rs = fs::read_to_string(plug_dir.join("src/main.rs")).expect("read src/main.rs");
     assert!(main_rs.contains("PluginContext"));
     assert!(main_rs.contains("PluginRuntime::with_hooks"));
@@ -232,7 +227,6 @@ fn plugin_new_single_builds_packs_installs_and_runs_under_crustcompd() {
 fn plugin_new_marketplace_layout_compiles_and_validates_catalog() {
     let tmp = TempDir::new().expect("tempdir");
     let mkt_dir = tmp.path().join("acme-mkt");
-    let sdk = sdk_path();
 
     let scaffold = run_cli(
         None,
@@ -243,8 +237,6 @@ fn plugin_new_marketplace_layout_compiles_and_validates_catalog() {
             "--marketplace",
             "--out",
             mkt_dir.to_str().expect("utf8 mkt_dir"),
-            "--sdk-path",
-            sdk.to_str().expect("utf8 sdk_path"),
         ],
     );
     assert!(
@@ -420,9 +412,18 @@ fn agent_pack_init_export_show_and_mcp_stdio_roundtrip() {
         "marketplace.toml",
         "PluginContext",
         "PluginRuntime",
+        "with_event_handler",
         "PluginHooks",
         "ScopeFilter",
         "IPC_PROTO_MAJOR",
+        "TOPIC_EVENT",
+        "event-store",
+        "CAPABILITY_EVENT_STORE",
+        "EventStoreHandler",
+        "open_response_inventory",
+        "MmapResponseInventory",
+        "inventory-responses.rkyv",
+        "--with-responses",
         "cargo clippy",
     ] {
         assert!(
@@ -442,7 +443,6 @@ fn agent_pack_init_export_show_and_mcp_stdio_roundtrip() {
 
     // `crustcomp mcp` stdio JSON-RPC 2.0 roundtrip
     let mcp_plug_dir = tmp.path().join("mcp-plug");
-    let sdk = sdk_path();
     let requests = [
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -481,8 +481,7 @@ fn agent_pack_init_export_show_and_mcp_stdio_roundtrip() {
                 "name": "scaffold_plugin",
                 "arguments": {
                     "name": "mcp-plug",
-                    "out_dir": mcp_plug_dir.to_str().expect("utf8"),
-                    "sdk_path": sdk.to_str().expect("utf8")
+                    "out_dir": mcp_plug_dir.to_str().expect("utf8")
                 }
             }
         }),
@@ -546,6 +545,56 @@ fn agent_pack_init_export_show_and_mcp_stdio_roundtrip() {
     assert_eq!(contract_json["ipc_proto_major"], 1);
     assert_eq!(contract_json["ipc_proto_minor"], 0);
     assert_eq!(contract_json["crustcomp_api"], "^0.1.0");
+    assert_eq!(contract_json["capabilities"]["event_store"], "event-store");
+    assert_eq!(contract_json["ipc_topics"]["TOPIC_EVENT"], 4);
+    assert_eq!(contract_json["event_contract"]["capability"], "event-store");
+    assert_eq!(contract_json["event_contract"]["topic_id"], 4);
+    assert_eq!(
+        contract_json["event_contract"]["handler_trait"],
+        "EventStoreHandler"
+    );
+    assert_eq!(
+        contract_json["event_contract"]["runtime_hook"],
+        "PluginRuntime::with_event_handler"
+    );
+    assert_eq!(
+        contract_json["inventory_caches"]["response"]["file"],
+        "inventory-responses.rkyv"
+    );
+    assert_eq!(
+        contract_json["inventory_caches"]["response"]["sdk_accessor"],
+        "PluginContext::open_response_inventory"
+    );
+    let primitives: Vec<&str> = contract_json["sdk_primitives"]
+        .as_array()
+        .expect("sdk_primitives array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected in [
+        "PluginContext::open_response_inventory",
+        "MmapResponseInventory",
+        "EventStoreHandler",
+        "CAPABILITY_EVENT_STORE",
+        "crustcomp_sdk::plugin::event",
+    ] {
+        assert!(
+            primitives.contains(&expected),
+            "sdk_primitives missing '{expected}'"
+        );
+    }
+    let verify_cmds: Vec<&str> = contract_json["verification_commands"]
+        .as_array()
+        .expect("verification_commands array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        verify_cmds
+            .iter()
+            .any(|cmd| cmd.contains("--with-responses")),
+        "verification_commands missing --with-responses"
+    );
 
     assert_eq!(responses[3]["id"], 4);
     assert_eq!(responses[3]["result"]["isError"], false);
