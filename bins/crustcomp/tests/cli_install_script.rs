@@ -470,7 +470,7 @@ fn install_script_honors_explicit_build_version_env_and_version_tag_precedence()
     let explicit_target_str = explicit_target.to_str().expect("target utf8");
 
     // 1. Explicit CRUSTCOMP_BUILD_VERSION overrides --branch nightly and --branch stable.
-    for (branch, explicit_bv) in [("nightly", "0.1.0a-nightly"), ("stable", "0.1.0a-dev")] {
+    for (branch, explicit_bv) in [("nightly", "0.1.0-nightly.2"), ("stable", "0.1.0-dev.2")] {
         let run_dir = TempDir::new().expect("run dir");
         let root_dir = run_dir.path().join("root");
         let bin_dir = run_dir.path().join("bin");

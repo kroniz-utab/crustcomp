@@ -6,9 +6,11 @@ This guide walks through installing the CrustComP core platform (`crustcomp` CLI
 
 CrustComP core supports **Linux `x86_64`** (`x86_64` / `amd64`, target triple `x86_64-unknown-linux-musl`). The installer exits with an error on other operating systems or CPU architectures.
 
+The release binary is statically linked, so it does not depend on the distribution's C library. CI starts and stops `crustcompd` with it on Alpine 3, Debian 11, Ubuntu 24.04, AlmaLinux 8, CentOS 7 and openSUSE Leap 15. Those runs share one modern kernel. The oldest kernel CrustComP is known to run on is 3.10 (CentOS 7).
+
 ### Required for Prebuilt Binary Installation
 
-- `bash`
+- `bash` (on Alpine: `apk add bash curl`)
 - `curl`
 - `tar`
 - `sha256sum` (optional, used to verify release checksums when present)
@@ -30,10 +32,12 @@ If no matching prebuilt release archive is available, or if you pass `--from-sou
 Run the official installer script from the repository:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
 ```
 
-By default, `install.sh`:
+This installs the latest stable release. Without `--branch stable`, the script builds the `development` branch from source.
+
+`install.sh`:
 
 1. When `--branch stable` or `--version <tag>` is selected (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive (and verifies `.sha256` if `sha256sum` is available).
 2. For non-`stable` branches (`development`, `nightly`) without `--version`, or when no prebuilt release is found, skips `/releases/latest` lookup on non-`stable` branches, downloads source from the selected branch/tag, and compiles `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set appropriately for the channel or tag.
@@ -45,11 +49,11 @@ By default, `install.sh`:
 ### Common Installer Invocations
 
 ```bash
-# Install from the stable branch
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch stable
+# Install the latest stable release
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
 
 # Install a specific release tag (falls back to building that tag from source if no binary asset exists)
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --version 0.1.0
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --version v0.1.0
 
 # Force building from source instead of checking prebuilt releases
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --from-source
@@ -75,7 +79,7 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/i
 | `--no-rustup` | _(none)_ | Off (`0`) | Fail instead of installing Rust via `rustup` when `cargo` is missing |
 | `-h`, `--help` | _(none)_ | _(none)_ | Print usage help and exit |
 
-You can also export `CRUSTCOMP_BUILD_VERSION` before running `install.sh` (or `cargo build`) to pin an explicit display version string such as `0.1.0a-nightly`.
+You can also export `CRUSTCOMP_BUILD_VERSION` before running `install.sh` (or `cargo build`) to pin an explicit display version string such as `0.1.0-nightly.2`.
 
 If GitHub API rate limits apply or you are pulling from a private mirror, `install.sh` also checks `CRUSTCOMP_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token` (in that order) and attaches an `Authorization: Bearer` header to GitHub requests.
 
@@ -112,9 +116,9 @@ crustcomp init
 
 CrustComP build version strings follow the convention defined in [docs/agents/versioning.md](../agents/versioning.md):
 
-- `development` branch builds: `<x.y.z>-dev` (or experiment-tagged `x.y.za-dev`, e.g. `0.1.0-dev` / `0.1.0a-dev`)
-- `nightly` branch builds: `<x.y.z>-nightly` (or experiment-tagged `x.y.za-nightly`, e.g. `0.1.0-nightly` / `0.1.0a-nightly`)
-- `stable` branch builds: `<x.y.z>` (for example `0.1.0`)
+- `development` branch builds: `<x.y.z>-dev` (further builds add a number, for example `0.1.0-dev.2`)
+- `nightly` branch builds: `<x.y.z>-nightly` (for example `0.1.0-nightly.2`)
+- `stable` branch builds: `<x.y.z>` (for example `0.1.0`), published as [GitHub Releases](https://github.com/kroniz-utab/crustcomp/releases) with a changelog
 
 At compile time, setting `CRUSTCOMP_BUILD_VERSION` overrides the version string reported by `crustcomp version` (when unset, `CARGO_PKG_VERSION` from [Cargo.toml](../../Cargo.toml) is used). When `install.sh` builds from source, it preserves any non-empty caller-supplied `CRUSTCOMP_BUILD_VERSION`, otherwise derives the version from `--version <tag>` (stripping a leading `v`), or maps `--branch development` to `<x.y.z>-dev`, `--branch nightly` to `<x.y.z>-nightly`, and leaves `CRUSTCOMP_BUILD_VERSION` unset for `stable`.
 
@@ -258,7 +262,7 @@ systemctl --user status crustcompd.service
 2. Re-run `install.sh` with your target channel, version, or `--source-dir`:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
    ```
 
    Because `crustcomp init` preserves existing `etc/global.toml`, `etc/plugins/`, `etc/bindings/`, and `etc/inventory/` files, your configuration stays intact.

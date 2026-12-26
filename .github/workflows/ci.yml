@@ -1,0 +1,104 @@
+# Every push and PR: test, build the static binary and start it on several distributions.
+# Push to stable (a merged release PR): also publish the GitHub release for the Cargo.toml version.
+name: ci
+
+on:
+  push:
+    branches: [development, nightly, stable]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A release must never be cancelled halfway.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/stable' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Changelog has an entry for this version
+        run: scripts/release-notes.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: version
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
+      - name: Build the static binary
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/tmp/cargo -v "$PWD:/src" -w /src \
+            rust:1-alpine cargo build --release --locked --bin crustcomp --target x86_64-unknown-linux-musl
+      - name: Start it on several distributions
+        run: scripts/smoke-distros.sh target/x86_64-unknown-linux-musl/release/crustcomp
+      - name: Pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="crustcomp-${VERSION}-x86_64-unknown-linux-musl"
+          mkdir -p "dist/${name}"
+          cp target/x86_64-unknown-linux-musl/release/crustcomp LICENSE README.md CHANGELOG.md "dist/${name}/"
+          cd dist
+          tar -czf "${name}.tar.gz" "${name}"
+          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/stable'
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+          path: dist
+      - name: Publish, unless this version is already released
+        id: publish
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
+            echo "::warning::${TAG} already exists, nothing published. Raise the version in Cargo.toml to release."
+            exit 0
+          fi
+          scripts/release-notes.sh > notes.md
+          gh release create "${TAG}" dist/* --target "${GITHUB_SHA}" --title "CrustComP ${TAG}" --notes-file notes.md
+          echo "published=true" >> "$GITHUB_OUTPUT"
+      - name: Install the published release
+        if: steps.publish.outputs.published == 'true'
+        run: |
+          bash install.sh --version "${TAG}" --root "${RUNNER_TEMP}/root" --bin-dir "${RUNNER_TEMP}/bin" --no-modify-path | tee install.log
+          grep -q "downloaded prebuilt crustcomp ${TAG}" install.log
