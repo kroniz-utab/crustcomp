@@ -1,46 +1,31 @@
-# CrustComP Migration Map
+# CrustComP Core Implementation Map
 
-**Goal:** Build **CrustComP**, a modular, low-footprint, pure-Rust replacement for **SeisComP** (`v7.5.0`), starting with **SeedCrust** (SeedLink v3/v4 server) and followed by the `crustcomp` plugin supervisor and acquisition/processing plugins (`crustarc`, `crust-watcher`, `crust-bus`, `crust-inv`, `crust-pick`, `crust-loc`, `crust-amp`, `crust-mag`, `crust-event`).
+**Goal:** Build the agnostic, Apache-2.0 **CrustComP** core platform (`crustcomp` CLI, `crustcompd` Supervisor, `crust-config`, `crust-inventory`, `crust-ipc`, `crust-plugin-sdk`) natively for Linux `x86_64`, enabling independent Plugin repositories (`seedcrust`, `crustarc`, `crust-watcher`, etc.) to be installed and run seamlessly.
 
 Reference oracle (kept untouched): `/home/utabdev/seis-project/seiscomp`
 
 ## Index
 
-- Architectural Decisions: [DECISIONS.md](file:///home/utabdev/seis-project/crustcomp/rust/DECISIONS.md)
-- Domain Glossary: [GLOSSARY.md](file:///home/utabdev/seis-project/crustcomp/rust/GLOSSARY.md)
-- Master Plan: [PLAN.md](file:///home/utabdev/seis-project/crustcomp/docs/PLAN.md)
+- Domain Glossary: [GLOSSARY.md](file:///home/utabdev/seis-project/crustcomp/GLOSSARY.md)
+- Accepted ADRs: `docs/adr/0001` through `docs/adr/0011`
+- Core Roadmap: [PLAN.md](file:///home/utabdev/seis-project/crustcomp/docs/PLAN.md)
+- SeedCrust Handoff (external repo): [seedcrust/HANDOFF.md](file:///home/utabdev/seis-project/seedcrust/HANDOFF.md)
 - Research Notes:
   - [seiscomp-architecture.md](file:///home/utabdev/seis-project/crustcomp/docs/research/seiscomp-architecture.md)
-  - [seedlink-protocol-and-mseed.md](file:///home/utabdev/seis-project/crustcomp/docs/research/seedlink-protocol-and-mseed.md)
   - [modular-plugin-ipc.md](file:///home/utabdev/seis-project/crustcomp/docs/research/modular-plugin-ipc.md)
 
-## Unit Plan & Claim Table (Phases 0 & 1)
+## Core Waves & Unit Claim Table
 
-| Wave | Unit / Crate | Oracle / Reference Source | Verification Method | Status | Session / Notes |
-| ---: | :--- | :--- | :--- | :--- | :--- |
-| 0 | `Phase 0: Reference Clone & Baseline` | `SeisComP/seedlink` (`v7`), `SeisComP/extras` (`v7`), local `libmseed 3.1.11` | `git clone --depth 1` into `seiscomp/src/base/` + `rust-anything` baseline | `open` | Blocked on Phase 0 user decisions (`DECISIONS.md`) |
-| 1A | `crates/crust-mseed` | `seiscomp/src/system/libs/3rd-party/libmseed/` (`3.1.11`) | `rust-anything` C-ABI differential verification (`crc32c`, `lookup`, `packdata`, `unpackdata`, `pack`, `unpack`, `selection`, `parseutils`) + unit/fuzz tests | `open` | Pure Rust miniSEED v2/v3 + Steim-1/2 + CRC-32C |
-| 1B | `crates/crust-slink-proto` | FDSN SeedLink v4 spec + `SeisComP/seedlink` (`libslink`) | Protocol frame/command characterization + differential codec tests | `open` | v3.1 (`SL`/`SLINFO`) & v4.0 (`SE` 17-byte LE) |
-| 1C | `crates/crust-ring` | `SeisComP/seedlink` (`BufferStore`) + `EarthScope/ringserver` semantics | Crash-recovery, wraparound, & lock-free SPMC concurrency tests | `open` | `mmap` disk segments + atomic SHM reader index |
-| 1D | `plugins/seedcrust` (core daemon) | `SeisComP/seedlink` (`apps/seedlink/seedlink.cc`) | Black-box TCP/TLS protocol replay (`rust/app-cases/`) against `seedlink`, `slinktool`, `ObsPy` | `open` | TCP `18000`, TLS `18500` (`rustls`), UDS `seedcrust.sock` |
-| 1E | `plugins/seedcrust` (sources & StreamProcessor) | `SeisComP/seedlink` (`chain_plugin`, `mseedscan_plugin`, `mseedfifo_plugin`, `plugin.h` fd 63) | Differential ingestion & raw-to-miniSEED packing tests | `open` | Native async sources + optional legacy fd 63 shim |
-| 1F | `SeedCrust Interop & Benchmark Gate` | `slinktool`, `slarchive`, `ObsPy`, SeisComP `seedlink` | End-to-end replay suite + RSS & throughput benchmark | `open` | Phase 1 completion checkpoint |
+| Wave | Unit / Crate | Scope | Status | Notes |
+| ---: | :--- | :--- | :--- | :--- |
+| C1 | `crates/crust-config` | `$CRUSTCOMP_ROOT` (`~/.crustcomp`), 6-step TOML precedence, Station Bindings/Profiles, generic `tags`, `import seiscomp` | `done` | `crust-config`, `init`/`config show` (#2), and `import seiscomp` (#3) complete |
+| C2 | `crates/crust-inventory` | Native StationXML / SC3ML / Dataless SEED parsing, pluggable `files`/`orchestrator`/`sql` source, atomic `inventory.rkyv` & opt-in `inventory-responses.rkyv` `mmap` caches | `done` | `crust-inventory` + `inventory sync`/`list` (#4) plus Tier 2 `MmapResponseInventory`/`DirectResponseInventory` & `RestrictedStatus` (#22/#25) complete |
+| C3 | `crates/crust-ipc` + `crates/crust-plugin-sdk` | Versioned UDS/SHM/TLS IPC primitives, `plugin.toml` manifest schema, live `reload`/`assign-stations` RPC, `Scope` filter hook, `open_response_inventory()`, `"event-store"` contract (`TOPIC_EVENT = 4`) | `done` | Core IPC (`UDS`/`shm://`/`TLS`), `PluginContext`/`PluginRuntime` (#6), live `reload`/fenced `assign-stations`/`unassign-stations`/`Scope` (#7), `crustcomp_sdk::plugin::event` (#22/#26), and `open_response_inventory()` (#22/#27) complete |
+| C4 | `bins/crustcomp` | CLI (`init`, `marketplace`, `plugin`, `inventory sync/list [--with-responses]`, `import seiscomp`), pre-install compatibility gate, `crustcompd` Supervisor, `systemd generate` | `done` | `crust-marketplace`, `crustcompd` Supervisor, `plugin new`/`pack`, `systemd generate`, `agent-pack`/`mcp` (#5, #6, #8), and `--with-responses` / contract sync (#22/#27) complete |
+| C5 | Core Integration Gate & Agent Pack | Dummy Plugin end-to-end tests, binary size & RSS benchmarks, bundled AI agent skill/MCP pack for scaffolding standard Plugins | `done` | 288 workspace tests pass across 20 test binaries (`cargo fmt`, `clippy -D warnings`) plus strict `CRUSTCOMP_REQUIRE_SEEDCRUST=1` (`20/20`); `target/release/crustcomp` = 6,625,112 B; debug idle `crustcompd` `VmRSS` = 10,040 KiB |
 
-### Planned Future Phases (Queued After Phase 1 Gate)
+## Explicitly Out of Scope for This Repository
 
-| Phase | Unit / Plugin | Replaces | Status |
-| ---: | :--- | :--- | :--- |
-| 2 | `bins/crustcomp` + `crates/crust-config` + `crates/crust-ipc` + `crates/crust-plugin-sdk` | `seiscomp` Python CLI, `kernel.py`, `trylock`/`waitlock`, `Seiscomp::Config` | `open` |
-| 3 | `plugins/crustarc` | `slarchive` (`SeisComP/seedlink`) | `open` |
-| 3 | `plugins/crust-watcher` | `slmon` (`SeisComP/extras`) | `open` |
-| 4 | `plugins/crust-bus` + `plugins/crust-inv` | `scmaster`, `scinv` (`SeisComP/common`, `SeisComP/main`) | `open` |
-| 5 | `plugins/crust-pick`, `crust-loc`, `crust-amp`, `crust-mag`, `crust-event`, `crust-fdsnws` | `scautopick`, `scautoloc`, `scamp`, `scmag`, `scevent`, `fdsnws` | `open` |
-
-## Open Questions
-
-Awaiting Round 1 user grilling responses on `ADR-001` through `ADR-007` in [DECISIONS.md](file:///home/utabdev/seis-project/crustcomp/rust/DECISIONS.md).
-
-## Explicitly Out of Scope
-
-- Desktop Qt4/Qt5 graphical user interfaces (`scconfig`, `scolv`, `scrttv`, `scmv`) — CrustComP targets headless server/edge acquisition and processing nodes plus web-based monitoring (`crust-watcher`).
-- Modifying or building inside `/home/utabdev/seis-project/seiscomp` (kept solely as a read-only reference and oracle).
+- Individual Plugins (`seedcrust`, `crustarc`, `crust-watcher`, `crust-bus`, `crust-coord`, `crust-scope`, processing Plugins) — each lives in its own repository per `ADR-0008`.
+- Desktop Qt GUIs (`scconfig`, `scolv`, `scrttv`).
+- Modifying `/home/utabdev/seis-project/seiscomp`.
