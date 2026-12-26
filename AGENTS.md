@@ -16,7 +16,7 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/ag
 
 ### Release versioning
 
-Branch-staged release format (`x.y.za-dev`, `x.y.za-nightly`, `x.y.z` on `stable`). See `docs/agents/versioning.md`.
+Branch-staged SemVer (`x.y.z-dev`, `x.y.z-nightly`, `x.y.z` on `stable`). Merging to `stable` publishes the GitHub release from `CHANGELOG.md`. See `docs/agents/versioning.md`.
 
 ### Compat gate
 
