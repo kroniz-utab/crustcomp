@@ -53,6 +53,8 @@ jobs:
             rust:1-alpine cargo build --release --locked --bin crustcomp --target x86_64-unknown-linux-musl
       - name: Start it on several distributions
         run: scripts/smoke-distros.sh target/x86_64-unknown-linux-musl/release/crustcomp
+      - name: Install it as a system service
+        run: scripts/smoke-system-install.sh target/x86_64-unknown-linux-musl/release/crustcomp
       - name: Pack
         env:
           VERSION: ${{ steps.version.outputs.version }}

@@ -12,7 +12,7 @@ Every `crustcomp` CLI invocation (except `crustcomp version`) resolves `$CRUSTCO
 4. **System root:** `/var/lib/crustcomp`, if that directory exists
 5. **New install:** `$HOME/.crustcomp`
 
-If none of these gives a directory (`HOME` is unset or empty and there is no system root), `crustcomp` exits with an error rather than guessing one. `install.sh` does not use this order: it installs into `--root`, `CRUSTCOMP_ROOT` or `~/.crustcomp`.
+If none of these gives a directory (`HOME` is unset or empty and there is no system root), `crustcomp` exits with an error rather than guessing one. `install.sh` does not use this order: it installs into `--root`, `CRUSTCOMP_ROOT` or `~/.crustcomp`, and with `--system` into `/var/lib/crustcomp`.
 
 Because every path inside CrustComP derives from `$CRUSTCOMP_ROOT`, you can run multiple completely isolated CrustComP instances on a single Linux host (for example production vs staging) by pointing each instance at a different directory with `--root` or `CRUSTCOMP_ROOT`.
 
@@ -61,7 +61,7 @@ $CRUSTCOMP_ROOT/                       # Location: see section 1
 
 ### `bin/`
 
-Stores the single static core executable `bin/crustcomp`. During installation via [install.sh](../../install.sh), the binary is placed here as well as in your user or system `$BIN_DIR` (`~/.local/bin` or `/usr/local/bin`). The same executable provides both the operator CLI and the `crustcompd` **Supervisor**.
+Stores the single static core executable `bin/crustcomp`. During installation via [install.sh](../../install.sh), the binary is placed here as well as in your user or system `$BIN_DIR` (`~/.local/bin` or `/usr/local/bin`). A [system install](01-installation.md#install-as-a-system-service) (`--system`) puts it in `/usr/local/bin` only. The same executable provides both the operator CLI and the `crustcompd` **Supervisor**.
 
 ### `etc/`
 

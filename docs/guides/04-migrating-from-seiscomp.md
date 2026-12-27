@@ -210,12 +210,11 @@ Verify:
 
 ### Cutover Checklist
 
-1. Create the service user `crustcomp`, give it your target `$CRUSTCOMP_ROOT`, and generate the `systemd` unit pinned to that root (see [01-installation.md](01-installation.md#install-as-a-system-service)):
+1. Install CrustComP as a system service, which creates the user `crustcomp` and the unit, then give your target `$CRUSTCOMP_ROOT` to that user and point the service at it (see [01-installation.md](01-installation.md#install-as-a-system-service)):
    ```bash
-   sudo install -o root -g root -m 0755 "$(command -v crustcomp)" /usr/local/bin/crustcomp
-   sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp
+   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
    sudo chown -R crustcomp:crustcomp /srv/crustcomp
-   sudo /usr/local/bin/crustcomp --root /srv/crustcomp systemd generate --out /etc/systemd/system
+   sudo systemctl edit crustcompd.service   # add: [Service] and Environment="CRUSTCOMP_ROOT=/srv/crustcomp"
    ```
    From here on, run every command for this root as that user: `sudo -u crustcomp /usr/local/bin/crustcomp --root /srv/crustcomp ...`.
 2. Verify that `crustcomp inventory sync` (add `--with-responses` if serving response metadata) and `crustcomp config show` succeed cleanly with zero errors.

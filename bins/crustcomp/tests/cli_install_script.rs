@@ -1111,3 +1111,52 @@ fn install_script_defaults_to_the_stable_channel() {
         );
     }
 }
+
+fn running_as_root() -> bool {
+    let out = Command::new("id").arg("-u").output().expect("id -u");
+    String::from_utf8_lossy(&out.stdout).trim() == "0"
+}
+
+fn assert_install_refused(h: &InstallHarness, args: &[&str], needle: &str) {
+    let out = h.run_install(args, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{args:?} must be refused:\n{stderr}");
+    assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    assert!(h.read_curl_log().is_empty(), "{}", h.read_curl_log());
+    assert!(h.read_cargo_log().is_empty(), "{}", h.read_cargo_log());
+}
+
+#[test]
+fn install_script_refuses_a_system_install_it_cannot_do() {
+    // As root these would not be refused for the reason under test; see smoke-system-install.sh.
+    if running_as_root() {
+        return;
+    }
+    let h = InstallHarness::new();
+    assert_install_refused(&h, &["--system"], "must run as root");
+    for flag in ["--root", "--bin-dir"] {
+        let dir = h._temp.path().join("target-dir");
+        let args = ["--system", flag, dir.to_str().expect("dir utf8")];
+        assert_install_refused(&h, &args, "cannot be combined");
+        assert!(!dir.exists(), "nothing may be written");
+    }
+}
+
+#[test]
+fn install_script_refuses_a_root_owned_by_another_user_before_installing() {
+    // Root owns `/usr`, so this needs a test user who is not root.
+    if running_as_root() {
+        return;
+    }
+    let h = InstallHarness::new();
+    let bin_dir = h._temp.path().join("bin");
+    let args = [
+        "--root",
+        "/usr",
+        "--bin-dir",
+        bin_dir.to_str().expect("bin utf8"),
+        "--no-modify-path",
+    ];
+    assert_install_refused(&h, &args, "is owned by root");
+    assert!(!bin_dir.exists(), "no binary may be installed");
+}
