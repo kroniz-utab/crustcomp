@@ -36,4 +36,4 @@ The earlier letter suffix (`0.1.4b-nightly`) is not valid SemVer and cannot be c
 2. Promote `development` to `nightly`, then open a PR from `nightly` to `stable`.
 3. Merge it. The `ci` workflow then tests, builds the static binary, creates the tag `vx.y.z` and publishes the GitHub release with the archive and its `.sha256`. It finishes by installing that release with `install.sh`.
 
-If the tag already exists, the workflow publishes nothing and leaves a warning. Nothing is published from `development` or `nightly`.
+If the tag already exists on another commit, the workflow publishes nothing and leaves a warning. A re-run for the same commit publishes nothing either, but checks the installation again. Nothing is published from `development` or `nightly`.

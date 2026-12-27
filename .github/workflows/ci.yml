@@ -92,7 +92,12 @@ jobs:
       - name: Publish, unless this version is already released
         id: publish
         run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
+          tagged="$(git ls-remote origin "refs/tags/${TAG}" | cut -f 1)"
+          if [ "${tagged}" = "${GITHUB_SHA}" ]; then
+            # A re-run of the release: check the install again, or a failed check would turn green.
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ -n "${tagged}" ]; then
             echo "::warning::${TAG} already exists, nothing published. Raise the version in Cargo.toml to release."
             exit 0
           fi
