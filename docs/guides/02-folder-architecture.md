@@ -135,6 +135,8 @@ When auto-creating the `/dev/shm` directory (`ensure_shm_dir()`), CrustComP open
 
 ## 5. Ownership, Permissions, and Backup Summary
 
+A command that changes the root (for example `init`, `import`, `plugin install`, `enable`, `start`, `stop` and `reload`) must run as the user who owns the root directory. Anyone else, `root` included, is refused before anything changes, and the message names the command to run, for a system install `sudo -u crustcomp crustcomp ...`. `sudo` drops `CRUSTCOMP_ROOT`, so pass `--root` as the message shows. Commands that only read, and `start --foreground` (for containers), skip the check; file permissions still apply to them.
+
 | Path | Managed By | Typical Permissions | Back Up / Track in Git |
 | :--- | :--- | :--- | :--- |
 | `bin/crustcomp` | Installer (`install.sh`) | `0755` | No (reinstallable binary) |
