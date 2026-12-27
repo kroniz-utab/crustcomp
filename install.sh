@@ -3,14 +3,14 @@ set -euo pipefail
 
 # CrustComP one-line installer for Linux x86_64.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch stable
+#   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch development
 
 REPO="kroniz-utab/crustcomp"
 GITHUB_URL="https://github.com/${REPO}"
 GITHUB_API_URL="https://api.github.com/repos/${REPO}"
 
-BRANCH="${CRUSTCOMP_BRANCH:-development}"
+BRANCH="${CRUSTCOMP_BRANCH:-stable}"
 VERSION="${CRUSTCOMP_VERSION:-}"
 CRUSTCOMP_ROOT_DIR="${CRUSTCOMP_ROOT:-${HOME}/.crustcomp}"
 FROM_SOURCE=0
@@ -34,7 +34,7 @@ usage() {
 CrustComP Installer
 
 Options:
-  --branch <name>       Git branch to build from source (default: development; skips /releases/latest unless stable or --version)
+  --branch <name>       Git branch to build from source (default: stable; skips /releases/latest unless stable or --version)
   --version <tag>       Install a specific release tag (falls back to source tag if unavailable)
   --from-source         Skip release check and build directly from source (honors CRUSTCOMP_BUILD_VERSION)
   --source-dir <path>   Build and install from an existing local crustcomp checkout
@@ -235,14 +235,15 @@ try_install_release() {
     done
     [ "${found_asset}" -eq 1 ] || return 1
 
-    if curl_github "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null; then
-        if command -v sha256sum >/dev/null 2>&1; then
-            (
-                cd "${WORK_DIR}"
-                sha256sum -c "$(basename "${archive_path}.sha256")"
-            ) || die "SHA-256 checksum verification failed for ${asset}"
-        fi
-    fi
+    command -v sha256sum >/dev/null 2>&1 \
+        || die "sha256sum not found, cannot verify ${asset}; install it, or build from source with --from-source"
+    curl_github "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null \
+        || die "could not download ${asset}.sha256, cannot verify ${asset}; retry, or build from source with --from-source"
+    # Compare here instead of `sha256sum -c`, which checks whatever file the .sha256 names.
+    expected_sha="$(awk 'NR == 1 { print $1 }' "${archive_path}.sha256")"
+    actual_sha="$(sha256sum "${archive_path}" | awk '{ print $1 }')"
+    [ -n "${actual_sha}" ] && [ "${actual_sha}" = "${expected_sha}" ] \
+        || die "SHA-256 checksum verification failed for ${asset}"
 
     extract_dir="${WORK_DIR}/release"
     mkdir -p "${extract_dir}"

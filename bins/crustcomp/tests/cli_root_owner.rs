@@ -1,7 +1,7 @@
 //! A state-changing command run by a user who does not own the root is refused.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, chown, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -12,9 +12,9 @@ use tempfile::TempDir;
 fn foreign_root() -> (PathBuf, &'static str, TempDir) {
     let temp = TempDir::new().expect("tempdir");
     if fs::metadata(temp.path()).expect("stat").uid() == 0 {
-        // A uid with no passwd entry.
-        chown(temp.path(), Some(3_999_999), None).expect("chown");
-        (temp.path().to_path_buf(), "'#3999999'", temp)
+        // A uid without a passwd entry that is still mapped in a rootless container.
+        chown(temp.path(), Some(65_533), None).expect("chown");
+        (temp.path().to_path_buf(), "'#65533'", temp)
     } else {
         (PathBuf::from("/usr"), "root", temp)
     }
@@ -49,7 +49,10 @@ fn state_changing_command_on_a_foreign_root_is_refused() {
             err.contains(&format!("sudo -u {sudo_user} crustcomp ...")),
             "{err}"
         );
-        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(
+            err.contains(&format!("(with --root {})", path.display())),
+            "{err}"
+        );
     }
 }
 
@@ -64,6 +67,21 @@ fn foreground_start_and_read_only_commands_skip_the_owner_check() {
 
     let out = run(&root, &["status"]);
     assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn status_does_not_say_stopped_when_it_cannot_look() {
+    let temp = TempDir::new().expect("tempdir");
+    let run_dir = temp.path().join("var/run");
+    fs::create_dir_all(&run_dir).expect("mkdir");
+    if fs::metadata(&run_dir).expect("stat").uid() == 0 {
+        return; // root can always look
+    }
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let out = run(temp.path(), &["status"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("cannot check"), "{}", stderr(&out));
 }
 
 #[test]

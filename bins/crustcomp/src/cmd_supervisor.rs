@@ -861,7 +861,11 @@ fn is_unreachable_socket_error(err: &PluginSdkError) -> bool {
 /// `crustcomp status [--json]`
 pub fn run_status(root: &CrustRoot, json: bool) -> Result<(), String> {
     let sock_path = daemon_sock_path(root);
-    let status = if sock_path.exists() {
+    // Another user cannot look into var/run (0700): that is not the same as "stopped".
+    let bound = sock_path
+        .try_exists()
+        .map_err(|e| format!("cannot check {}: {e}", sock_path.display()))?;
+    let status = if bound {
         match send_daemon_request(&sock_path, &DaemonRequest::Status) {
             Ok(resp) => resp.status.unwrap_or(SupervisorStatus {
                 daemon_running: true,

@@ -241,7 +241,8 @@ fn refuse_wrong_user(root: &Path) -> Result<(), String> {
         (name.clone(), name)
     };
     Err(format!(
-        "{} is owned by {name}; run this command as that user: sudo -u {sudo_user} crustcomp ...",
+        "{0} is owned by {name}; run this command as that user: \
+         sudo -u {sudo_user} crustcomp ... (with --root {0})",
         root.display()
     ))
 }

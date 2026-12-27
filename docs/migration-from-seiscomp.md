@@ -99,5 +99,7 @@ Use an `https://` or `ssh://` Marketplace source; plain `http://` is refused unl
 To manage `crustcompd` via `systemd`, generate a unit file configured for your `$CRUSTCOMP_ROOT`:
 
 ```bash
-crustcomp systemd generate --out /etc/systemd/system
+sudo crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
 ```
+
+The system unit runs as the user `crustcomp`. Create that user and give it `$CRUSTCOMP_ROOT` first, as described in [the installation guide](guides/01-installation.md#install-as-a-system-service).
