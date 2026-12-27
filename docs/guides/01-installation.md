@@ -239,12 +239,20 @@ The system unit runs `crustcompd` and its Plugins as the unprivileged user `crus
 
    ```bash
    sudo install -o root -g root -m 0755 "$(command -v crustcomp)" /usr/local/bin/crustcomp
-   sudo useradd --system --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp
+   sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp
    sudo install -d -o crustcomp -g crustcomp /var/lib/crustcomp
    sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp init
    ```
 
-2. Generate the unit and start it:
+2. Install and enable at least one Plugin (see [Installing Plugins](#8-installing-plugins)); `crustcompd` does not start without one:
+
+   ```bash
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp marketplace add <name> <dir-or-url>
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp plugin install <plugin>@<name>
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp enable <plugin>
+   ```
+
+3. Generate the unit and start it:
 
    ```bash
    sudo /usr/local/bin/crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
@@ -299,6 +307,8 @@ systemctl --user status crustcompd.service
    ```
 
    Because `crustcomp init` preserves existing `etc/global.toml`, `etc/plugins/`, `etc/bindings/`, and `etc/inventory/` files, your configuration stays intact.
+
+   A system service runs `/usr/local/bin/crustcomp`: copy the new binary there with the `install` command from [Install as a System Service](#install-as-a-system-service), and use `sudo systemctl stop` and `start crustcompd.service` instead of steps 1 and 3.
 
 3. Verify the updated binary and restart `crustcompd`:
 

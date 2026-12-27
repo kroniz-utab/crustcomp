@@ -33,7 +33,7 @@ pub fn run(root: &CrustRoot, command: SystemdCommands) -> Result<(), String> {
             if !user {
                 if !user_exists(SERVICE_USER) {
                     return Err(format!(
-                        "user '{SERVICE_USER}' does not exist; create it first: sudo useradd --system --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin {SERVICE_USER}"
+                        "user '{SERVICE_USER}' does not exist; create it first: sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin {SERVICE_USER}"
                     ));
                 }
                 let meta = fs::metadata(&exe)

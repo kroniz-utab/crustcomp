@@ -404,7 +404,7 @@ fn systemd_generate_system_unit_fails_without_the_service_user() {
     let stderr = String::from_utf8_lossy(&res.stderr);
     assert!(!res.status.success());
     assert!(
-        stderr.contains("sudo useradd --system --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp"),
+        stderr.contains("sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp"),
         "got:\n{stderr}"
     );
     assert!(res.stdout.is_empty());
