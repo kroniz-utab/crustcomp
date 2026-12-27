@@ -7,7 +7,7 @@ use crustcomp_sdk::ipc::{IPC_PROTO_MAJOR, IPC_PROTO_MINOR};
 use crustcomp_sdk::marketplace::{
     CORE_API_VERSION, CatalogPluginEntry, MarketplaceCatalog, MarketplaceMeta, PluginArchiveInput,
     PluginManifest, TARGET_ARCH, TARGET_OS, build_plugin_archive_bytes, sha256_hex,
-    validate_identifier, validate_plugin_name, validate_relative_path,
+    validate_plugin_name, validate_plugin_version, validate_relative_path,
 };
 
 /// Options controlling `crustcomp plugin new` and MCP `scaffold_plugin`.
@@ -105,7 +105,7 @@ pub fn pack_plugin(
     let manifest =
         PluginManifest::from_toml_str(&manifest_path, &manifest_raw).map_err(|e| e.to_string())?;
     validate_plugin_name(&manifest.name).map_err(|e| e.to_string())?;
-    validate_identifier("version", &manifest.version).map_err(|e| e.to_string())?;
+    validate_plugin_version(&manifest.version).map_err(|e| e.to_string())?;
     let entrypoint_rel =
         validate_relative_path("entrypoint", &manifest.entrypoint).map_err(|e| e.to_string())?;
 
@@ -584,5 +584,30 @@ mod tests {
             !outside_dir.join("pwn.tar.zst").exists(),
             "traversed archive path must not be created"
         );
+    }
+
+    #[test]
+    fn pack_plugin_requires_semver_version() {
+        let temp = TempDir::new().expect("tempdir");
+        let bin_path = temp.path().join("bin");
+        fs::write(&bin_path, b"#!/bin/sh\n").expect("write dummy bin");
+        let out = temp.path().join("out.tar.zst");
+        let pack_version = |version: &str| {
+            let mut manifest = build_plugin_manifest("myplugin");
+            manifest.version = version.to_string();
+            fs::write(
+                temp.path().join("plugin.toml"),
+                manifest.to_toml_string().expect("serialize manifest"),
+            )
+            .expect("write plugin.toml");
+            pack_plugin(temp.path(), Some(&bin_path), Some(&out))
+        };
+
+        let err = pack_version("0.1.4b-nightly").expect_err("letter suffix is not SemVer");
+        assert!(err.contains("such as 0.1.4"), "no example in: {err}");
+        assert!(!out.exists(), "refused pack must not write an archive");
+
+        pack_version("0.1.4-nightly.2").expect("SemVer pre-release packs");
+        assert!(out.exists());
     }
 }

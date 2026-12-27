@@ -7,6 +7,8 @@ description: Author, package, and verify out-of-process CrustComP Plugins and Ma
 
 Use this guide when building or validating an out-of-process CrustComP **Plugin** or **Marketplace** repository (ADR-0001 through ADR-0011).
 
+**The Plugin contract:** a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health` on the control socket (`var/run/<plugin>.sock`). `crustcomp-sdk` is the official way to meet it; any language may be used. A wrong manifest or version is refused at install. A Plugin that never answers `Health` keeps running, but after 30 s `crustcomp status` reports it (`contract=unmet`, `contract_unmet` in `--json`) and its log gets one warning per start. A Plugin that opens its control socket but never replies is treated as hung and restarted. The contract covers compatibility, not safety: a Plugin that meets it can still do harm.
+
 ## 1. Quick Scaffolding
 
 Generate a ready-to-build Plugin or Marketplace skeleton directly with `crustcomp`:
@@ -41,6 +43,8 @@ dependencies = []
 provides = []       # e.g. ["event-store"] for event/catalog providers
 consumes = []       # e.g. ["event-store"] for event/catalog consumers
 ```
+
+`version` must be SemVer (such as `0.1.4` or `0.1.4-nightly.2`), or `plugin pack` refuses it.
 
 Pre-install compatibility gate enforced by `crustcomp plugin install`:
 - `os` must match `"linux"`, `arch` must match `"x86_64"` (ADR-0005).

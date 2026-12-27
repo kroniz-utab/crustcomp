@@ -331,6 +331,8 @@ systemctl --user status crustcompd.service
 
 ## 8. Installing Plugins
 
+Every Plugin must meet the Plugin contract: a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health` on the control socket. `crustcomp-sdk` is the official way to meet it, but any language may be used. A wrong manifest or version is refused at install; a Plugin that never answers `Health` keeps running, but `crustcomp status` reports it. The contract covers compatibility, not safety: a Plugin that meets it can still do harm.
+
 Functional **Plugins** are distributed separately through **Marketplaces** or local `.tar.zst` archives:
 
 ```bash
