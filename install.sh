@@ -239,10 +239,11 @@ try_install_release() {
         || die "sha256sum not found, cannot verify ${asset}; install it, or build from source with --from-source"
     curl_github "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null \
         || die "could not download ${asset}.sha256, cannot verify ${asset}; retry, or build from source with --from-source"
-    (
-        cd "${WORK_DIR}"
-        sha256sum -c "$(basename "${archive_path}.sha256")"
-    ) || die "SHA-256 checksum verification failed for ${asset}"
+    # Compare here instead of `sha256sum -c`, which checks whatever file the .sha256 names.
+    expected_sha="$(awk 'NR == 1 { print $1 }' "${archive_path}.sha256")"
+    actual_sha="$(sha256sum "${archive_path}" | awk '{ print $1 }')"
+    [ -n "${actual_sha}" ] && [ "${actual_sha}" = "${expected_sha}" ] \
+        || die "SHA-256 checksum verification failed for ${asset}"
 
     extract_dir="${WORK_DIR}/release"
     mkdir -p "${extract_dir}"

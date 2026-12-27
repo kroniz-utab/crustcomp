@@ -720,12 +720,22 @@ fn installation_docs_align_with_musl_target_triple() {
 
 #[test]
 fn install_script_aborts_on_release_sha256_mismatch_without_installing() {
+    assert_sha256_refused(
+        "0000000000000000000000000000000000000000000000000000000000000000  crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz\n",
+    );
+    // A valid line for some other file, here the empty /dev/null.
+    assert_sha256_refused(
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /dev/null\n",
+    );
+}
+
+fn assert_sha256_refused(sha256_file: &str) {
     let h = InstallHarness::new();
     h.create_release_musl_tarball("0.1.0", "0.1.0");
     fs::write(
         h.releases_dir
             .join("crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"),
-        "0000000000000000000000000000000000000000000000000000000000000000  crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz\n",
+        sha256_file,
     )
     .expect("overwrite bad sha256");
 
