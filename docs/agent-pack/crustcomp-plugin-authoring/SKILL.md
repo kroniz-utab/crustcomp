@@ -42,6 +42,8 @@ provides = []       # e.g. ["event-store"] for event/catalog providers
 consumes = []       # e.g. ["event-store"] for event/catalog consumers
 ```
 
+`version` must be SemVer (such as `0.1.4` or `0.1.4-nightly.2`), or `plugin pack` refuses it.
+
 Pre-install compatibility gate enforced by `crustcomp plugin install`:
 - `os` must match `"linux"`, `arch` must match `"x86_64"` (ADR-0005).
 - `crustcomp_api` is a `semver` requirement matched against Core API version `0.1.0`.
