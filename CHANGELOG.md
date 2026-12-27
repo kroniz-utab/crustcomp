@@ -20,6 +20,7 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 
 ### Security
 
+- The generated system service runs as the unprivileged user `crustcomp`, which you must create first, with `NoNewPrivileges` and `ProtectSystem=full`. The `--user` service sets `NoNewPrivileges`. `systemd generate` warns when the binary is writable by anyone but root.
 - Plugin archives are checked against their SHA-256 digest, and against an Ed25519 signature when the Marketplace publishes a key. The key is pinned when the Marketplace is added.
 - HTTPS downloads never follow a redirect to plain HTTP.
 - Unencrypted sources and archive URLs are refused, except on loopback; `--allow-insecure` accepts them from a signed Marketplace only.
@@ -31,4 +32,3 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 
 - Linux `x86_64` only.
 - Plugin logs are not rotated by CrustComP.
-- The generated system service runs as root.

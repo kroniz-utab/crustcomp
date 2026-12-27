@@ -279,7 +279,7 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().join("root");
 
-    let stdout_res = run_cli(Some(&root), &["systemd", "generate"]);
+    let stdout_res = run_cli(Some(&root), &["systemd", "generate", "--user"]);
     assert!(
         stdout_res.status.success(),
         "systemd generate failed: stderr={}",
@@ -296,7 +296,9 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     assert!(unit.contains("ExecReload="));
     assert!(unit.contains("reload"));
     assert!(unit.contains("Restart=on-failure"));
-    assert!(unit.contains("WantedBy=multi-user.target"));
+    assert!(unit.contains("NoNewPrivileges=yes"));
+    assert!(!unit.contains("User="));
+    assert!(unit.contains("WantedBy=default.target"));
 
     let out_dir = tmp.path().join("systemd-units");
     let file_res = run_cli(
@@ -326,7 +328,7 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     // Control characters (\n, \r) in CRUSTCOMP_ROOT must be rejected to block unit injection
     for bad_suffix in ["bad\nExecStartPre=/bin/evil", "bad\rExecStartPre=/bin/evil"] {
         let bad_root = tmp.path().join(bad_suffix);
-        let bad_res = run_cli(Some(&bad_root), &["systemd", "generate"]);
+        let bad_res = run_cli(Some(&bad_root), &["systemd", "generate", "--user"]);
         assert!(
             !bad_res.status.success(),
             "systemd generate must reject control char root {bad_suffix:?}"
@@ -346,7 +348,7 @@ fn systemd_generate_quotes_env_and_escapes_percent_in_paths() {
     let out = Command::new(&copied_bin)
         .arg("--root")
         .arg(&root)
-        .args(["systemd", "generate"])
+        .args(["systemd", "generate", "--user"])
         .output()
         .expect("run copied crustcomp systemd generate");
     assert!(
@@ -374,6 +376,39 @@ fn systemd_generate_quotes_env_and_escapes_percent_in_paths() {
         unit.contains(&format!("ExecStop=\"{expected_bin}\" stop")),
         "unexpected unit:\n{unit}"
     );
+}
+
+#[test]
+fn systemd_generate_system_unit_fails_without_the_service_user() {
+    let has_user = Command::new("id")
+        .args(["-u", "crustcomp"])
+        .output()
+        .expect("run id")
+        .status
+        .success();
+    if has_user {
+        return;
+    }
+    let tmp = TempDir::new().expect("tempdir");
+    let out_dir = tmp.path().join("units");
+
+    let res = run_cli(
+        Some(&tmp.path().join("root")),
+        &[
+            "systemd",
+            "generate",
+            "--out",
+            out_dir.to_str().expect("utf8 out_dir"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(!res.status.success());
+    assert!(
+        stderr.contains("sudo useradd --system --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp"),
+        "got:\n{stderr}"
+    );
+    assert!(res.stdout.is_empty());
+    assert!(!out_dir.exists(), "nothing may be written");
 }
 
 #[test]

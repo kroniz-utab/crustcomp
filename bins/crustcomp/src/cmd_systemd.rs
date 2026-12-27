@@ -1,8 +1,12 @@
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use crustcomp_sdk::config::CrustRoot;
+
+const SERVICE_USER: &str = "crustcomp";
 
 /// `crustcomp systemd` subcommands.
 #[derive(Debug, Subcommand)]
@@ -26,6 +30,22 @@ pub fn run(root: &CrustRoot, command: SystemdCommands) -> Result<(), String> {
                 .map_err(|e| format!("failed to resolve current crustcomp executable: {e}"))?;
             let unit = render_systemd_unit(root, &exe, user)?;
 
+            if !user {
+                if !user_exists(SERVICE_USER) {
+                    return Err(format!(
+                        "user '{SERVICE_USER}' does not exist; create it first: sudo useradd --system --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin {SERVICE_USER}"
+                    ));
+                }
+                let meta = fs::metadata(&exe)
+                    .map_err(|e| format!("failed to inspect {}: {e}", exe.display()))?;
+                if writable_by_non_root(meta.uid(), meta.mode()) {
+                    eprintln!(
+                        "warning: {} is writable by users other than root; install it as a root-owned file without group or other write permission",
+                        exe.display()
+                    );
+                }
+            }
+
             match out {
                 Some(dir) => {
                     fs::create_dir_all(&dir)
@@ -42,6 +62,15 @@ pub fn run(root: &CrustRoot, command: SystemdCommands) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn user_exists(name: &str) -> bool {
+    // SAFETY: `name` is NUL-terminated and the returned pointer is only compared with null.
+    CString::new(name).is_ok_and(|name| unsafe { !libc::getpwnam(name.as_ptr()).is_null() })
+}
+
+fn writable_by_non_root(uid: u32, mode: u32) -> bool {
+    uid != 0 || mode & 0o022 != 0
 }
 
 /// Render a systemd unit file for `crustcompd` configured with `CRUSTCOMP_ROOT`.
@@ -61,6 +90,16 @@ pub fn render_systemd_unit(
         "multi-user.target"
     };
 
+    // No PrivateTmp: it can break FIFOs that Plugins share with other processes in /tmp.
+    let (account, protect) = if user {
+        (String::new(), "")
+    } else {
+        (
+            format!("User={SERVICE_USER}\nGroup={SERVICE_USER}\n"),
+            "ProtectSystem=full\n",
+        )
+    };
+
     Ok(format!(
         "\
 [Unit]
@@ -70,7 +109,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-UMask=0077
+{account}NoNewPrivileges=yes
+{protect}UMask=0077
 Environment={env_assignment}
 ExecStart={bin_str} start --foreground
 ExecReload={bin_str} reload
@@ -148,6 +188,43 @@ mod tests {
             "unexpected unit:\n{unit}"
         );
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn render_systemd_unit_sandboxes_the_system_and_user_units() {
+        let root = CrustRoot::from_path("/var/lib/crustcomp").expect("root");
+        let bin = Path::new("/usr/local/bin/crustcomp");
+
+        let system = render_systemd_unit(&root, bin, false).expect("render unit");
+        for line in [
+            "User=crustcomp",
+            "Group=crustcomp",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=full",
+        ] {
+            assert!(system.lines().any(|l| l == line), "no {line}:\n{system}");
+        }
+
+        let user = render_systemd_unit(&root, bin, true).expect("render unit");
+        assert!(user.lines().any(|l| l == "NoNewPrivileges=yes"), "{user}");
+        for key in ["User=", "Group=", "ProtectSystem="] {
+            assert!(!user.contains(key), "{key} in --user unit:\n{user}");
+        }
+        assert!(!format!("{system}{user}").contains("PrivateTmp"));
+    }
+
+    #[test]
+    fn user_exists_looks_up_the_account_database() {
+        assert!(user_exists("root"));
+        assert!(!user_exists("crustcomp-no-such-user"));
+    }
+
+    #[test]
+    fn writable_by_non_root_checks_owner_and_write_bits() {
+        assert!(!writable_by_non_root(0, 0o100755));
+        assert!(writable_by_non_root(1000, 0o100755));
+        assert!(writable_by_non_root(0, 0o100775));
+        assert!(writable_by_non_root(0, 0o100757));
     }
 
     #[test]

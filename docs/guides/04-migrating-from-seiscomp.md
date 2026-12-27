@@ -210,9 +210,11 @@ Verify:
 
 ### Cutover Checklist
 
-1. Generate the `systemd` unit pinned to your target `$CRUSTCOMP_ROOT` (see [01-installation.md](01-installation.md)):
+1. Create the service user `crustcomp`, give it your target `$CRUSTCOMP_ROOT`, and generate the `systemd` unit pinned to that root (see [01-installation.md](01-installation.md#install-as-a-system-service)):
    ```bash
-   crustcomp --root /srv/crustcomp systemd generate --out /etc/systemd/system
+   sudo useradd --system --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp
+   sudo chown -R crustcomp:crustcomp /srv/crustcomp
+   sudo crustcomp --root /srv/crustcomp systemd generate --out /etc/systemd/system
    ```
 2. Verify that `crustcomp inventory sync` (add `--with-responses` if serving response metadata) and `crustcomp config show` succeed cleanly with zero errors.
 3. On a staging host or maintenance window, start `crustcompd`, inspect `crustcomp status`, and tail `crustcomp logs <name>`.
