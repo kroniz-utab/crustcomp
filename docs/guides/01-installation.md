@@ -13,7 +13,7 @@ The release binary is statically linked, so it does not depend on the distributi
 - `bash` (on Alpine: `apk add bash curl`)
 - `curl`
 - `tar`
-- `sha256sum` (optional, used to verify release checksums when present)
+- `sha256sum` (verifies the release archive; a source build does not need it)
 
 ### Additional Requirements for Building from Source
 
@@ -32,14 +32,14 @@ If no matching prebuilt release archive is available, or if you pass `--from-sou
 Run the official installer script from the repository:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
 ```
 
-This installs the latest stable release. Without `--branch stable`, the script builds the `development` branch from source.
+This installs the latest stable release. To build the `development` branch from source, pass `--branch development`.
 
 `install.sh`:
 
-1. When `--branch stable` or `--version <tag>` is selected (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive (and verifies `.sha256` if `sha256sum` is available).
+1. On the `stable` branch (the default) or with `--version <tag>` (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive. It installs the archive only after verifying its SHA-256, and stops with nothing installed if `sha256sum` is missing or the `.sha256` file cannot be downloaded.
 2. For non-`stable` branches (`development`, `nightly`) without `--version`, or when no prebuilt release is found, skips `/releases/latest` lookup on non-`stable` branches, downloads source from the selected branch/tag, and compiles `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set appropriately for the channel or tag.
 3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`.
 4. Runs `crustcomp --root "$CRUSTCOMP_ROOT" init`.
@@ -50,16 +50,19 @@ This installs the latest stable release. Without `--branch stable`, the script b
 
 ```bash
 # Install the latest stable release
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
+
+# Build the development branch from source
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch development
 
 # Install a specific release tag (falls back to building that tag from source if no binary asset exists)
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --version v0.1.0
 
 # Force building from source instead of checking prebuilt releases
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --from-source
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --from-source
 
 # Custom root directory and binary path
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- \
   --root /var/lib/crustcomp \
   --bin-dir /usr/local/bin
 ```
@@ -68,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/i
 
 | CLI Flag | Environment Variable | Default | Behavior |
 | :--- | :--- | :--- | :--- |
-| `--branch <name>` | `CRUSTCOMP_BRANCH` | `development` | Git branch used when building from source (non-`stable` branches skip `/releases/latest` unless `--version` is passed) |
+| `--branch <name>` | `CRUSTCOMP_BRANCH` | `stable` | Git branch used when building from source (non-`stable` branches skip `/releases/latest` unless `--version` is passed) |
 | `--version <tag>` | `CRUSTCOMP_VERSION` | Latest release (on `stable`) | Specific release tag to download or build from source |
 | `--from-source` | _(none)_ | Off (`0`) | Skip release lookup and build `--release --locked` from source |
 | `--source-dir <path>` | `CRUSTCOMP_SRC_DIR` | _(unset)_ | Build and install from an existing local checkout (implies `--from-source`) |
@@ -95,7 +98,7 @@ cd crustcomp
 ./install.sh --source-dir .
 ```
 
-You can combine `--source-dir .` with `--root` and `--bin-dir`, for example:
+In a checkout of the `development` branch, add `--branch development`, so that `crustcomp version` shows `-dev`. You can combine `--source-dir .` with `--root` and `--bin-dir`, for example:
 
 ```bash
 ./install.sh --source-dir . --root /opt/crustcomp-data --bin-dir /usr/local/bin
@@ -205,7 +208,7 @@ CrustComP generates a ready-to-use `systemd` unit file (`crustcompd.service`) pi
 crustcomp systemd generate
 ```
 
-Generated output looks like this:
+The preview of the system unit needs the user `crustcomp` (see [Install as a System Service](#install-as-a-system-service)). Its output looks like this:
 
 ```ini
 [Unit]
@@ -215,11 +218,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=crustcomp
+Group=crustcomp
+NoNewPrivileges=yes
+ProtectSystem=full
 UMask=0077
-Environment="CRUSTCOMP_ROOT=/home/user/.crustcomp"
-ExecStart=/home/user/.local/bin/crustcomp start --foreground
-ExecReload=/home/user/.local/bin/crustcomp reload
-ExecStop=/home/user/.local/bin/crustcomp stop
+Environment="CRUSTCOMP_ROOT=/var/lib/crustcomp"
+ExecStart=/usr/local/bin/crustcomp start --foreground
+ExecReload=/usr/local/bin/crustcomp reload
+ExecStop=/usr/local/bin/crustcomp stop
 Restart=on-failure
 RestartSec=2
 
@@ -229,16 +236,53 @@ WantedBy=multi-user.target
 
 ### Install as a System Service
 
-```bash
-sudo crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
-sudo systemctl daemon-reload
-sudo systemctl enable --now crustcompd.service
-sudo systemctl status crustcompd.service
+The system unit runs `crustcompd` and its Plugins as the unprivileged user `crustcomp`. `ProtectSystem=full` makes `/usr`, `/boot` and `/etc` read-only for them. Any other directory they write to, such as an archive outside the root, must be writable by `crustcomp`.
+
+1. Put the binary where only root can change it (`systemd generate` warns otherwise), then create the user and its root directory:
+
+   ```bash
+   sudo install -o root -g root -m 0755 "$(command -v crustcomp)" /usr/local/bin/crustcomp
+   sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp
+   sudo install -d -o crustcomp -g crustcomp /var/lib/crustcomp
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp init
+   ```
+
+2. Install and enable at least one Plugin (see [Installing Plugins](#8-installing-plugins)); `crustcompd` does not start without one:
+
+   ```bash
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp marketplace add <name> <dir-or-url>
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp plugin install <plugin>@<name>
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp enable <plugin>
+   ```
+
+3. Generate the unit and start it:
+
+   ```bash
+   sudo /usr/local/bin/crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now crustcompd.service
+   sudo systemctl status crustcompd.service
+   ```
+
+Run later commands for this root as the same user, for example `sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp status`.
+
+#### Extra Permissions
+
+Grant what a Plugin needs in a drop-in file, so that generating the unit again keeps it. Create `/etc/systemd/system/crustcompd.service.d/override.conf` with only the lines you need:
+
+```ini
+[Service]
+# Serial devices such as /dev/ttyUSB0
+SupplementaryGroups=dialout
+# Ports below 1024 (needs systemd 229 or newer)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ```
+
+Then run `sudo systemctl daemon-reload && sudo systemctl restart crustcompd.service`.
 
 ### Install as a User Service
 
-Pass `--user` to target `WantedBy=default.target` instead of `multi-user.target`:
+Pass `--user` to target `WantedBy=default.target` instead of `multi-user.target`. The user unit has no `User=`, `Group=` or `ProtectSystem=` line, only `NoNewPrivileges=yes`:
 
 ```bash
 crustcomp systemd generate --user --out "$HOME/.config/systemd/user"
@@ -262,10 +306,12 @@ systemctl --user status crustcompd.service
 2. Re-run `install.sh` with your target channel, version, or `--source-dir`:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
+   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
    ```
 
    Because `crustcomp init` preserves existing `etc/global.toml`, `etc/plugins/`, `etc/bindings/`, and `etc/inventory/` files, your configuration stays intact.
+
+   A system service runs `/usr/local/bin/crustcomp`: copy the new binary there with the `install` command from [Install as a System Service](#install-as-a-system-service), and use `sudo systemctl stop` and `start crustcompd.service` instead of steps 1 and 3.
 
 3. Verify the updated binary and restart `crustcompd`:
 
