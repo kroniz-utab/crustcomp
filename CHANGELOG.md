@@ -36,4 +36,5 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 ### Known limitations
 
 - Linux `x86_64` only.
+- The system service is tested in containers with a stand-in for `systemctl`, not yet on a host that runs systemd.
 - Plugin logs are not rotated by CrustComP; the installation guide has a `logrotate` example.
