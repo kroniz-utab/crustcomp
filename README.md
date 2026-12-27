@@ -9,14 +9,14 @@ This repository (`kroniz-utab/crustcomp`) holds the agnostic **core platform** (
 On Linux `x86_64`, run the public installer:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
 ```
 
-To track the `stable` branch or install from a specific tag/source checkout:
+This installs the latest [release](https://github.com/kroniz-utab/crustcomp/releases). To build the `development` branch, or force a source build:
 
 ```bash
-# Install from the stable branch
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch stable
+# Build the development branch from source
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
 
 # Force building from source (bootstraps minimal rustup if cargo is missing)
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --from-source
@@ -146,6 +146,7 @@ cargo test --workspace
 
 - [Core Guides](docs/guides/README.md): Installation from zero, folder architecture, TOML configuration, SeisComP migration, and configuration recommendations
 - [Migrating from SeisComP](docs/migration-from-seiscomp.md) — Converting `.cfg`, `etc/key/`, and `etc/inventory/` into CrustComP
+- [Changelog](CHANGELOG.md) — What changed in each release
 - [Dependency Footprint](docs/dependency-footprint.md) — crates.io SDK dependency source map and crate-level bug ticket routing
 - [Glossary](GLOSSARY.md) — Canonical domain terms (`Plugin`, `Marketplace`, `Bundle`, `Supervisor`, `Inventory`, `Station Binding`, `Binding Profile`, `Orchestrator`, `Assignment`, `Scope`)
 - [Architecture & Roadmap](docs/PLAN.md) — Core workspace design and phased plan
