@@ -92,6 +92,8 @@ crustcomp start
 crustcomp status
 ```
 
+Use an `https://` or `ssh://` Marketplace source; plain `http://` is refused unless it is loopback or a signed Marketplace with `--allow-insecure`.
+
 To manage `crustcompd` via `systemd`, generate a unit file configured for your `$CRUSTCOMP_ROOT`:
 
 ```bash

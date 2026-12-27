@@ -91,7 +91,11 @@ cargo test --workspace
    crustcomp plugin list
    ```
 
-   `crustcomp plugin install` (and `plugin upgrade`) verifies each archive's SHA-256 digest, its Ed25519 signature against the Marketplace's pinned `public_key` when configured, catalog-to-`plugin.toml` identity, and platform/API/IPC/dependency compatibility. Passing `--force` skips all of these checks (and overwrites an existing install); never use `--force` with archives or Marketplaces from an untrusted or possibly compromised source.
+   `crustcomp plugin install` (and `plugin upgrade`) checks a Marketplace archive's SHA-256 digest, its Ed25519 signature against the Marketplace's pinned `public_key` when there is one, the match between catalog and `plugin.toml`, and platform, API, IPC and dependency compatibility. A Marketplace without a `public_key` is unsigned: `marketplace add`, `plugin install` and `plugin upgrade` print a warning.
+
+   - `--force` overwrites an existing install (`install`) and skips the platform, API, IPC and dependency checks. It never skips the SHA-256, signature or catalog checks, and does not allow a downgrade. A local `.tar.zst` archive has no catalog, so it has no SHA-256 or signature check at all: install only archives you trust.
+   - `--allow-downgrade` accepts a Marketplace version that is lower than the installed one, or cannot be compared with it (for example the old letter suffix `0.1.4b-nightly`). Local archives are not checked for this.
+   - `http://`, `git://`, `git+http://` and `ftp://` sources and archive URLs are refused, except on loopback. `--allow-insecure` (on `marketplace add`, `marketplace update`, `plugin install` and `plugin upgrade`) accepts them from a signed Marketplace only. A Marketplace already registered over such a URL must use that flag, or be removed and added again with an encrypted one.
 
 3. **Load Inventory and inspect resolved configuration:**
 

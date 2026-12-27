@@ -22,6 +22,10 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 
 - Plugin archives are checked against their SHA-256 digest, and against an Ed25519 signature when the Marketplace publishes a key. The key is pinned when the Marketplace is added.
 - HTTPS downloads never follow a redirect to plain HTTP.
+- Unencrypted sources and archive URLs are refused, except on loopback; `--allow-insecure` accepts them from a signed Marketplace only.
+- `plugin install` and `plugin upgrade` refuse a lower or incomparable Plugin version without `--allow-downgrade`.
+- `--force` never skips the SHA-256, signature or catalog checks of a Marketplace.
+- Adding, installing or upgrading from an unsigned Marketplace prints a warning.
 
 ### Known limitations
 

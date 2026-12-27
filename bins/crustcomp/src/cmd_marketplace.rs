@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use crustcomp_sdk::config::CrustRoot;
 use crustcomp_sdk::marketplace::{
-    add_marketplace, escape_control, install_target, list_installed_plugins, list_marketplaces,
-    remove_marketplace, remove_plugin, search_plugins, update_marketplaces, upgrade_target,
+    InstallOptions, add_marketplace_with, escape_control, install_target_with,
+    list_installed_plugins, list_marketplaces, remove_marketplace, remove_plugin, search_plugins,
+    update_marketplaces_with, upgrade_target_with,
 };
 
 use crate::cmd_scaffold::{ScaffoldOptions, pack_plugin, scaffold_project};
@@ -18,6 +19,9 @@ pub enum MarketplaceCommands {
         name: String,
         /// Directory path, file:// URL, http(s):// URL, or Git repository URL
         source: String,
+        /// Accept an unencrypted source or archive URL, only from a signed Marketplace
+        #[arg(long)]
+        allow_insecure: bool,
     },
     /// List registered Marketplaces
     List,
@@ -25,12 +29,36 @@ pub enum MarketplaceCommands {
     Update {
         /// Optional Marketplace name (updates all registered Marketplaces when omitted)
         name: Option<String>,
+        /// Accept an unencrypted source or archive URL, only from a signed Marketplace
+        #[arg(long)]
+        allow_insecure: bool,
     },
     /// Unregister a Marketplace and remove its cached catalog
     Remove {
         /// Marketplace alias name
         name: String,
     },
+}
+
+/// Trust opt-ins shared by `plugin install` and `plugin upgrade`.
+#[derive(Debug, Args)]
+pub struct TrustArgs {
+    /// Accept a Marketplace version that is lower than, or not comparable with, the installed one
+    #[arg(long)]
+    allow_downgrade: bool,
+    /// Accept an unencrypted source or archive URL, only from a signed Marketplace
+    #[arg(long)]
+    allow_insecure: bool,
+}
+
+impl TrustArgs {
+    fn options(&self, force: bool) -> InstallOptions {
+        InstallOptions {
+            force,
+            allow_downgrade: self.allow_downgrade,
+            allow_insecure: self.allow_insecure,
+        }
+    }
 }
 
 /// `crustcomp plugin` subcommands for searching, installing, upgrading, and removing Plugins.
@@ -48,19 +76,25 @@ pub enum PluginCommands {
         /// Install every Plugin in the named Bundle from the target Marketplace
         #[arg(long)]
         bundle: bool,
-        /// Skip SHA-256, signature, manifest, and compatibility checks (also overwrites existing installs).
-        /// Never use with archives or Marketplaces from an untrusted or possibly compromised source.
+        /// Overwrite an existing install and skip platform, API, IPC and dependency checks. Never
+        /// skips a Marketplace's SHA-256, signature or catalog-to-manifest checks, and does not
+        /// replace --allow-downgrade. A local archive has no catalog to be checked against
         #[arg(long)]
         force: bool,
+        #[command(flatten)]
+        trust: TrustArgs,
     },
     /// Upgrade an installed Plugin (<name>@<marketplace> or <path.tar.zst>) while preserving overrides
     Upgrade {
         /// Target specifier (<name>@<marketplace> or <path.tar.zst>)
         target: String,
-        /// Skip SHA-256, signature, manifest, and compatibility checks.
-        /// Never use with archives or Marketplaces from an untrusted or possibly compromised source.
+        /// Skip platform, API, IPC and dependency checks. Never skips a Marketplace's SHA-256,
+        /// signature or catalog-to-manifest checks, and does not replace --allow-downgrade.
+        /// A local archive has no catalog to be checked against
         #[arg(long)]
         force: bool,
+        #[command(flatten)]
+        trust: TrustArgs,
     },
     /// Remove an installed Plugin while preserving etc/plugins/<name>.toml
     Remove {
@@ -143,8 +177,16 @@ pub enum PluginCommands {
 /// Execute a `crustcomp marketplace` subcommand against `$CRUSTCOMP_ROOT`.
 pub fn run_marketplace(root: &CrustRoot, command: MarketplaceCommands) -> Result<(), String> {
     match command {
-        MarketplaceCommands::Add { name, source } => {
-            let entry = add_marketplace(root, &name, &source).map_err(|e| e.to_string())?;
+        MarketplaceCommands::Add {
+            name,
+            source,
+            allow_insecure,
+        } => {
+            let entry = add_marketplace_with(root, &name, &source, allow_insecure)
+                .map_err(|e| e.to_string())?;
+            if entry.public_key.is_none() {
+                warn_unsigned(&entry.name);
+            }
             println!(
                 "Added marketplace '{}' ({}: {})",
                 entry.name,
@@ -162,8 +204,12 @@ pub fn run_marketplace(root: &CrustRoot, command: MarketplaceCommands) -> Result
                 }
             }
         }
-        MarketplaceCommands::Update { name } => {
-            let updated = update_marketplaces(root, name.as_deref()).map_err(|e| e.to_string())?;
+        MarketplaceCommands::Update {
+            name,
+            allow_insecure,
+        } => {
+            let updated = update_marketplaces_with(root, name.as_deref(), allow_insecure)
+                .map_err(|e| e.to_string())?;
             if updated.is_empty() {
                 println!("No marketplaces registered.");
             } else {
@@ -178,6 +224,33 @@ pub fn run_marketplace(root: &CrustRoot, command: MarketplaceCommands) -> Result
         }
     }
     Ok(())
+}
+
+fn warn_unsigned(marketplace: &str) {
+    eprintln!(
+        "warning: marketplace '{marketplace}' is unsigned (no pinned public_key): \
+         its Plugin archives are not signature-checked"
+    );
+}
+
+/// Warn before installing from an unsigned Marketplace. Local archives and unknown Marketplaces
+/// stay silent; the SDK reports the latter.
+fn warn_if_unsigned_target(root: &CrustRoot, target: &str, bundle: bool) {
+    // Same rule as the SDK for what is a local archive.
+    if !bundle && (target.ends_with(".tar.zst") || target.contains('/')) {
+        return;
+    }
+    let Some((_, name)) = target.split_once('@') else {
+        return;
+    };
+    let unsigned = list_marketplaces(root).is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|m| m.name == name && m.public_key.is_none())
+    });
+    if unsigned {
+        warn_unsigned(name);
+    }
 }
 
 /// Execute a `crustcomp plugin` subcommand against `$CRUSTCOMP_ROOT`.
@@ -206,9 +279,11 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
             target,
             bundle,
             force,
+            trust,
         } => {
-            let installed =
-                install_target(root, &target, bundle, force).map_err(|e| e.to_string())?;
+            warn_if_unsigned_target(root, &target, bundle);
+            let installed = install_target_with(root, &target, bundle, &trust.options(force))
+                .map_err(|e| e.to_string())?;
             for item in installed {
                 let verb = if item.upgraded {
                     "Upgraded"
@@ -221,8 +296,14 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                 );
             }
         }
-        PluginCommands::Upgrade { target, force } => {
-            let upgraded = upgrade_target(root, &target, force).map_err(|e| e.to_string())?;
+        PluginCommands::Upgrade {
+            target,
+            force,
+            trust,
+        } => {
+            warn_if_unsigned_target(root, &target, false);
+            let upgraded = upgrade_target_with(root, &target, &trust.options(force))
+                .map_err(|e| e.to_string())?;
             println!(
                 "Upgraded plugin '{}' to v{}",
                 upgraded.record.name, upgraded.record.version
