@@ -6,7 +6,7 @@ This guide walks through installing the CrustComP core platform (`crustcomp` CLI
 
 CrustComP core supports **Linux `x86_64`** (`x86_64` / `amd64`, target triple `x86_64-unknown-linux-musl`). The installer exits with an error on other operating systems or CPU architectures.
 
-The release binary is statically linked, so it does not depend on the distribution's C library. CI starts and stops `crustcompd` with it on Alpine 3, Debian 11, Ubuntu 24.04, AlmaLinux 8, CentOS 7 and openSUSE Leap 15. Those runs share one modern kernel. The oldest kernel CrustComP is known to run on is 3.10 (CentOS 7).
+The release binary is statically linked, so it does not depend on the distribution's C library. CI starts and stops `crustcompd` with it on Alpine 3, Debian 11, Ubuntu 24.04, AlmaLinux 8, CentOS 7 and openSUSE Leap 15. Those runs share one modern kernel, so they do not test older kernel versions.
 
 ### Required for Prebuilt Binary Installation
 

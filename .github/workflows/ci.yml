@@ -99,6 +99,8 @@ jobs:
           echo "published=true" >> "$GITHUB_OUTPUT"
       - name: Install the published release
         if: steps.publish.outputs.published == 'true'
+        # bash with pipefail, so a failed install is not hidden by tee.
+        shell: bash
         run: |
           bash install.sh --version "${TAG}" --root "${RUNNER_TEMP}/root" --bin-dir "${RUNNER_TEMP}/bin" --no-modify-path | tee install.log
           grep -q "downloaded prebuilt crustcomp ${TAG}" install.log
