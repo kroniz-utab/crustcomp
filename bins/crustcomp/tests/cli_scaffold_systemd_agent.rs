@@ -126,7 +126,7 @@ fn plugin_new_single_builds_packs_installs_and_runs_under_crustcompd() {
     assert_eq!(manifest.arch, "x86_64");
 
     let cargo_toml = fs::read_to_string(plug_dir.join("Cargo.toml")).expect("read Cargo.toml");
-    assert!(cargo_toml.contains("crustcomp-sdk = \"0.1.1\""));
+    assert!(cargo_toml.contains("crustcomp-sdk = \"0.2.0\""));
     let main_rs = fs::read_to_string(plug_dir.join("src/main.rs")).expect("read src/main.rs");
     assert!(main_rs.contains("PluginContext"));
     assert!(main_rs.contains("PluginRuntime::with_hooks"));

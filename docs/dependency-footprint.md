@@ -8,21 +8,21 @@ member is `bins/crustcomp`.
 
 ```text
 crustcomp 0.1.0 (this repository)
-└── crustcomp-sdk 0.1.1 (crates.io facade)
-    ├── crust-auth 0.1.0
-    ├── crust-config 0.1.0
-    ├── crust-inventory 0.1.0
-    ├── crust-ipc 0.1.0
-    ├── crust-logging 0.1.0
-    ├── crust-marketplace 0.1.0
-    ├── crust-plugin-sdk 0.1.0
-    │   ├── crust-config 0.1.0
-    │   ├── crust-inventory 0.1.0
-    │   └── crust-ipc 0.1.0
-    └── crust-recordstream 0.1.0
-        ├── crust-ipc 0.1.0
+└── crustcomp-sdk 0.2.0 (crates.io facade)
+    ├── crust-auth 0.2.0
+    ├── crust-config 0.1.2
+    ├── crust-inventory 0.1.1
+    ├── crust-ipc 0.1.1
+    ├── crust-logging 0.1.1
+    ├── crust-marketplace 0.2.0
+    ├── crust-plugin-sdk 0.1.2
+    │   ├── crust-config 0.1.2
+    │   ├── crust-inventory 0.1.1
+    │   └── crust-ipc 0.1.1
+    └── crust-recordstream 0.1.3
+        ├── crust-ipc 0.1.1
         ├── crust-mseed 0.1.2
-        └── crust-slink-proto 0.1.2
+        └── crust-slink-proto 0.1.3
 ```
 
 Every `crust-*` entry in `Cargo.lock` resolves from
@@ -32,17 +32,17 @@ Every `crust-*` entry in `Cargo.lock` resolves from
 
 | Crate | Version | Used by `crustcomp` via | Upstream repository |
 | :--- | :--- | :--- | :--- |
-| `crustcomp-sdk` | `0.1.1` | direct dependency (facade) | `https://github.com/kroniz-utab/crustcomp-sdk` |
-| `crust-config` | `0.1.0` | `crustcomp_sdk::config` | `https://github.com/kroniz-utab/crustcomp-sdk` |
-| `crust-inventory` | `0.1.0` | `crustcomp_sdk::inventory` | `https://github.com/kroniz-utab/crustcomp-sdk` |
-| `crust-ipc` | `0.1.0` | `crustcomp_sdk::ipc` | `https://github.com/kroniz-utab/crustcomp-sdk` |
-| `crust-marketplace` | `0.1.0` | `crustcomp_sdk::marketplace` | `https://github.com/kroniz-utab/crustcomp-sdk` |
-| `crust-plugin-sdk` | `0.1.0` | `crustcomp_sdk::plugin` | `https://github.com/kroniz-utab/crustcomp-sdk` |
-| `crust-logging` | `0.1.0` | `crustcomp_sdk::logging` | `https://github.com/kroniz-utab/crustcomp-sdk` |
-| `crust-auth` | `0.1.0` | `crustcomp_sdk::auth` | `https://github.com/kroniz-utab/crustcomp-sdk` |
-| `crust-recordstream` | `0.1.0` | `crustcomp_sdk::recordstream` | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crustcomp-sdk` | `0.2.0` | direct dependency (facade) | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crust-config` | `0.1.2` | `crustcomp_sdk::config` | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crust-inventory` | `0.1.1` | `crustcomp_sdk::inventory` | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crust-ipc` | `0.1.1` | `crustcomp_sdk::ipc` | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crust-marketplace` | `0.2.0` | `crustcomp_sdk::marketplace` | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crust-plugin-sdk` | `0.1.2` | `crustcomp_sdk::plugin` | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crust-logging` | `0.1.1` | `crustcomp_sdk::logging` | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crust-auth` | `0.2.0` | `crustcomp_sdk::auth` | `https://github.com/kroniz-utab/crustcomp-sdk` |
+| `crust-recordstream` | `0.1.3` | `crustcomp_sdk::recordstream` | `https://github.com/kroniz-utab/crustcomp-sdk` |
 | `crust-mseed` | `0.1.2` | transitive (`crust-recordstream`) | `https://github.com/kroniz-utab/seedcrust-sdk` |
-| `crust-slink-proto` | `0.1.2` | transitive (`crust-recordstream`) | `https://github.com/kroniz-utab/seedcrust-sdk` |
+| `crust-slink-proto` | `0.1.3` | transitive (`crust-recordstream`) | `https://github.com/kroniz-utab/seedcrust-sdk` |
 
 ## Plugin scaffolding output
 
@@ -50,7 +50,7 @@ Every `crust-*` entry in `Cargo.lock` resolves from
 
 ```toml
 [dependencies]
-crustcomp-sdk = "0.1.1"
+crustcomp-sdk = "0.2.0"
 ```
 
 Pass `--sdk-path <path>` only when testing an unpublished local `crustcomp-sdk`
