@@ -28,7 +28,7 @@ Before running the importer:
 2. **Locate and inspect `$SEISCOMP_ROOT`:** Typically `/opt/seiscomp` or `~/seiscomp`. Ensure your current user has read permissions on `$SEISCOMP_ROOT/etc/`.
 3. **Check for symlinks inside `$SEISCOMP_ROOT/etc/`:** For safety, `crustcomp import seiscomp` skips symlinks in `etc/`, `etc/key/`, and `etc/inventory/` and emits a warning. If you rely on symlinked `.cfg` or inventory files, resolve or copy the real target files first, or copy them manually afterward.
 4. **Check for `include` paths escaping `$SEISCOMP_ROOT`:** The importer parses `include` directives recursively, but enforces strict path containment inside `$SEISCOMP_ROOT`. Any `include` pointing outside `$SEISCOMP_ROOT` aborts the import with a parse error.
-5. **Choose a target `$CRUSTCOMP_ROOT`:** For your first pass, test against a staging directory using `--root /tmp/crustcomp-staging` before importing into your production `$CRUSTCOMP_ROOT` (default `~/.crustcomp`).
+5. **Choose a target `$CRUSTCOMP_ROOT`:** For your first pass, test against a staging directory using `--root /tmp/crustcomp-staging` before importing into your production `$CRUSTCOMP_ROOT` (see the [lookup order](02-folder-architecture.md#1-resolving-crustcomp_root)).
 
 ---
 
@@ -54,7 +54,7 @@ Run the importer pointing at your legacy `$SEISCOMP_ROOT`:
 crustcomp --root /srv/crustcomp import seiscomp /opt/seiscomp
 ```
 
-Or using the default `~/.crustcomp` (or exported `CRUSTCOMP_ROOT`):
+Or without `--root`, using the [lookup order](02-folder-architecture.md#1-resolving-crustcomp_root):
 
 ```bash
 crustcomp import seiscomp /opt/seiscomp

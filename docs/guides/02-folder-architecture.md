@@ -4,13 +4,15 @@ CrustComP keeps all configuration, **Inventory** metadata, runtime sockets, cach
 
 ## 1. Resolving `$CRUSTCOMP_ROOT`
 
-Every `crustcomp` CLI invocation (except `crustcomp version`) resolves `$CRUSTCOMP_ROOT` using strict 3-level precedence:
+Every `crustcomp` CLI invocation (except `crustcomp version`) resolves `$CRUSTCOMP_ROOT` and takes the first match:
 
 1. **CLI flag:** `--root <PATH>` (highest priority; overrides environment variables)
 2. **Environment variable:** `CRUSTCOMP_ROOT` (used when non-empty and `--root` is omitted)
-3. **Default fallback:** `$HOME/.crustcomp`
+3. **Own root:** `$HOME/.crustcomp`, if that directory exists
+4. **System root:** `/var/lib/crustcomp`, if that directory exists
+5. **New install:** `$HOME/.crustcomp`
 
-If `--root` is not passed, `CRUSTCOMP_ROOT` is unset or empty, and `HOME` is unset or empty, `crustcomp` exits with an error rather than guessing a directory.
+If none of these gives a directory (`HOME` is unset or empty and there is no system root), `crustcomp` exits with an error rather than guessing one. `install.sh` does not use this order: it installs into `--root`, `CRUSTCOMP_ROOT` or `~/.crustcomp`.
 
 Because every path inside CrustComP derives from `$CRUSTCOMP_ROOT`, you can run multiple completely isolated CrustComP instances on a single Linux host (for example production vs staging) by pointing each instance at a different directory with `--root` or `CRUSTCOMP_ROOT`.
 
@@ -21,7 +23,7 @@ Because every path inside CrustComP derives from `$CRUSTCOMP_ROOT`, you can run 
 Running `crustcomp init` creates the base directory structure. Runtime state files under `var/` and `etc/enabled.toml` are written as services operate:
 
 ```text
-$CRUSTCOMP_ROOT/                       # Default: ~/.crustcomp
+$CRUSTCOMP_ROOT/                       # Location: see section 1
 ├── bin/
 │   └── crustcomp                      # Core CLI and crustcompd Supervisor binary
 ├── etc/

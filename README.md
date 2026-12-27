@@ -72,7 +72,7 @@ cargo test --workspace
 
 ### Core Platform Workflow
 
-1. **Initialize `$CRUSTCOMP_ROOT`** (defaults to `~/.crustcomp`, overridable via `CRUSTCOMP_ROOT` or `--root <PATH>`):
+1. **Initialize `$CRUSTCOMP_ROOT`** (`--root <PATH>` or `CRUSTCOMP_ROOT` chooses it; [lookup order](docs/guides/02-folder-architecture.md#1-resolving-crustcomp_root)):
 
    ```bash
    crustcomp init

@@ -98,7 +98,7 @@ Generated plugins depend on the facade crate `crustcomp-sdk = "0.2.0"` from crat
 Key SDK primitives (`crustcomp_sdk::plugin`):
 
 - **`PluginContext`**:
-  - `PluginContext::load(plugin_name)` / `PluginContext::load_with_root(root, plugin_name)` resolves `$CRUSTCOMP_ROOT` (default `~/.crustcomp`), merges the 6-layer TOML config (`plugins/<name>/defaults.toml` -> `etc/global.toml` -> `etc/plugins/<name>.toml` -> `Binding Profile`s -> `Station Binding` -> CLI `--set`), and maps `var/cache/inventory.rkyv` read-only via `MmapInventory` if present.
+  - `PluginContext::load(plugin_name)` / `PluginContext::load_with_root(root, plugin_name)` resolves `$CRUSTCOMP_ROOT` (`load_with_root` path, else `CRUSTCOMP_ROOT`, else an existing `~/.crustcomp`, else an existing `/var/lib/crustcomp`, else `~/.crustcomp`), merges the 6-layer TOML config (`plugins/<name>/defaults.toml` -> `etc/global.toml` -> `etc/plugins/<name>.toml` -> `Binding Profile`s -> `Station Binding` -> CLI `--set`), and maps `var/cache/inventory.rkyv` read-only via `MmapInventory` if present.
   - `ctx.config()` returns the resolved `ResolvedConfig` (`as_value()`, `deserialize::<T>()`, `tags()`).
   - `ctx.inventory()` returns `Option<&MmapInventory>` for lightweight station/channel metadata (`var/cache/inventory.rkyv`).
   - `ctx.open_response_inventory()` returns `Result<Option<MmapResponseInventory>, PluginSdkError>` to open the opt-in Tier 2 response cache (`var/cache/inventory-responses.rkyv`, schema v1) on demand for full instrument-response cascades and `restrictedStatus` (`Ok(None)` when absent). Populate it with `crustcomp inventory sync --with-responses` or `[inventory].sync_responses = true` in `etc/global.toml`, and inspect it with `crustcomp inventory list --with-responses`.
