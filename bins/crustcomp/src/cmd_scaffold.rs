@@ -225,7 +225,7 @@ fn render_sdk_dependency(sdk_path: Option<&Path>) -> Result<String, String> {
                 .replace('"', "\\\"");
             Ok(format!("crustcomp-sdk = {{ path = \"{escaped}\" }}"))
         }
-        None => Ok("crustcomp-sdk = \"0.1.1\"".to_string()),
+        None => Ok("crustcomp-sdk = \"0.2.0\"".to_string()),
     }
 }
 

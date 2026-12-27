@@ -87,7 +87,7 @@ All production Rust code MUST forbid panics in non-test builds:
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 ```
 
-Generated plugins depend on the facade crate `crustcomp-sdk = "0.1.1"` from crates.io.
+Generated plugins depend on the facade crate `crustcomp-sdk = "0.2.0"` from crates.io.
 
 Key SDK primitives (`crustcomp_sdk::plugin`):
 
