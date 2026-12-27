@@ -1365,7 +1365,9 @@ impl ManagedPlugin {
             assigned_stations: self.assigned_stations.clone(),
             scope_rules: self.scope_rules.clone(),
             visible_stations: self.visible_stations.clone(),
-            contract_unmet: self.contract_unmet && self.state == PluginState::Running,
+            contract_unmet: self.contract_unmet
+                && !self.health_answered
+                && self.state == PluginState::Running,
         }
     }
 }
@@ -1690,7 +1692,6 @@ impl Supervisor {
                     managed.control_seen = true;
                     if matches!(req, ControlRequest::Health) {
                         managed.health_answered = true;
-                        managed.contract_unmet = false;
                     }
                     managed.unresponsive_since = None;
                     managed.inventory_mapped = resp.inventory.mapped;
@@ -1708,9 +1709,15 @@ impl Supervisor {
                     managed.unresponsive_since.get_or_insert(now);
                 }
                 // The plugin answered, just not with a healthy response.
-                Some(Err(_)) => {
+                Some(Err(err)) => {
                     managed.healthy = false;
                     managed.control_seen = true;
+                    // How the SDK client returns a well-formed answer with `status: "error"`.
+                    if matches!(req, ControlRequest::Health)
+                        && matches!(err, PluginSdkError::Ipc(IpcError::MalformedFrame(_)))
+                    {
+                        managed.health_answered = true;
+                    }
                     managed.unresponsive_since = None;
                 }
                 // No socket: never bound (socketless plugin) or removed after it once answered.
@@ -1745,7 +1752,7 @@ impl Supervisor {
             "WARN",
             &format!(
                 "has not answered Health within {}s of its start, so it does not meet the \
-                 Plugin contract; it keeps running",
+                 Plugin contract",
                 UNRESPONSIVE_RESTART_AFTER.as_secs()
             ),
         );
@@ -3483,17 +3490,19 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let root = CrustRoot::from_path(tmp.path()).expect("root");
         crustcomp_sdk::config::init_root(&root).expect("init_root");
-        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
 
-        let _server = FakeControl::serve(bind_stuck(&root, "sick"), false, "degraded");
-        push_running(&mut sup, "sick", "sleep 600");
-        end_grace(&mut sup);
-        tick(&mut sup);
+        for status in ["degraded", "error"] {
+            let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+            let _server = FakeControl::serve(bind_stuck(&root, status), false, status);
+            push_running(&mut sup, status, "sleep 600");
+            end_grace(&mut sup);
+            tick(&mut sup);
 
-        assert!(!sup.plugins[0].healthy);
-        assert!(!sup.plugins[0].status().contract_unmet);
-        assert_eq!(contract_warnings(&root, "sick"), 0);
-        stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
+            assert!(!sup.plugins[0].healthy);
+            assert!(!sup.plugins[0].status().contract_unmet, "{status}");
+            assert_eq!(contract_warnings(&root, status), 0, "{status}");
+            stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
+        }
     }
 
     #[test]
