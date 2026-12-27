@@ -134,6 +134,8 @@ cargo test --workspace
    crustcomp systemd generate [--user] [--out /etc/systemd/system]
    ```
 
+   The system unit runs as the unprivileged user `crustcomp`, which must exist before you generate it. See [Setting Up `systemd`](docs/guides/01-installation.md#6-setting-up-systemd-for-crustcompd-optional).
+
 5. **Scaffold and package new Plugins (SDK):**
 
    ```bash

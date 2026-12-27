@@ -210,10 +210,14 @@ Verify:
 
 ### Cutover Checklist
 
-1. Generate the `systemd` unit pinned to your target `$CRUSTCOMP_ROOT` (see [01-installation.md](01-installation.md)):
+1. Create the service user `crustcomp`, give it your target `$CRUSTCOMP_ROOT`, and generate the `systemd` unit pinned to that root (see [01-installation.md](01-installation.md#install-as-a-system-service)):
    ```bash
-   crustcomp --root /srv/crustcomp systemd generate --out /etc/systemd/system
+   sudo install -o root -g root -m 0755 "$(command -v crustcomp)" /usr/local/bin/crustcomp
+   sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp
+   sudo chown -R crustcomp:crustcomp /srv/crustcomp
+   sudo /usr/local/bin/crustcomp --root /srv/crustcomp systemd generate --out /etc/systemd/system
    ```
+   From here on, run every command for this root as that user: `sudo -u crustcomp /usr/local/bin/crustcomp --root /srv/crustcomp ...`.
 2. Verify that `crustcomp inventory sync` (add `--with-responses` if serving response metadata) and `crustcomp config show` succeed cleanly with zero errors.
 3. On a staging host or maintenance window, start `crustcompd`, inspect `crustcomp status`, and tail `crustcomp logs <name>`.
 4. Stop legacy SeisComP services once the CrustComP node is validated.
@@ -224,7 +228,7 @@ Because `crustcomp import seiscomp` never writes to `$SEISCOMP_ROOT`:
 
 1. Stop `crustcompd`:
    ```bash
-   crustcomp --root /srv/crustcomp stop
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /srv/crustcomp stop
    ```
 2. Disable `crustcompd.service` if registered in `systemd`.
 3. Re-enable and start your original SeisComP installation from `$SEISCOMP_ROOT`.

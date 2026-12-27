@@ -208,7 +208,7 @@ CrustComP generates a ready-to-use `systemd` unit file (`crustcompd.service`) pi
 crustcomp systemd generate
 ```
 
-Generated output looks like this:
+The preview of the system unit needs the user `crustcomp` (see [Install as a System Service](#install-as-a-system-service)). Its output looks like this:
 
 ```ini
 [Unit]
@@ -218,11 +218,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=crustcomp
+Group=crustcomp
+NoNewPrivileges=yes
+ProtectSystem=full
 UMask=0077
-Environment="CRUSTCOMP_ROOT=/home/user/.crustcomp"
-ExecStart=/home/user/.local/bin/crustcomp start --foreground
-ExecReload=/home/user/.local/bin/crustcomp reload
-ExecStop=/home/user/.local/bin/crustcomp stop
+Environment="CRUSTCOMP_ROOT=/var/lib/crustcomp"
+ExecStart=/usr/local/bin/crustcomp start --foreground
+ExecReload=/usr/local/bin/crustcomp reload
+ExecStop=/usr/local/bin/crustcomp stop
 Restart=on-failure
 RestartSec=2
 
@@ -232,16 +236,53 @@ WantedBy=multi-user.target
 
 ### Install as a System Service
 
-```bash
-sudo crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
-sudo systemctl daemon-reload
-sudo systemctl enable --now crustcompd.service
-sudo systemctl status crustcompd.service
+The system unit runs `crustcompd` and its Plugins as the unprivileged user `crustcomp`. `ProtectSystem=full` makes `/usr`, `/boot` and `/etc` read-only for them. Any other directory they write to, such as an archive outside the root, must be writable by `crustcomp`.
+
+1. Put the binary where only root can change it (`systemd generate` warns otherwise), then create the user and its root directory:
+
+   ```bash
+   sudo install -o root -g root -m 0755 "$(command -v crustcomp)" /usr/local/bin/crustcomp
+   sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp
+   sudo install -d -o crustcomp -g crustcomp /var/lib/crustcomp
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp init
+   ```
+
+2. Install and enable at least one Plugin (see [Installing Plugins](#8-installing-plugins)); `crustcompd` does not start without one:
+
+   ```bash
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp marketplace add <name> <dir-or-url>
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp plugin install <plugin>@<name>
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp enable <plugin>
+   ```
+
+3. Generate the unit and start it:
+
+   ```bash
+   sudo /usr/local/bin/crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now crustcompd.service
+   sudo systemctl status crustcompd.service
+   ```
+
+Run later commands for this root as the same user, for example `sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp status`.
+
+#### Extra Permissions
+
+Grant what a Plugin needs in a drop-in file, so that generating the unit again keeps it. Create `/etc/systemd/system/crustcompd.service.d/override.conf` with only the lines you need:
+
+```ini
+[Service]
+# Serial devices such as /dev/ttyUSB0
+SupplementaryGroups=dialout
+# Ports below 1024 (needs systemd 229 or newer)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ```
+
+Then run `sudo systemctl daemon-reload && sudo systemctl restart crustcompd.service`.
 
 ### Install as a User Service
 
-Pass `--user` to target `WantedBy=default.target` instead of `multi-user.target`:
+Pass `--user` to target `WantedBy=default.target` instead of `multi-user.target`. The user unit has no `User=`, `Group=` or `ProtectSystem=` line, only `NoNewPrivileges=yes`:
 
 ```bash
 crustcomp systemd generate --user --out "$HOME/.config/systemd/user"
@@ -269,6 +310,8 @@ systemctl --user status crustcompd.service
    ```
 
    Because `crustcomp init` preserves existing `etc/global.toml`, `etc/plugins/`, `etc/bindings/`, and `etc/inventory/` files, your configuration stays intact.
+
+   A system service runs `/usr/local/bin/crustcomp`: copy the new binary there with the `install` command from [Install as a System Service](#install-as-a-system-service), and use `sudo systemctl stop` and `start crustcompd.service` instead of steps 1 and 3.
 
 3. Verify the updated binary and restart `crustcompd`:
 
