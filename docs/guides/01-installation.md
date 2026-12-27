@@ -135,7 +135,7 @@ export PATH="$HOME/.local/bin:$PATH"
 To initialize a new root directory manually (or when `--no-init` was passed):
 
 ```bash
-# Initialize default ~/.crustcomp (or $CRUSTCOMP_ROOT if exported)
+# Initialize $CRUSTCOMP_ROOT, or the root found by the lookup order (guide 02, section 1)
 crustcomp init
 
 # Or initialize an explicit directory

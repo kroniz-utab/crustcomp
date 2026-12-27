@@ -18,7 +18,7 @@ CrustComP includes a non-destructive importer (`crustcomp import seiscomp`) that
 
 ### 1. Initialize `$CRUSTCOMP_ROOT` (Optional)
 
-`crustcomp import seiscomp` initializes `$CRUSTCOMP_ROOT` automatically if needed, or you can initialize it explicitly first (defaults to `~/.crustcomp`, overridable via `CRUSTCOMP_ROOT` or `--root`):
+`crustcomp import seiscomp` initializes `$CRUSTCOMP_ROOT` automatically if needed, or you can initialize it explicitly first (`--root` or `CRUSTCOMP_ROOT` chooses it; [lookup order](guides/02-folder-architecture.md#1-resolving-crustcomp_root)):
 
 ```bash
 crustcomp init

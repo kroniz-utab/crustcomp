@@ -25,7 +25,7 @@ const DISPLAY_VERSION: &str = match option_env!("CRUSTCOMP_BUILD_VERSION") {
 #[derive(Debug, Parser)]
 #[command(name = "crustcomp", version = DISPLAY_VERSION, about = "CrustComP core platform CLI")]
 struct Cli {
-    /// Override $CRUSTCOMP_ROOT directory (defaults to $CRUSTCOMP_ROOT or ~/.crustcomp)
+    /// Root directory [default: $CRUSTCOMP_ROOT, else ~/.crustcomp if it exists, else /var/lib/crustcomp if it exists, else ~/.crustcomp]
     #[arg(long, global = true, value_name = "PATH")]
     root: Option<PathBuf>,
 

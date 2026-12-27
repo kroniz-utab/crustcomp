@@ -99,40 +99,50 @@ fn help_and_version_subcommands_succeed() {
 }
 
 #[test]
-fn init_defaults_to_home_dot_crustcomp_and_root_flag_overrides_env() {
+fn root_lookup_prefers_flag_then_env_then_existing_home_root() {
     let fake_home = TempDir::new().expect("fake home");
     let env_root = TempDir::new().expect("env root");
     let flag_root = TempDir::new().expect("flag root");
+    // It exists, so the lookup never reaches the host's /var/lib/crustcomp.
+    let home_root = fake_home.path().join(".crustcomp");
+    fs::create_dir(&home_root).expect("home root");
 
-    // When CRUSTCOMP_ROOT is unset, default to $HOME/.crustcomp.
-    let default_out = Command::new(crustcomp_bin())
-        .arg("init")
-        .env("HOME", fake_home.path())
-        .env_remove("CRUSTCOMP_ROOT")
-        .output()
-        .expect("run crustcomp init with HOME fallback");
-    assert!(
-        default_out.status.success(),
-        "init with HOME fallback failed: {}",
-        String::from_utf8_lossy(&default_out.stderr)
-    );
-    let expected_default = fake_home.path().join(".crustcomp");
-    assert!(expected_default.join("etc/global.toml").is_file());
+    let init = |flag: Option<&Path>, env: Option<&Path>| {
+        let mut cmd = Command::new(crustcomp_bin());
+        cmd.arg("init")
+            .env("HOME", fake_home.path())
+            .env_remove("CRUSTCOMP_ROOT");
+        if let Some(path) = flag {
+            cmd.arg("--root").arg(path);
+        }
+        if let Some(path) = env {
+            cmd.env("CRUSTCOMP_ROOT", path);
+        }
+        let out = cmd.output().expect("run crustcomp init");
+        assert!(
+            out.status.success(),
+            "init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let initialized = |root: &Path| root.join("etc/global.toml").is_file();
 
-    // Explicit --root overrides CRUSTCOMP_ROOT.
-    let override_out = Command::new(crustcomp_bin())
-        .args(["init", "--root"])
-        .arg(flag_root.path())
-        .env("CRUSTCOMP_ROOT", env_root.path())
+    init(Some(flag_root.path()), Some(env_root.path()));
+    assert!(initialized(flag_root.path()));
+    assert!(!initialized(env_root.path()) && !initialized(&home_root));
+
+    init(None, Some(env_root.path()));
+    assert!(initialized(env_root.path()));
+    assert!(!initialized(&home_root));
+
+    init(None, None);
+    assert!(initialized(&home_root));
+
+    let help = Command::new(crustcomp_bin())
+        .arg("--help")
         .output()
-        .expect("run crustcomp init --root");
-    assert!(
-        override_out.status.success(),
-        "init --root failed: {}",
-        String::from_utf8_lossy(&override_out.stderr)
-    );
-    assert!(flag_root.path().join("etc/global.toml").is_file());
-    assert!(!env_root.path().join("etc/global.toml").exists());
+        .expect("run crustcomp --help");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("/var/lib/crustcomp"));
 }
 
 #[test]
