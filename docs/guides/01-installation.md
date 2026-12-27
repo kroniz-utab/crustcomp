@@ -37,11 +37,11 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/instal
 
 This installs the latest stable release. To build the `development` branch from source, pass `--branch development`.
 
-`install.sh`:
+`install.sh` (with [`--system`](#install-as-a-system-service), steps 3 to 5 differ):
 
 1. On the `stable` branch (the default) or with `--version <tag>` (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive. It installs the archive only after verifying its SHA-256, and stops with nothing installed if `sha256sum` is missing or the `.sha256` file cannot be downloaded.
 2. For non-`stable` branches (`development`, `nightly`) without `--version`, or when no prebuilt release is found, skips `/releases/latest` lookup on non-`stable` branches, downloads source from the selected branch/tag, and compiles `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set appropriately for the channel or tag.
-3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`.
+3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`. It stops before this if `$CRUSTCOMP_ROOT` exists and belongs to another user.
 4. Runs `crustcomp --root "$CRUSTCOMP_ROOT" init`.
 5. Appends `$BIN_DIR` to `~/.profile`, `~/.bashrc`, and `~/.zshrc` when `$BIN_DIR` is not already in `PATH`.
 6. Verifies the installation by running `crustcomp version` and `crustcomp help`.
@@ -61,10 +61,13 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/instal
 # Force building from source instead of checking prebuilt releases
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --from-source
 
+# System service (user crustcomp, root /var/lib/crustcomp)
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
+
 # Custom root directory and binary path
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- \
-  --root /var/lib/crustcomp \
-  --bin-dir /usr/local/bin
+  --root "$HOME/seismic/crustcomp" \
+  --bin-dir "$HOME/bin"
 ```
 
 ### Installer Flags and Environment Variables
@@ -75,6 +78,7 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/instal
 | `--version <tag>` | `CRUSTCOMP_VERSION` | Latest release (on `stable`) | Specific release tag to download or build from source |
 | `--from-source` | _(none)_ | Off (`0`) | Skip release lookup and build `--release --locked` from source |
 | `--source-dir <path>` | `CRUSTCOMP_SRC_DIR` | _(unset)_ | Build and install from an existing local checkout (implies `--from-source`) |
+| `--system` | _(none)_ | Off (`0`) | [Install as a system service](#install-as-a-system-service): as `root` on a systemd host; cannot be combined with `--root` or `--bin-dir`, and their variables are ignored |
 | `--root <path>` | `CRUSTCOMP_ROOT` | `~/.crustcomp` | Target `$CRUSTCOMP_ROOT` directory |
 | `--bin-dir <path>` | `CRUSTCOMP_BIN_DIR` | `~/.local/bin` (`root`: `/usr/local/bin`) | Target directory for the `crustcomp` command |
 | `--no-init` | _(none)_ | Off (`0`) | Skip running `crustcomp init` after installing the binary |
@@ -200,7 +204,7 @@ level = "info"
 
 ## 6. Setting Up `systemd` for `crustcompd` (Optional)
 
-CrustComP generates a ready-to-use `systemd` unit file (`crustcompd.service`) pinned to the resolved `$CRUSTCOMP_ROOT` and the current `crustcomp` executable path.
+For a system service, the installer does everything with `--system` (see [Install as a System Service](#install-as-a-system-service)). CrustComP generates a ready-to-use `systemd` unit file (`crustcompd.service`) pinned to the resolved `$CRUSTCOMP_ROOT` and the current `crustcomp` executable path.
 
 ### Preview the Unit File
 
@@ -238,33 +242,38 @@ WantedBy=multi-user.target
 
 The system unit runs `crustcompd` and its Plugins as the unprivileged user `crustcomp`. `ProtectSystem=full` makes `/usr`, `/boot` and `/etc` read-only for them. Any other directory they write to, such as an archive outside the root, must be writable by `crustcomp`.
 
-1. Put the binary where only root can change it (`systemd generate` warns otherwise), then create the user and its root directory:
+```bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
+```
 
-   ```bash
-   sudo install -o root -g root -m 0755 "$(command -v crustcomp)" /usr/local/bin/crustcomp
-   sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp
-   sudo install -d -o crustcomp -g crustcomp /var/lib/crustcomp
-   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp init
-   ```
+This needs a running systemd. It takes `--branch`, `--version` and `--from-source` like a normal install, but not `--root` or `--bin-dir`. Every check runs before the host is changed. Then it:
 
-2. Install and enable at least one Plugin (see [Installing Plugins](#8-installing-plugins)); `crustcompd` does not start without one:
+1. Creates the system user and group `crustcomp`, if missing.
+2. Creates `/var/lib/crustcomp`, owned by `crustcomp`. An existing one must already belong to `crustcomp`.
+3. Installs the binary to `/usr/local/bin/crustcomp` only, owned by `root`. There is no copy in the root directory, because the service user could replace it.
+4. Runs `crustcomp init` as `crustcomp` (unless `--no-init`). An existing configuration is kept.
+5. Writes `/etc/systemd/system/crustcompd.service` and runs `systemctl daemon-reload`.
 
-   ```bash
-   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp marketplace add <name> <dir-or-url>
-   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp plugin install <plugin>@<name>
-   sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp enable <plugin>
-   ```
+Nothing is enabled or started, and no shell profile is changed. Install and enable at least one Plugin (see [Installing Plugins](#8-installing-plugins)), because `crustcompd` does not start without one, then start the service:
 
-3. Generate the unit and start it:
-
-   ```bash
-   sudo /usr/local/bin/crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now crustcompd.service
-   sudo systemctl status crustcompd.service
-   ```
+```bash
+sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp marketplace add <name> <dir-or-url>
+sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp plugin install <plugin>@<name>
+sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp enable <plugin>
+sudo systemctl enable --now crustcompd.service
+sudo systemctl status crustcompd.service
+```
 
 Run later commands for this root as the same user, for example `sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp status`.
+
+#### Another Root Directory
+
+To run the service from another directory, such as `/srv/crustcomp`, run the command above first. Then give the directory to `crustcomp` and set it in the drop-in file described below, which an upgrade keeps:
+
+```bash
+sudo chown -R crustcomp:crustcomp /srv/crustcomp
+sudo systemctl edit crustcompd.service   # add: [Service] and Environment="CRUSTCOMP_ROOT=/srv/crustcomp"
+```
 
 #### Extra Permissions
 
@@ -279,6 +288,24 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 ```
 
 Then run `sudo systemctl daemon-reload && sudo systemctl restart crustcompd.service`.
+
+#### Log Rotation
+
+CrustComP does not rotate `var/log/*.log`. With `logrotate`, create `/etc/logrotate.d/crustcomp`:
+
+```text
+/var/lib/crustcomp/var/log/*.log {
+    su crustcomp crustcomp
+    weekly
+    rotate 8
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+```
+
+`su` is needed because the directory belongs to `crustcomp`. `copytruncate` keeps the file that the **Supervisor** and its Plugins hold open, so nothing has to be restarted; lines written between the copy and the truncation are lost.
 
 ### Install as a User Service
 
@@ -297,6 +324,15 @@ systemctl --user status crustcompd.service
 
 ### Upgrading
 
+For a system install, run the installer again and restart the service. The configuration is kept. The unit file is written again, so keep your own changes in a drop-in file.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
+sudo systemctl restart crustcompd.service
+```
+
+For a per-user install:
+
 1. Stop the running **Supervisor** cleanly before replacing the binary:
 
    ```bash
@@ -311,8 +347,6 @@ systemctl --user status crustcompd.service
 
    Because `crustcomp init` preserves existing `etc/global.toml`, `etc/plugins/`, `etc/bindings/`, and `etc/inventory/` files, your configuration stays intact.
 
-   A system service runs `/usr/local/bin/crustcomp`: copy the new binary there with the `install` command from [Install as a System Service](#install-as-a-system-service), and use `sudo systemctl stop` and `start crustcompd.service` instead of steps 1 and 3.
-
 3. Verify the updated binary and restart `crustcompd`:
 
    ```bash
@@ -323,13 +357,26 @@ systemctl --user status crustcompd.service
 
 ### Uninstalling
 
-1. Stop `crustcompd` and remove any `systemd` unit if installed:
+For a system install (back up `/var/lib/crustcomp/etc/` first if you want to keep it):
+
+```bash
+sudo systemctl disable --now crustcompd.service
+sudo rm -rf /etc/systemd/system/crustcompd.service /etc/systemd/system/crustcompd.service.d
+sudo systemctl daemon-reload
+sudo rm -f /usr/local/bin/crustcomp /etc/logrotate.d/crustcomp
+sudo rm -rf /var/lib/crustcomp
+sudo userdel crustcomp
+```
+
+For a per-user install:
+
+1. Stop `crustcompd` and remove the user unit, if you installed one:
 
    ```bash
    crustcomp stop
-   # If using a system unit:
-   # sudo systemctl disable --now crustcompd.service
-   # sudo rm -f /etc/systemd/system/crustcompd.service && sudo systemctl daemon-reload
+   # If using a user unit:
+   # systemctl --user disable --now crustcompd.service
+   # rm -f ~/.config/systemd/user/crustcompd.service && systemctl --user daemon-reload
    ```
 
 2. Back up `$CRUSTCOMP_ROOT/etc/` if you want to keep your TOML configuration and **Inventory** files.

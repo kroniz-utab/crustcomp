@@ -96,10 +96,10 @@ crustcomp status
 
 Use an `https://` or `ssh://` Marketplace source; plain `http://` is refused unless it is loopback or a signed Marketplace with `--allow-insecure`.
 
-To manage `crustcompd` via `systemd`, generate a unit file configured for your `$CRUSTCOMP_ROOT`:
+To run `crustcompd` as a system service, install with `--system`. It creates the user `crustcomp`, `/var/lib/crustcomp` and the `systemd` unit:
 
 ```bash
-sudo crustcomp --root /var/lib/crustcomp systemd generate --out /etc/systemd/system
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
 ```
 
-The system unit runs as the user `crustcomp`. Create that user and give it `$CRUSTCOMP_ROOT` first, as described in [the installation guide](guides/01-installation.md#install-as-a-system-service).
+For a root in another directory, see [the installation guide](guides/01-installation.md#install-as-a-system-service).

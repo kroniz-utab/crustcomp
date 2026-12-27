@@ -28,6 +28,7 @@ Supported installer flags (`install.sh --help`):
 - `--version <tag>` — Specific release tag to install
 - `--from-source` — Skip release lookup and build `crustcomp` (`--release --locked`) from source
 - `--source-dir <path>` — Build and install from an existing local checkout
+- `--system` — Install as a system service (root, systemd); not with `--root` or `--bin-dir`
 - `--root <path>` — Target `$CRUSTCOMP_ROOT` directory (default: `~/.crustcomp`)
 - `--bin-dir <path>` — Target directory for the `crustcomp` binary (default: `~/.local/bin`, or `/usr/local/bin` as root)
 - `--no-init` — Skip running `crustcomp init`
@@ -134,7 +135,13 @@ cargo test --workspace
    crustcomp systemd generate [--user] [--out /etc/systemd/system]
    ```
 
-   The system unit runs as the unprivileged user `crustcomp`, which must exist before you generate it. See [Setting Up `systemd`](docs/guides/01-installation.md#6-setting-up-systemd-for-crustcompd-optional).
+   For a system service, the installer creates the unprivileged user `crustcomp`, `/var/lib/crustcomp` and the unit, and starts nothing:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
+   ```
+
+   See [Setting Up `systemd`](docs/guides/01-installation.md#6-setting-up-systemd-for-crustcompd-optional).
 
 5. **Scaffold and package new Plugins (SDK):**
 

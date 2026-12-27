@@ -5,6 +5,7 @@ set -euo pipefail
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch development
+#   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
 
 REPO="kroniz-utab/crustcomp"
 GITHUB_URL="https://github.com/${REPO}"
@@ -21,6 +22,10 @@ fi
 NO_INIT=0
 NO_MODIFY_PATH=0
 NO_RUSTUP=0
+SYSTEM=0
+PATH_FLAGS=0
+SERVICE_USER="crustcomp"
+SYSTEM_ROOT="/var/lib/crustcomp"
 
 if [ "$(id -u)" -eq 0 ]; then
     DEFAULT_BIN_DIR="/usr/local/bin"
@@ -34,6 +39,8 @@ usage() {
 CrustComP Installer
 
 Options:
+  --system              Install as a system service (root, systemd): user crustcomp, root /var/lib/crustcomp,
+                        binary in /usr/local/bin and the unit; starts nothing. Not with --root or --bin-dir
   --branch <name>       Git branch to build from source (default: stable; skips /releases/latest unless stable or --version)
   --version <tag>       Install a specific release tag (falls back to source tag if unavailable)
   --from-source         Skip release check and build directly from source (honors CRUSTCOMP_BUILD_VERSION)
@@ -85,12 +92,18 @@ while [ "$#" -gt 0 ]; do
         --root)
             [ "$#" -ge 2 ] || die "--root requires an argument"
             CRUSTCOMP_ROOT_DIR="$2"
+            PATH_FLAGS=1
             shift 2
             ;;
         --bin-dir)
             [ "$#" -ge 2 ] || die "--bin-dir requires an argument"
             BIN_DIR="$2"
+            PATH_FLAGS=1
             shift 2
+            ;;
+        --system)
+            SYSTEM=1
+            shift
             ;;
         --no-init)
             NO_INIT=1
@@ -130,6 +143,39 @@ esac
 
 need_cmd curl
 need_cmd tar
+
+# Every check that can fail runs here, before the first change to the host.
+if [ "${SYSTEM}" -eq 1 ]; then
+    [ "${PATH_FLAGS}" -eq 0 ] \
+        || die "--system cannot be combined with --root or --bin-dir; it uses ${SYSTEM_ROOT} and /usr/local/bin"
+    [ "$(id -u)" -eq 0 ] || die "--system must run as root: ... | sudo bash -s -- --system"
+    [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 \
+        || die "--system needs a running systemd; without it, install without --system"
+    CRUSTCOMP_ROOT_DIR="${SYSTEM_ROOT}"
+    BIN_DIR="/usr/local/bin"
+    # `su` without a login shell can leave the account tools out of PATH.
+    PATH="${PATH}:/usr/sbin:/sbin"
+    if ! command -v useradd >/dev/null 2>&1; then
+        need_cmd addgroup
+        need_cmd adduser
+    fi
+    [ "${NO_INIT}" -eq 1 ] || need_cmd su
+    if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+        getent group "${SERVICE_USER}" >/dev/null \
+            || die "user ${SERVICE_USER} exists but group ${SERVICE_USER} does not; create the group first"
+    fi
+    if [ -e "${SYSTEM_ROOT}" ] || [ -L "${SYSTEM_ROOT}" ]; then
+        [ -d "${SYSTEM_ROOT}" ] || die "${SYSTEM_ROOT} is not a directory"
+        [ "$(stat -Lc %U "${SYSTEM_ROOT}")" = "${SERVICE_USER}" ] \
+            || die "${SYSTEM_ROOT} does not belong to ${SERVICE_USER}; create that system user and group if they are missing, run 'chown -R ${SERVICE_USER}:${SERVICE_USER} ${SYSTEM_ROOT}', then run this again"
+    fi
+elif [ -e "${CRUSTCOMP_ROOT_DIR}" ] && [ ! -O "${CRUSTCOMP_ROOT_DIR}" ]; then
+    hint="run this as that user, or choose another --root"
+    if [ "${CRUSTCOMP_ROOT_DIR%/}" = "${SYSTEM_ROOT}" ]; then
+        hint="for a system install use: ... | sudo bash -s -- --system"
+    fi
+    die "${CRUSTCOMP_ROOT_DIR} is owned by $(stat -Lc %U "${CRUSTCOMP_ROOT_DIR}"); ${hint}"
+fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crustcomp-install.XXXXXX")"
 cleanup() {
@@ -385,11 +431,63 @@ append_path_if_missing() {
     UPDATED_PROFILES="${UPDATED_PROFILES} ${rc_file}"
 }
 
+create_service_user() {
+    if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+        return 0
+    fi
+    nologin="$(command -v nologin || echo /bin/false)"
+    if command -v useradd >/dev/null 2>&1; then
+        group_opt=(--user-group)
+        if getent group "${SERVICE_USER}" >/dev/null; then
+            group_opt=(-g "${SERVICE_USER}")
+        fi
+        useradd --system "${group_opt[@]}" --no-create-home --home-dir "${SYSTEM_ROOT}" --shell "${nologin}" "${SERVICE_USER}"
+    else
+        getent group "${SERVICE_USER}" >/dev/null || addgroup -S "${SERVICE_USER}"
+        adduser -S -D -H -h "${SYSTEM_ROOT}" -s "${nologin}" -G "${SERVICE_USER}" "${SERVICE_USER}"
+    fi
+    log "created system user ${SERVICE_USER}"
+}
+
+install_system() {
+    create_service_user
+    # Only when missing: `install -d` would reset the mode an operator chose.
+    [ -d "${SYSTEM_ROOT}" ] || install -d -m 0755 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${SYSTEM_ROOT}"
+
+    # No copy inside the root: the service user could replace it.
+    cmd_bin="${BIN_DIR}/crustcomp"
+    install_binary_atomic "${STAGED_BIN}" "${cmd_bin}"
+    log "installed binary to ${cmd_bin}"
+    "${cmd_bin}" version
+
+    if [ "${NO_INIT}" -eq 0 ]; then
+        su -s /bin/sh "${SERVICE_USER}" -c "${cmd_bin} --root ${SYSTEM_ROOT} init"
+    fi
+    "${cmd_bin}" --root "${SYSTEM_ROOT}" systemd generate --out /etc/systemd/system
+    systemctl daemon-reload
+
+    run_as="sudo -u ${SERVICE_USER} ${cmd_bin} --root ${SYSTEM_ROOT}"
+    log "CrustComP system installation complete. Nothing was enabled or started."
+    log "crustcompd does not start without an enabled Plugin. Install and enable one:"
+    log "  ${run_as} marketplace add <name> <dir-or-url>"
+    log "  ${run_as} plugin install <plugin>@<name>"
+    log "  ${run_as} enable <plugin>"
+    log "Then start the service:"
+    log "  sudo systemctl enable --now crustcompd"
+    log "After an upgrade, restart it instead:"
+    log "  sudo systemctl restart crustcompd"
+}
+
 STAGED_BIN=""
 if should_try_release && try_install_release; then
     :
 else
     build_from_source
+fi
+
+if [ "${SYSTEM}" -eq 1 ]; then
+    install_system
+    exit 0
 fi
 
 ROOT_BIN="${CRUSTCOMP_ROOT_DIR}/bin/crustcomp"
