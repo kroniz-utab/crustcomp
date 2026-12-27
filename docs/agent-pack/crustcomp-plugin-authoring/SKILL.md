@@ -49,6 +49,8 @@ Pre-install compatibility gate enforced by `crustcomp plugin install`:
 - Every entry in `dependencies` must already be installed or in the same Bundle transaction.
 - Canonical event/catalog capability token: `CAPABILITY_EVENT_STORE` (`"event-store"`).
 
+`--force` skips only these compatibility checks (and overwrites an existing install); it never skips a Marketplace's SHA-256, signature or catalog-to-manifest checks. Also enforced for Marketplace installs: a lower or incomparable `version` than the installed one needs `--allow-downgrade`, so publish SemVer versions; and unencrypted (`http://`, `git://`, `ftp://`) non-loopback URLs need a signed Marketplace and `--allow-insecure`. An unsigned Marketplace (no `public_key`) draws a warning.
+
 ### `marketplace.toml`
 
 A Marketplace directory, Git repo, or HTTP index publishes `marketplace.toml`:
