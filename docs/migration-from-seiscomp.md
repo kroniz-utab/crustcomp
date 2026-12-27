@@ -82,6 +82,8 @@ The resolution order is:
 
 ### 5. Install Equivalent Plugins, Enable, and Start
 
+Each Plugin must meet the Plugin contract (a valid `plugin.toml`, matching API and IPC versions and an answer to `Health`, through `crustcomp-sdk` or in any language), which covers compatibility, not safety: a wrong manifest or version is refused at install, and a Plugin that never answers `Health` keeps running but is reported by `crustcomp status`.
+
 Register your Marketplace catalog, install the required Plugins or Bundle, enable them, and start `crustcompd`:
 
 ```bash
