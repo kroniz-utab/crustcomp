@@ -19,7 +19,7 @@ pub enum MarketplaceCommands {
         name: String,
         /// Directory path, file:// URL, http(s):// URL, or Git repository URL
         source: String,
-        /// Accept an unencrypted source or archive URL, only from a signed Marketplace
+        /// Accept an unencrypted source URL, only from a signed Marketplace
         #[arg(long)]
         allow_insecure: bool,
     },
@@ -29,7 +29,7 @@ pub enum MarketplaceCommands {
     Update {
         /// Optional Marketplace name (updates all registered Marketplaces when omitted)
         name: Option<String>,
-        /// Accept an unencrypted source or archive URL, only from a signed Marketplace
+        /// Accept an unencrypted source URL, only from a signed Marketplace
         #[arg(long)]
         allow_insecure: bool,
     },
@@ -228,8 +228,8 @@ pub fn run_marketplace(root: &CrustRoot, command: MarketplaceCommands) -> Result
 
 fn warn_unsigned(marketplace: &str) {
     eprintln!(
-        "warning: marketplace '{marketplace}' is unsigned (no pinned public_key): \
-         its Plugin archives are not signature-checked"
+        "warning: marketplace '{marketplace}' is unsigned (no pinned public_key), so its publisher \
+         is not verified; if it has a key by now, run `crustcomp marketplace update {marketplace}`"
     );
 }
 
