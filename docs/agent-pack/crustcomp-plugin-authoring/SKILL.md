@@ -28,6 +28,8 @@ crustcomp plugin pack <plugin_dir> [--bin <path-to-binary>] [--out <file.tar.zst
 
 Every Plugin archive (`<name>-<version>.tar.zst`) contains `plugin.toml`, optional `defaults.toml`, and the executable binary at `entrypoint`:
 
+`version` must be SemVer (such as `0.1.4` or `0.1.4-nightly.2`), or `plugin pack` refuses it.
+
 ```toml
 name = "my-plugin"
 version = "0.1.0"
