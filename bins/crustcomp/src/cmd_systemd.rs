@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
@@ -53,6 +53,10 @@ pub fn run(root: &CrustRoot, command: SystemdCommands) -> Result<(), String> {
                     let unit_path = dir.join("crustcompd.service");
                     crustcomp_sdk::config::write_file_atomic(&unit_path, unit.as_bytes())
                         .map_err(|e| e.to_string())?;
+                    // The atomic write leaves 0600; unit files are meant to be readable.
+                    fs::set_permissions(&unit_path, fs::Permissions::from_mode(0o644)).map_err(
+                        |e| format!("failed to set permissions on {}: {e}", unit_path.display()),
+                    )?;
                     println!("Wrote systemd unit to {}", unit_path.display());
                 }
                 None => {

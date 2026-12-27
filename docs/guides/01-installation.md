@@ -246,7 +246,7 @@ The system unit runs `crustcompd` and its Plugins as the unprivileged user `crus
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
 ```
 
-This needs a running systemd. It takes `--branch`, `--version` and `--from-source` like a normal install, but not `--root` or `--bin-dir`. Every check runs before the host is changed. Then it:
+This needs a running systemd. It takes `--branch`, `--version` and `--from-source` like a normal install, but not `--root` or `--bin-dir`. Every check runs before the host is changed; only a source build may first install Rust for `root` with `rustup`. Then it:
 
 1. Creates the system user and group `crustcomp`, if missing.
 2. Creates `/var/lib/crustcomp`, owned by `crustcomp`. An existing one must already belong to `crustcomp`.
@@ -254,7 +254,7 @@ This needs a running systemd. It takes `--branch`, `--version` and `--from-sourc
 4. Runs `crustcomp init` as `crustcomp` (unless `--no-init`). An existing configuration is kept.
 5. Writes `/etc/systemd/system/crustcompd.service` and runs `systemctl daemon-reload`.
 
-Nothing is enabled or started, and no shell profile is changed. Install and enable at least one Plugin (see [Installing Plugins](#8-installing-plugins)), because `crustcompd` does not start without one, then start the service:
+Nothing is enabled or started, and the installer does not change shell profiles. Install and enable at least one Plugin (see [Installing Plugins](#8-installing-plugins)), because `crustcompd` does not start without one, then start the service:
 
 ```bash
 sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp marketplace add <name> <dir-or-url>
@@ -268,16 +268,20 @@ Run later commands for this root as the same user, for example `sudo -u crustcom
 
 #### Another Root Directory
 
-To run the service from another directory, such as `/srv/crustcomp`, run the command above first. Then give the directory to `crustcomp` and set it in the drop-in file described below, which an upgrade keeps:
+To run the service from another directory, such as `/srv/crustcomp`, run the installer above first. Then prepare the directory and set it in the drop-in file described below, which an upgrade keeps:
 
 ```bash
+sudo mkdir -p /srv/crustcomp
 sudo chown -R crustcomp:crustcomp /srv/crustcomp
+sudo -u crustcomp /usr/local/bin/crustcomp --root /srv/crustcomp init
 sudo systemctl edit crustcompd.service   # add: [Service] and Environment="CRUSTCOMP_ROOT=/srv/crustcomp"
 ```
 
+Use `--root /srv/crustcomp` in every later `crustcomp` command, also where this guide and the installer print `/var/lib/crustcomp`.
+
 #### Extra Permissions
 
-Grant what a Plugin needs in a drop-in file, so that generating the unit again keeps it. Create `/etc/systemd/system/crustcompd.service.d/override.conf` with only the lines you need:
+Grant what a Plugin needs in a drop-in file, so that generating the unit again keeps it. Add only the lines you need to `/etc/systemd/system/crustcompd.service.d/override.conf` (`sudo systemctl edit crustcompd.service` opens it):
 
 ```ini
 [Service]

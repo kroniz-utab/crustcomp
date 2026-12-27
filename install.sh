@@ -220,6 +220,11 @@ install_binary_atomic() {
 }
 
 ensure_cargo() {
+    # First, so that a missing linker does not leave a new Rust toolchain behind.
+    if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
+        die "no C linker (cc/gcc/clang) found; install build-essential (Debian/Ubuntu) or gcc (RHEL/Fedora)"
+    fi
+
     if [ -f "${HOME}/.cargo/env" ]; then
         # shellcheck source=/dev/null
         . "${HOME}/.cargo/env"
@@ -236,10 +241,6 @@ ensure_cargo() {
             . "${HOME}/.cargo/env"
         fi
         command -v cargo >/dev/null 2>&1 || die "rustup finished but cargo is still not in PATH"
-    fi
-
-    if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
-        die "no C linker (cc/gcc/clang) found; install build-essential (Debian/Ubuntu) or gcc (RHEL/Fedora)"
     fi
 }
 

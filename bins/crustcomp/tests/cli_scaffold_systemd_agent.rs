@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -316,6 +317,11 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
         "systemd generate --user --out failed: stderr={}",
         String::from_utf8_lossy(&file_res.stderr)
     );
+    let unit_mode = fs::metadata(out_dir.join("crustcompd.service"))
+        .expect("stat crustcompd.service")
+        .permissions()
+        .mode();
+    assert_eq!(unit_mode & 0o777, 0o644);
     let unit_file = fs::read_to_string(out_dir.join("crustcompd.service"))
         .expect("read generated crustcompd.service");
     assert!(unit_file.contains("UMask=0077"));

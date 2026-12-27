@@ -34,6 +34,7 @@ check='
     [ "$(stat -c %U:%G /var/lib/crustcomp)" = crustcomp:crustcomp ] || fail "owner of the root"
     [ "$(stat -c %U:%a /usr/local/bin/crustcomp)" = root:755 ] || fail "owner or mode of the binary"
     [ ! -e /var/lib/crustcomp/bin/crustcomp ] || fail "a binary was copied into the root"
+    [ "$(stat -c %U:%a /etc/systemd/system/crustcompd.service)" = root:644 ] || fail "owner or mode of the unit"
     grep -qx "User=crustcomp" /etc/systemd/system/crustcompd.service || fail "unit has no User=crustcomp"
     [ "$(cat /tmp/systemctl.log)" = daemon-reload ] || fail "systemctl: $(cat /tmp/systemctl.log)"
 
