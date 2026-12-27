@@ -1,0 +1,40 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: Remove credentials, internal host names and addresses before you paste anything.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands you ran, starting from a fresh root if possible.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `crustcomp version`
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, and how you installed it
+      placeholder: Debian 12, install.sh --system
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "`crustcomp status` and `crustcomp logs <plugin>`, if they help"
+      render: text

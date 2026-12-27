@@ -157,6 +157,16 @@ cargo test --workspace
    crustcomp mcp
    ```
 
+## Contributing
+
+Bug reports, ideas, documentation and code are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md); issues labelled [`good first issue`](https://github.com/kroniz-utab/crustcomp/labels/good%20first%20issue) and [`help wanted`](https://github.com/kroniz-utab/crustcomp/labels/help%20wanted) are open to anyone. This project follows a [Code of Conduct](CODE_OF_CONDUCT.md).
+
+Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[Apache-2.0](LICENSE).
+
 ## Documentation
 
 - [Core Guides](docs/guides/README.md): Installation from zero, folder architecture, TOML configuration, SeisComP migration, and configuration recommendations

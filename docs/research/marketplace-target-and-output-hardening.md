@@ -27,7 +27,7 @@ In `crates/crust-marketplace/src/store.rs`, both `install_target` (`store.rs:267
 | **APT** (`apt install`) | Positional package names never match local files in `cwd`, even if a `.deb` file with that name exists. Local `.deb` installs require a path prefix (`/`, `./`, or `../`, e.g., `apt install ./pkg.deb`); otherwise `apt` treats the argument as a repository package name. | `apt(8)`, `apt-get(8)`; Debian `apt-team/apt` `apt-private/private-install.cc` |
 | **npm** (`npm install`) | `npm-package-arg` distinguishes registry specs (`pkg`, `pkg@1.2.3`, `@scope/pkg`) from local filesystem targets purely by syntax: local paths must start with `/`, `./`, `../`, or `file:`. | npm docs (`docs.npmjs.com` `package-spec`, `npm-install`) |
 | **pip** (`pip install`) | Evaluates URLs, local project/archive paths, and requirement specifiers in order. In `pip/_internal/req/constructors.py`, local path handling is gated on path-like syntax (`_looks_like_path` / `os.path.sep` / archive extensions) rather than letting arbitrary bare names in `cwd` shadow PyPI packages. | PyPA `pip install` docs (`pip.pypa.io`); `pypa/pip` `src/pip/_internal/req/constructors.py` |
-| **SeisComP** (`seiscomp install-deps`) | **None (no analogous mechanism).** `seiscomp install-deps PKG1 [PKG2 ...]` (`src/system/apps/seiscomp/seiscomp-control.py:850-925`, identical behavior in `seiscomp-6.9.2`) maps fixed OS dependency group names (`base`, `gui`, `mariadb-server`, etc.) to bundled shell scripts under `share/deps/<distro>/<ver>/install-<pkg>.sh`. SeisComP has no plugin marketplace, no `<name>@<source>` target syntax, and no local-archive vs. registry target disambiguation. | Behavioral oracle: `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py:850-925` |
+| **SeisComP** (`seiscomp install-deps`) | **None (no analogous mechanism).** `seiscomp install-deps PKG1 [PKG2 ...]` (`src/system/apps/seiscomp/seiscomp-control.py:850-925`, identical behavior in `seiscomp-6.9.2`) maps fixed OS dependency group names (`base`, `gui`, `mariadb-server`, etc.) to bundled shell scripts under `share/deps/<distro>/<ver>/install-<pkg>.sh`. SeisComP has no plugin marketplace, no `<name>@<source>` target syntax, and no local-archive vs. registry target disambiguation. | Behavioral oracle: `seiscomp/src/system/apps/seiscomp/seiscomp-control.py:850-925` |
 
 ### 1.3 Recommended Fix, Edge Cases, and Brief Ambiguities
 
@@ -99,7 +99,7 @@ Never call `Path::exists()` or `Path::is_file()` during target classification. K
 - **Git (`git-config(1)`, https://git-scm.com/docs/git-config `core.quotePath`):**
   Escapes control characters (`\t`, `\n`, etc.) using C-style backslash sequences before writing paths to terminal output (`core.quotePath = true` by default; `false` passes non-ASCII UTF-8 bytes >= `0x80` through unquoted).
 - **SeisComP behavioral oracle:**
-  **None.** `seiscomp-control.py` (`on_list` at `617-703`, `on_status` at `718-752` in `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py`) inspects only local installed modules and has no remote catalog search or terminal-control-character escaping.
+  **None.** `seiscomp-control.py` (`on_list` at `617-703`, `on_status` at `718-752` in `seiscomp/src/system/apps/seiscomp/seiscomp-control.py`) inspects only local installed modules and has no remote catalog search or terminal-control-character escaping.
 
 ### 2.3 Recommended Fix, Edge Cases, and Brief Ambiguities
 
@@ -241,7 +241,7 @@ All three issues are independent, small, and can be implemented in parallel or i
   - `systemd` (`src/basic/escape.c`, `string-util.h`, `src/shared/logs-show.c`): https://github.com/systemd/systemd
   - Git `git-config(1)` (`core.quotePath`): https://git-scm.com/docs/git-config
 - **SeisComP behavioral oracle (AGPL-3.0, inspected for behavior only):**
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py:617-752, 850-925`
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/share/deps/debian/13/install-iloc.sh:6, 42`
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/share/deps/rhel/10/install-iloc.sh:6, 42`
-  - `/home/utabdev/seiscomp_work/seiscomp-6.9.2/src/system/apps/seiscomp/seiscomp-control.py:850-925`
+  - `seiscomp/src/system/apps/seiscomp/seiscomp-control.py:617-752, 850-925`
+  - `seiscomp/src/system/apps/seiscomp/share/deps/debian/13/install-iloc.sh:6, 42`
+  - `seiscomp/src/system/apps/seiscomp/share/deps/rhel/10/install-iloc.sh:6, 42`
+  - `seiscomp-6.9.2/src/system/apps/seiscomp/seiscomp-control.py:850-925`

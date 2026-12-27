@@ -2,7 +2,7 @@
 
 This research note grounds the design for CrustComP Issues [#44](https://github.com/kroniz-utab/crustcomp/issues/44), [#45](https://github.com/kroniz-utab/crustcomp/issues/45), and [#47](https://github.com/kroniz-utab/crustcomp/issues/47) (parent audit [#35](https://github.com/kroniz-utab/crustcomp/issues/35)) in the current codebase, pinned crate sources in `Cargo.lock`, Rust standard library guarantees, and SeisComP behavioral reference semantics (`docs/adr/0005-apache2-clean-room-linux-x86_64.md`).
 
-Pinned dependency versions in `/home/utabdev/seis-project/crustcomp/Cargo.lock`:
+Pinned dependency versions in `Cargo.lock`:
 - `rustls 0.23.46` (`Cargo.lock:801-803`)
 - `rustls-pemfile 2.2.0` (`Cargo.lock:815-817`)
 - `rustls-pki-types 1.16.0` (`Cargo.lock:824-826`)
@@ -202,7 +202,7 @@ Pinned dependency versions in `/home/utabdev/seis-project/crustcomp/Cargo.lock`:
 
 ### 3.2 SeisComP Behavioral Oracle (`scinv merge`, `scinv check`, and `Inventory` Lookup)
 
-*(Note: `/home/utabdev/seis-project/seiscomp` is the build wrapper repo `SeisComP/seiscomp`; its `doc/base/concepts/inventory.rst:48-74,132-191` documents the `scinv` two-stage pool merge workflow, while the C++ implementation lives in the sibling upstream repositories `SeisComP/main` and `SeisComP/common`, per `docs/research/seiscomp-architecture.md:13-20`. Described strictly as behavioral specification per ADR `0005`.)*
+*(Note: `seiscomp` is the build wrapper repo `SeisComP/seiscomp`; its `doc/base/concepts/inventory.rst:48-74,132-191` documents the `scinv` two-stage pool merge workflow, while the C++ implementation lives in the sibling upstream repositories `SeisComP/main` and `SeisComP/common`, per `docs/research/seiscomp-architecture.md:13-20`. Described strictly as behavioral specification per ADR `0005`.)*
 
 1. **Identity keys in SeisComP DataModel (`SeisComP/common/libs/seiscomp/datamodel/`):**
    - `NetworkIndex` (`network.h:47-75`): `(code, start)` — **two-part key** including `start` time.
@@ -331,6 +331,6 @@ Pinned dependency versions in `/home/utabdev/seis-project/crustcomp/Cargo.lock`:
   - `RUSTSEC-2025-0134` (`rustls-pemfile` unmaintained): <https://rustsec.org/advisories/RUSTSEC-2025-0134.html>
   - Serde `#[serde(deny_unknown_fields)]`: <https://serde.rs/container-attrs.html#deny_unknown_fields>
 - SeisComP behavioral reference (AGPL-3.0, cited only as behavioral oracle):
-  - Local wrapper docs: `/home/utabdev/seis-project/seiscomp/doc/base/concepts/inventory.rst:48-74,132-191`
+  - Local wrapper docs: `seiscomp/doc/base/concepts/inventory.rst:48-74,132-191`
   - Upstream `SeisComP/main`: `apps/tools/inventory/scinv/merge.cpp:294-378,409-449,490-531,572-669,1186-1299`, `check.cpp:114,141,205`, `inv.cpp:57-86` (<https://github.com/SeisComP/main/blob/master/apps/tools/inventory/scinv/merge.cpp>)
   - Upstream `SeisComP/common`: `libs/seiscomp/datamodel/{network.h:47-75,station.cpp:62-104,sensorlocation.h:48-76,stream.h:48-72,inventory.cpp:1905-1913,utils.cpp:129-194}`, `libs/seiscomp/client/inventory.cpp:610-650` (<https://github.com/SeisComP/common/blob/master/libs/seiscomp/datamodel/utils.cpp>)

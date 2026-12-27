@@ -2,7 +2,7 @@
 
 This research note grounds the design for CrustComP Issues [#37](https://github.com/kroniz-utab/crustcomp/issues/37), [#38](https://github.com/kroniz-utab/crustcomp/issues/38), [#39](https://github.com/kroniz-utab/crustcomp/issues/39), and [#50](https://github.com/kroniz-utab/crustcomp/issues/50) (arising from the `bcc4141` audit [#35](https://github.com/kroniz-utab/crustcomp/issues/35)) in:
 1. Exact verified behavior in this repository (`bins/crustcomp/src/cmd_supervisor.rs`, `crates/crust-marketplace/src/store.rs`, `crates/crust-marketplace/src/manifest.rs`, `crates/crust-ipc/src/transport.rs`).
-2. Behavioral comparison against SeisComP (`/home/utabdev/seis-project/seiscomp` and `/home/utabdev/seiscomp_work/seiscomp-6.9.2` used strictly as a black-box behavioral oracle per ADR [0005](../adr/0005-apache2-clean-room-linux-x86_64.md); no AGPL code is reproduced).
+2. Behavioral comparison against SeisComP (`seiscomp` and `seiscomp-6.9.2` used strictly as a black-box behavioral oracle per ADR [0005](../adr/0005-apache2-clean-room-linux-x86_64.md); no AGPL code is reproduced).
 3. Primary Linux kernel/man-page semantics (`prctl(2)`, `PR_SET_PDEATHSIG(2const)`, `signal-safety(7)`), Rust `std::os::unix::process::CommandExt::pre_exec` safety contracts (`rustc 1.100.0`), and non-blocking stop state machines in `systemd`, `s6`, and `runit`.
 
 ---
@@ -253,23 +253,23 @@ Inspecting `bins/crustcomp/src/cmd_supervisor.rs` shows **three places where set
   - `prctl(2)` / `PR_SET_PDEATHSIG(2const)` (`PR_SET_PDEATHSIG` semantics, parent-thread-exit caveat, `fork` + setuid/setgid/capabilities reset, already-dead-parent race)
   - `signal-safety(7)` (async-signal-safe functions permitted between `fork()` and `execve()`, including `getppid(2)` and `_exit(2)`)
 - **Rust standard library (`rustc 1.100.0`):**
-  - `/home/utabdev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/share/doc/rust/html/src/std/os/unix/process.rs.html:36-130` (`std::os::unix::process::CommandExt::pre_exec` async-signal-safety, allocator/mutex restrictions, `Error::new` vs `last_os_error`, panic abort caveat)
+  - `~/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/share/doc/rust/html/src/std/os/unix/process.rs.html:36-130` (`std::os::unix::process::CommandExt::pre_exec` async-signal-safety, allocator/mutex restrictions, `Error::new` vs `last_os_error`, panic abort caveat)
 - **External supervisor references:**
   - `systemd.kill(5)` & `systemd.service(5)` (systemd `259.5` local man pages: `KillSignal=`, `TimeoutStopSec=`, `SendSIGKILL=`, `FinalKillSignal=`)
   - skarnet `s6`: <https://skarnet.org/software/s6/s6-supervise.html>, <https://skarnet.org/software/s6/s6-svc.html>
   - `runit`: <https://smarden.org/runit/runsv.8.html>, <https://smarden.org/runit/sv.8.html>
 - **SeisComP behavioral oracle (AGPL-3.0, cited by path:line only):**
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py:166-167, 236-300, 411-587, 784-788, 1147-1299, 1601-1623`
-  - `/home/utabdev/seis-project/seiscomp/src/system/libs/python/seiscomp/kernel.py:132-229, 295-387`
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/utils/trylock.c:17-56`, `waitlock.c:18-77`, `run_with_lock.c:38-118`, `lockutil.c:16-67`
+  - `seiscomp/src/system/apps/seiscomp/seiscomp-control.py:166-167, 236-300, 411-587, 784-788, 1147-1299, 1601-1623`
+  - `seiscomp/src/system/libs/python/seiscomp/kernel.py:132-229, 295-387`
+  - `seiscomp/src/system/apps/utils/trylock.c:17-56`, `waitlock.c:18-77`, `run_with_lock.c:38-118`, `lockutil.c:16-67`
 - **CrustComP repository files:**
-  - `/home/utabdev/seis-project/crustcomp/bins/crustcomp/src/cmd_supervisor.rs:118-258, 261-329, 421-611, 714-800, 987-1180, 1182-1922, 2687-2729, 2822-2928, 3063-3098`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-marketplace/src/store.rs:75-95, 145-166, 317-362, 383-440, 719-812`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-marketplace/src/manifest.rs:9-25, 267-306`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-marketplace/src/archive.rs:98, 368`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-marketplace/src/error.rs:7-248`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-ipc/src/transport.rs:335-463`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-plugin-sdk/src/lib.rs:657-730`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-plugin-sdk/src/event.rs:650, 774-785`
-  - `/home/utabdev/seis-project/crustcomp/bins/crustcomp/src/cmd_scaffold.rs:51-52, 107-108`
-  - `/home/utabdev/seis-project/crustcomp/bins/crustcomp/tests/cli_supervisor_ipc.rs:106-143, 289-348`
+  - `bins/crustcomp/src/cmd_supervisor.rs:118-258, 261-329, 421-611, 714-800, 987-1180, 1182-1922, 2687-2729, 2822-2928, 3063-3098`
+  - `crates/crust-marketplace/src/store.rs:75-95, 145-166, 317-362, 383-440, 719-812`
+  - `crates/crust-marketplace/src/manifest.rs:9-25, 267-306`
+  - `crates/crust-marketplace/src/archive.rs:98, 368`
+  - `crates/crust-marketplace/src/error.rs:7-248`
+  - `crates/crust-ipc/src/transport.rs:335-463`
+  - `crates/crust-plugin-sdk/src/lib.rs:657-730`
+  - `crates/crust-plugin-sdk/src/event.rs:650, 774-785`
+  - `bins/crustcomp/src/cmd_scaffold.rs:51-52, 107-108`
+  - `bins/crustcomp/tests/cli_supervisor_ipc.rs:106-143, 289-348`

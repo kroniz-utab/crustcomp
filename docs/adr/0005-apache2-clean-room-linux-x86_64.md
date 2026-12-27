@@ -9,4 +9,4 @@ CrustComP is licensed under Apache-2.0 and built natively for Linux `x86_64` (he
 ## Consequences
 
 - Prevents AGPL-3.0 copyleft contamination while allowing permissive open-source and commercial adoption.
-- Keeps reference SeisComP code in `/home/utabdev/seis-project/seiscomp` strictly as a black-box behavioral oracle and protocol reference, never as copied source.
+- Keeps the reference SeisComP source tree strictly as a black-box behavioral oracle and protocol reference, never as copied source.

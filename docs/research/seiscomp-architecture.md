@@ -1,12 +1,12 @@
 # SeisComP Architecture Deep Dive (v7.5.0)
 
-**Target Reference:** `/home/utabdev/seis-project/seiscomp` (`git` tag `7.5.0`, commit `6354706`, branch `v7`, `SEISCOMP_VERSION_MAJOR=7`, `MINOR=5`, `PATCH=0` per `src/system/libs/seiscomp/version.h:27-29`).
+**Target Reference:** `seiscomp` (`git` tag `7.5.0`, commit `6354706`, branch `v7`, `SEISCOMP_VERSION_MAJOR=7`, `MINOR=5`, `PATCH=0` per `src/system/libs/seiscomp/version.h:27-29`).
 
 ---
 
 ## 1. Repository Layout & Multi-Repository Distribution Model
 
-A critical structural finding of this audit is that `/home/utabdev/seis-project/seiscomp` is **not** the entire SeisComP source tree; it is the **base system/build wrapper repository** (`SeisComP/seiscomp`).
+A critical structural finding of this audit is that `seiscomp` is **not** the entire SeisComP source tree; it is the **base system/build wrapper repository** (`SeisComP/seiscomp`).
 
 Per `README.md:24-67`, SeisComP splits its source code across multiple independent Git repositories:
 
