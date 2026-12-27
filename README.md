@@ -9,22 +9,22 @@ This repository (`kroniz-utab/crustcomp`) holds the agnostic **core platform** (
 On Linux `x86_64`, run the public installer:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
 ```
 
-This installs the latest [release](https://github.com/kroniz-utab/crustcomp/releases). To build the `development` branch, or force a source build:
+This installs the latest [release](https://github.com/kroniz-utab/crustcomp/releases). A release archive is installed only after its SHA-256 was verified, so this needs `sha256sum`. To build the `development` branch, or force a source build:
 
 ```bash
 # Build the development branch from source
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch development
 
 # Force building from source (bootstraps minimal rustup if cargo is missing)
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --from-source
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --from-source
 ```
 
 Supported installer flags (`install.sh --help`):
 
-- `--branch <name>` — Git branch to build from source (default: `development`)
+- `--branch <name>` — Git branch to build from source (default: `stable`)
 - `--version <tag>` — Specific release tag to install
 - `--from-source` — Skip release lookup and build `crustcomp` (`--release --locked`) from source
 - `--source-dir <path>` — Build and install from an existing local checkout

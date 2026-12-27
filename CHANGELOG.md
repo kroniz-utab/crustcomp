@@ -15,7 +15,7 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 - **Configuration:** layered TOML with global, per-Plugin, Binding Profile and Station Binding settings. `crustcomp config show` prints the resolved result, and `crustcomp reload` applies changes without a restart where the Plugin supports it.
 - **Inventory:** reads StationXML, SC3ML and Dataless SEED into one shared cache, with an optional cache for full instrument responses.
 - **SeisComP migration:** `crustcomp import seiscomp` converts configuration, bindings and Inventory without changing the SeisComP installation.
-- **Deployment:** a static binary for Linux `x86_64`, a one-line installer, and `crustcomp systemd generate`.
+- **Deployment:** a static binary for Linux `x86_64`, a one-line installer that installs the latest stable release only after verifying its SHA-256, and `crustcomp systemd generate`.
 - **Plugin authoring:** `crustcomp plugin new` and `plugin pack`, the `crustcomp-sdk` crate on crates.io, and a built-in MCP server with the Plugin contract.
 
 ### Security

@@ -13,7 +13,7 @@ The release binary is statically linked, so it does not depend on the distributi
 - `bash` (on Alpine: `apk add bash curl`)
 - `curl`
 - `tar`
-- `sha256sum` (optional, used to verify release checksums when present)
+- `sha256sum` (verifies the release archive; a source build does not need it)
 
 ### Additional Requirements for Building from Source
 
@@ -32,14 +32,14 @@ If no matching prebuilt release archive is available, or if you pass `--from-sou
 Run the official installer script from the repository:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
 ```
 
-This installs the latest stable release. Without `--branch stable`, the script builds the `development` branch from source.
+This installs the latest stable release. To build the `development` branch from source, pass `--branch development`.
 
 `install.sh`:
 
-1. When `--branch stable` or `--version <tag>` is selected (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive (and verifies `.sha256` if `sha256sum` is available).
+1. On the `stable` branch (the default) or with `--version <tag>` (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive. It installs the archive only after verifying its SHA-256, and stops with nothing installed if `sha256sum` is missing or the `.sha256` file cannot be downloaded.
 2. For non-`stable` branches (`development`, `nightly`) without `--version`, or when no prebuilt release is found, skips `/releases/latest` lookup on non-`stable` branches, downloads source from the selected branch/tag, and compiles `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set appropriately for the channel or tag.
 3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`.
 4. Runs `crustcomp --root "$CRUSTCOMP_ROOT" init`.
@@ -50,16 +50,19 @@ This installs the latest stable release. Without `--branch stable`, the script b
 
 ```bash
 # Install the latest stable release
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
+
+# Build the development branch from source
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch development
 
 # Install a specific release tag (falls back to building that tag from source if no binary asset exists)
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --version v0.1.0
 
 # Force building from source instead of checking prebuilt releases
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --from-source
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --from-source
 
 # Custom root directory and binary path
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- \
   --root /var/lib/crustcomp \
   --bin-dir /usr/local/bin
 ```
@@ -68,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/i
 
 | CLI Flag | Environment Variable | Default | Behavior |
 | :--- | :--- | :--- | :--- |
-| `--branch <name>` | `CRUSTCOMP_BRANCH` | `development` | Git branch used when building from source (non-`stable` branches skip `/releases/latest` unless `--version` is passed) |
+| `--branch <name>` | `CRUSTCOMP_BRANCH` | `stable` | Git branch used when building from source (non-`stable` branches skip `/releases/latest` unless `--version` is passed) |
 | `--version <tag>` | `CRUSTCOMP_VERSION` | Latest release (on `stable`) | Specific release tag to download or build from source |
 | `--from-source` | _(none)_ | Off (`0`) | Skip release lookup and build `--release --locked` from source |
 | `--source-dir <path>` | `CRUSTCOMP_SRC_DIR` | _(unset)_ | Build and install from an existing local checkout (implies `--from-source`) |
@@ -262,7 +265,7 @@ systemctl --user status crustcompd.service
 2. Re-run `install.sh` with your target channel, version, or `--source-dir`:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --branch stable
+   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
    ```
 
    Because `crustcomp init` preserves existing `etc/global.toml`, `etc/plugins/`, `etc/bindings/`, and `etc/inventory/` files, your configuration stays intact.
