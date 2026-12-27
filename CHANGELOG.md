@@ -11,6 +11,7 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 ### Added
 
 - **Supervisor:** starts enabled Plugins in dependency order, checks their health, restarts crashed Plugins with a growing delay, and stops them cleanly.
+- **Plugin contract:** a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health`. A Plugin that never answers keeps running, and `crustcomp status` and its log report it. The contract covers compatibility, not safety.
 - **Marketplaces:** register a catalog from HTTPS, Git or a local directory, then install, upgrade and remove single Plugins or Bundles.
 - **Configuration:** layered TOML with global, per-Plugin, Binding Profile and Station Binding settings. `crustcomp config show` prints the resolved result, and `crustcomp reload` applies changes without a restart where the Plugin supports it.
 - **Inventory:** reads StationXML, SC3ML and Dataless SEED into one shared cache, with an optional cache for full instrument responses.

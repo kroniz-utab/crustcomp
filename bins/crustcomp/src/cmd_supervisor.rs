@@ -33,6 +33,7 @@ const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Per-probe bound on connect, handshake, request, and response for supervisor health polls.
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// A Running plugin whose control socket fails every probe this long is terminated and restarted.
+/// Also the grace after a start for the first `Health` answer the Plugin contract requires.
 const UNRESPONSIVE_RESTART_AFTER: Duration = Duration::from_secs(30);
 const DAEMON_START_BASE_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_START_MIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -180,6 +181,9 @@ pub struct PluginRuntimeStatus {
     /// Visible stations computed by the Plugin.
     #[serde(default)]
     pub visible_stations: Vec<String>,
+    /// Running but never answered `Health` within the grace period, so the Plugin contract is unmet.
+    #[serde(default)]
+    pub contract_unmet: bool,
 }
 
 fn enabled_path(root: &CrustRoot) -> PathBuf {
@@ -905,8 +909,13 @@ pub fn run_status(root: &CrustRoot, json: bool) -> Result<(), String> {
                 .pid
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "-".to_string());
+            let contract = if p.contract_unmet {
+                " contract=unmet (never answered Health)"
+            } else {
+                ""
+            };
             println!(
-                "{:<16} state={:<8} pid={:<8} uptime={}s restarts={} healthy={} inv_mapped={} stations={}",
+                "{:<16} state={:<8} pid={:<8} uptime={}s restarts={} healthy={} inv_mapped={} stations={}{contract}",
                 p.name,
                 p.state,
                 pid_str,
@@ -1256,6 +1265,10 @@ struct ManagedPlugin {
     unresponsive_since: Option<Instant>,
     /// The control socket answered at least once since spawn.
     control_seen: bool,
+    /// A well-formed `Health` response arrived since spawn.
+    health_answered: bool,
+    /// The grace period passed without one; already logged for this start.
+    contract_unmet: bool,
     /// SIGKILL deadline after an unresponsive plugin was sent SIGTERM.
     term_deadline: Option<Instant>,
     /// SIGKILL already sent for this run; later ticks only reap (never resend or block).
@@ -1303,6 +1316,8 @@ impl ManagedPlugin {
             healthy: false,
             unresponsive_since: None,
             control_seen: false,
+            health_answered: false,
+            contract_unmet: false,
             term_deadline: None,
             killed: false,
             inventory_mapped: false,
@@ -1350,6 +1365,7 @@ impl ManagedPlugin {
             assigned_stations: self.assigned_stations.clone(),
             scope_rules: self.scope_rules.clone(),
             visible_stations: self.visible_stations.clone(),
+            contract_unmet: self.contract_unmet && self.state == PluginState::Running,
         }
     }
 }
@@ -1564,6 +1580,8 @@ impl Supervisor {
         managed.healthy = false;
         managed.unresponsive_since = None;
         managed.control_seen = false;
+        managed.health_answered = false;
+        managed.contract_unmet = false;
         managed.term_deadline = None;
         managed.killed = false;
         Ok(())
@@ -1670,6 +1688,10 @@ impl Supervisor {
                 Some(Ok(resp)) => {
                     managed.healthy = resp.ok;
                     managed.control_seen = true;
+                    if matches!(req, ControlRequest::Health) {
+                        managed.health_answered = true;
+                        managed.contract_unmet = false;
+                    }
                     managed.unresponsive_since = None;
                     managed.inventory_mapped = resp.inventory.mapped;
                     managed.inventory_stations = resp.inventory.stations;
@@ -1702,6 +1724,32 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// Warn once per start about a Plugin that has not answered `Health`; it keeps running.
+    fn report_unmet_contract(&mut self, idx: usize) {
+        let managed = &mut self.plugins[idx];
+        if managed.state != PluginState::Running
+            || managed.health_answered
+            || managed.contract_unmet
+            || managed
+                .started_at
+                .is_none_or(|t| t.elapsed() < UNRESPONSIVE_RESTART_AFTER)
+        {
+            return;
+        }
+        managed.contract_unmet = true;
+        let line = append_plugin_log_line(
+            &self.root,
+            &managed.record.name,
+            "WARN",
+            &format!(
+                "has not answered Health within {}s of its start, so it does not meet the \
+                 Plugin contract; it keeps running",
+                UNRESPONSIVE_RESTART_AFTER.as_secs()
+            ),
+        );
+        eprintln!("{line}");
     }
 
     /// SIGTERM a plugin unresponsive past [`UNRESPONSIVE_RESTART_AFTER`], then SIGKILL it once its
@@ -1922,6 +1970,10 @@ impl Supervisor {
         if should_poll_health {
             let all: Vec<usize> = (0..self.plugins.len()).collect();
             self.probe_plugins(&all, &ControlRequest::Health, false);
+            // Only right after a probe, so a long blocking start cannot report an unprobed Plugin.
+            for i in all {
+                self.report_unmet_contract(i);
+            }
         }
 
         for i in 0..self.plugins.len() {
@@ -3357,5 +3409,116 @@ mod tests {
             stop.ok && sup.stopping,
             "empty StopPlugins stops the supervisor"
         );
+    }
+
+    // ---- Plugin contract: a Plugin that never answers Health is reported, never restarted ----
+
+    fn end_grace(sup: &mut Supervisor) {
+        sup.plugins[0].started_at = Some(Instant::now() - UNRESPONSIVE_RESTART_AFTER);
+    }
+
+    fn contract_warnings(root: &CrustRoot, name: &str) -> usize {
+        fs::read_to_string(plugin_log_path(root, name))
+            .unwrap_or_default()
+            .matches("does not meet the Plugin contract")
+            .count()
+    }
+
+    #[test]
+    fn plugin_that_never_answers_health_is_reported_once_per_start() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+        // A real entrypoint, so the Supervisor can start it again.
+        let bin = root.plugins_dir().join("mute").join("mute");
+        fs::create_dir_all(bin.parent().expect("parent")).expect("mkdir");
+        fs::write(&bin, "#!/bin/sh\nexec sleep 600\n").expect("write bin");
+        fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        sup.plugins
+            .push(ManagedPlugin::new(fake_record("mute", &[])));
+        sup.spawn_plugin(0).expect("spawn");
+
+        tick(&mut sup);
+        assert!(!sup.plugins[0].status().contract_unmet, "still starting");
+
+        end_grace(&mut sup);
+        for _ in 0..3 {
+            tick(&mut sup);
+        }
+        let status = sup.plugins[0].status();
+        assert!(status.contract_unmet);
+        assert_eq!(status.state, "running");
+        assert_eq!(status.restart_count, 0);
+        assert_eq!(contract_warnings(&root, "mute"), 1);
+
+        for state in [
+            PluginState::Stopped,
+            PluginState::Stopping,
+            PluginState::Backoff,
+        ] {
+            sup.plugins[0].state = state;
+            assert!(!sup.plugins[0].status().contract_unmet, "{state:?}");
+        }
+
+        // Restart: the new start begins clean and may warn once again.
+        let _ = sup.plugins[0].child.as_mut().expect("child").kill();
+        let _ = sup.plugins[0].child.take().expect("child").wait();
+        sup.spawn_plugin(0).expect("respawn");
+        assert!(!sup.plugins[0].status().contract_unmet);
+        end_grace(&mut sup);
+        tick(&mut sup);
+        assert_eq!(contract_warnings(&root, "mute"), 2);
+
+        // A late answer clears it.
+        let _server = FakeControl::serve(bind_stuck(&root, "mute"), true, "healthy");
+        tick(&mut sup);
+        assert!(!sup.plugins[0].status().contract_unmet);
+        stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
+    }
+
+    #[test]
+    fn unhealthy_health_answer_meets_the_contract() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        let _server = FakeControl::serve(bind_stuck(&root, "sick"), false, "degraded");
+        push_running(&mut sup, "sick", "sleep 600");
+        end_grace(&mut sup);
+        tick(&mut sup);
+
+        assert!(!sup.plugins[0].healthy);
+        assert!(!sup.plugins[0].status().contract_unmet);
+        assert_eq!(contract_warnings(&root, "sick"), 0);
+        stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
+    }
+
+    #[test]
+    fn malformed_health_answer_does_not_meet_the_contract() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(tmp.path()).expect("root");
+        crustcomp_sdk::config::init_root(&root).expect("init_root");
+        let mut sup = Supervisor::new(root.clone()).expect("supervisor");
+
+        let listener = bind_stuck(&root, "garbled");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let (mut conn, _) =
+                accept_uds(stream, &Handshake::new("fake-plugin")).expect("handshake");
+            let _: (u16, u8, ControlRequest) = conn.recv_json().expect("request");
+            conn.send_json(TOPIC_CONTROL_RESP, &"nonsense")
+                .expect("reply");
+        });
+        push_running(&mut sup, "garbled", "sleep 600");
+        end_grace(&mut sup);
+        tick(&mut sup);
+        server.join().expect("server");
+
+        assert!(sup.plugins[0].control_seen, "it did write an answer");
+        assert!(sup.plugins[0].status().contract_unmet);
+        stop_managed_plugin(&root, &mut sup.plugins[0], Duration::from_secs(1));
     }
 }

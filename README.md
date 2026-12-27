@@ -120,6 +120,8 @@ cargo test --workspace
    crustcomp stop [plugins...]
    ```
 
+   The Plugin contract is a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health` on the control socket; `crustcomp-sdk` is the official way to meet it, but any language may be used. A wrong manifest or version is refused at install. A Plugin that never answers `Health` keeps running, but `status` reports it. The contract covers compatibility, not safety: a Plugin that meets it can still do harm.
+
    Shutdown grace timeouts default to `10s` and can be configured globally or per-Plugin via `[supervisor].stop_grace_timeout_secs` in `etc/global.toml`, `[supervisor.plugins.<name>].stop_grace_timeout_secs`, or `etc/plugins/<name>.toml`.
 
    For `systemd` deployments:
