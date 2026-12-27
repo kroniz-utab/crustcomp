@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -126,7 +127,7 @@ fn plugin_new_single_builds_packs_installs_and_runs_under_crustcompd() {
     assert_eq!(manifest.arch, "x86_64");
 
     let cargo_toml = fs::read_to_string(plug_dir.join("Cargo.toml")).expect("read Cargo.toml");
-    assert!(cargo_toml.contains("crustcomp-sdk = \"0.1.1\""));
+    assert!(cargo_toml.contains("crustcomp-sdk = \"0.2.0\""));
     let main_rs = fs::read_to_string(plug_dir.join("src/main.rs")).expect("read src/main.rs");
     assert!(main_rs.contains("PluginContext"));
     assert!(main_rs.contains("PluginRuntime::with_hooks"));
@@ -279,7 +280,7 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path().join("root");
 
-    let stdout_res = run_cli(Some(&root), &["systemd", "generate"]);
+    let stdout_res = run_cli(Some(&root), &["systemd", "generate", "--user"]);
     assert!(
         stdout_res.status.success(),
         "systemd generate failed: stderr={}",
@@ -296,7 +297,9 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     assert!(unit.contains("ExecReload="));
     assert!(unit.contains("reload"));
     assert!(unit.contains("Restart=on-failure"));
-    assert!(unit.contains("WantedBy=multi-user.target"));
+    assert!(unit.contains("NoNewPrivileges=yes"));
+    assert!(!unit.contains("User="));
+    assert!(unit.contains("WantedBy=default.target"));
 
     let out_dir = tmp.path().join("systemd-units");
     let file_res = run_cli(
@@ -314,6 +317,11 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
         "systemd generate --user --out failed: stderr={}",
         String::from_utf8_lossy(&file_res.stderr)
     );
+    let unit_mode = fs::metadata(out_dir.join("crustcompd.service"))
+        .expect("stat crustcompd.service")
+        .permissions()
+        .mode();
+    assert_eq!(unit_mode & 0o777, 0o644);
     let unit_file = fs::read_to_string(out_dir.join("crustcompd.service"))
         .expect("read generated crustcompd.service");
     assert!(unit_file.contains("UMask=0077"));
@@ -326,7 +334,7 @@ fn systemd_generate_emits_valid_unit_to_stdout_and_file() {
     // Control characters (\n, \r) in CRUSTCOMP_ROOT must be rejected to block unit injection
     for bad_suffix in ["bad\nExecStartPre=/bin/evil", "bad\rExecStartPre=/bin/evil"] {
         let bad_root = tmp.path().join(bad_suffix);
-        let bad_res = run_cli(Some(&bad_root), &["systemd", "generate"]);
+        let bad_res = run_cli(Some(&bad_root), &["systemd", "generate", "--user"]);
         assert!(
             !bad_res.status.success(),
             "systemd generate must reject control char root {bad_suffix:?}"
@@ -346,7 +354,7 @@ fn systemd_generate_quotes_env_and_escapes_percent_in_paths() {
     let out = Command::new(&copied_bin)
         .arg("--root")
         .arg(&root)
-        .args(["systemd", "generate"])
+        .args(["systemd", "generate", "--user"])
         .output()
         .expect("run copied crustcomp systemd generate");
     assert!(
@@ -374,6 +382,39 @@ fn systemd_generate_quotes_env_and_escapes_percent_in_paths() {
         unit.contains(&format!("ExecStop=\"{expected_bin}\" stop")),
         "unexpected unit:\n{unit}"
     );
+}
+
+#[test]
+fn systemd_generate_system_unit_fails_without_the_service_user() {
+    let has_user = Command::new("id")
+        .args(["-u", "crustcomp"])
+        .output()
+        .expect("run id")
+        .status
+        .success();
+    if has_user {
+        return;
+    }
+    let tmp = TempDir::new().expect("tempdir");
+    let out_dir = tmp.path().join("units");
+
+    let res = run_cli(
+        Some(&tmp.path().join("root")),
+        &[
+            "systemd",
+            "generate",
+            "--out",
+            out_dir.to_str().expect("utf8 out_dir"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(!res.status.success());
+    assert!(
+        stderr.contains("sudo useradd --system --user-group --home-dir /var/lib/crustcomp --shell /usr/sbin/nologin crustcomp"),
+        "got:\n{stderr}"
+    );
+    assert!(res.stdout.is_empty());
+    assert!(!out_dir.exists(), "nothing may be written");
 }
 
 #[test]

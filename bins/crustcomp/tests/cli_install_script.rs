@@ -470,7 +470,7 @@ fn install_script_honors_explicit_build_version_env_and_version_tag_precedence()
     let explicit_target_str = explicit_target.to_str().expect("target utf8");
 
     // 1. Explicit CRUSTCOMP_BUILD_VERSION overrides --branch nightly and --branch stable.
-    for (branch, explicit_bv) in [("nightly", "0.1.0a-nightly"), ("stable", "0.1.0a-dev")] {
+    for (branch, explicit_bv) in [("nightly", "0.1.0-nightly.2"), ("stable", "0.1.0-dev.2")] {
         let run_dir = TempDir::new().expect("run dir");
         let root_dir = run_dir.path().join("root");
         let bin_dir = run_dir.path().join("bin");
@@ -720,12 +720,22 @@ fn installation_docs_align_with_musl_target_triple() {
 
 #[test]
 fn install_script_aborts_on_release_sha256_mismatch_without_installing() {
+    assert_sha256_refused(
+        "0000000000000000000000000000000000000000000000000000000000000000  crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz\n",
+    );
+    // A valid line for some other file, here the empty /dev/null.
+    assert_sha256_refused(
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /dev/null\n",
+    );
+}
+
+fn assert_sha256_refused(sha256_file: &str) {
     let h = InstallHarness::new();
     h.create_release_musl_tarball("0.1.0", "0.1.0");
     fs::write(
         h.releases_dir
             .join("crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"),
-        "0000000000000000000000000000000000000000000000000000000000000000  crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz\n",
+        sha256_file,
     )
     .expect("overwrite bad sha256");
 
@@ -950,4 +960,203 @@ fn install_script_honors_src_dir_branch_and_version_env_vars() {
         run_installed_version(&bin_dir.join("crustcomp"), "version"),
         "crustcomp 0.1.0-nightly"
     );
+}
+
+/// A PATH holding the stubs and only the host tools the installer needs, without `sha256sum`.
+fn path_without_sha256sum(h: &InstallHarness) -> String {
+    let tools = h._temp.path().join("tools");
+    fs::create_dir_all(&tools).expect("tools dir");
+    let host_path = std::env::var_os("PATH").expect("PATH");
+    for name in [
+        "awk", "basename", "bash", "cat", "chmod", "cp", "dirname", "env", "find", "grep", "gzip",
+        "head", "id", "mkdir", "mktemp", "mv", "rm", "sed", "tar", "touch", "uname",
+    ] {
+        let target = std::env::split_paths(&host_path)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("host tool {name} not found"));
+        std::os::unix::fs::symlink(target, tools.join(name)).expect("symlink host tool");
+    }
+    format!("{}:{}", h.stub_bin_dir.display(), tools.display())
+}
+
+fn assert_release_refused_without_installing(
+    h: &InstallHarness,
+    extra_envs: &[(&str, Option<&str>)],
+) {
+    let run_dir = TempDir::new().expect("run dir");
+    let root_dir = run_dir.path().join("root");
+    let bin_dir = run_dir.path().join("bin");
+
+    let out = h.run_install(
+        &[
+            "--version",
+            "0.1.0",
+            "--root",
+            root_dir.to_str().expect("root utf8"),
+            "--bin-dir",
+            bin_dir.to_str().expect("bin utf8"),
+            "--no-modify-path",
+            "--no-rustup",
+        ],
+        extra_envs,
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "install.sh must abort:\n{}\n{stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("--from-source"),
+        "message must name --from-source, got:\n{stderr}"
+    );
+    assert!(!root_dir.exists(), "nothing may be written to --root");
+    assert!(!bin_dir.exists(), "nothing may be written to --bin-dir");
+    assert!(
+        h.read_cargo_log().is_empty(),
+        "must not fall back to a source build: {}",
+        h.read_cargo_log()
+    );
+}
+
+#[test]
+fn install_script_refuses_a_release_without_its_sha256_file() {
+    let h = InstallHarness::new();
+    h.create_release_musl_tarball("0.1.0", "0.1.0");
+    fs::remove_file(
+        h.releases_dir
+            .join("crustcomp-0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"),
+    )
+    .expect("remove sha256");
+
+    assert_release_refused_without_installing(&h, &[]);
+}
+
+#[test]
+fn install_script_needs_sha256sum_for_a_release_but_not_for_a_source_build() {
+    let h = InstallHarness::new();
+    h.create_release_musl_tarball("0.1.0", "0.1.0");
+    let path = path_without_sha256sum(&h);
+
+    assert_release_refused_without_installing(&h, &[("PATH", Some(&path))]);
+
+    let src_dir = h.create_source_dir("src-no-sha256sum", "0.1.0");
+    let run_dir = TempDir::new().expect("run dir");
+    let out = h.run_install(
+        &[
+            "--from-source",
+            "--source-dir",
+            src_dir.to_str().expect("src utf8"),
+            "--root",
+            run_dir.path().join("root").to_str().expect("root utf8"),
+            "--bin-dir",
+            run_dir.path().join("bin").to_str().expect("bin utf8"),
+            "--no-init",
+            "--no-modify-path",
+            "--no-rustup",
+        ],
+        &[("PATH", Some(&path))],
+    );
+    assert!(
+        out.status.success(),
+        "--from-source must not need sha256sum:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn install_script_defaults_to_the_stable_channel() {
+    let h = InstallHarness::new();
+    h.create_branch_archive("stable", "0.1.0");
+
+    // Without a release, the default builds the stable branch with a plain version.
+    for (release, expected_version) in [(false, "crustcomp 0.1.0"), (true, "crustcomp 9.9.9")] {
+        if release {
+            h.write_latest_tag("v9.9.9");
+            h.create_release_musl_tarball("v9.9.9", "9.9.9");
+        }
+        let run_dir = TempDir::new().expect("run dir");
+        let root_dir = run_dir.path().join("root");
+        let bin_dir = run_dir.path().join("bin");
+
+        let out = h.run_install(
+            &[
+                "--root",
+                root_dir.to_str().expect("root utf8"),
+                "--bin-dir",
+                bin_dir.to_str().expect("bin utf8"),
+                "--no-init",
+                "--no-modify-path",
+                "--no-rustup",
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "install.sh failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let curl_log = h.read_curl_log();
+        assert!(curl_log.contains("/releases/latest"), "got:\n{curl_log}");
+        assert_eq!(
+            curl_log.contains("/archive/refs/heads/stable.tar.gz"),
+            !release,
+            "got:\n{curl_log}"
+        );
+        assert_eq!(
+            run_installed_version(&bin_dir.join("crustcomp"), "version"),
+            expected_version
+        );
+    }
+}
+
+fn running_as_root() -> bool {
+    let out = Command::new("id").arg("-u").output().expect("id -u");
+    String::from_utf8_lossy(&out.stdout).trim() == "0"
+}
+
+fn assert_install_refused(h: &InstallHarness, args: &[&str], needle: &str) {
+    let out = h.run_install(args, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{args:?} must be refused:\n{stderr}");
+    assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    assert!(h.read_curl_log().is_empty(), "{}", h.read_curl_log());
+    assert!(h.read_cargo_log().is_empty(), "{}", h.read_cargo_log());
+}
+
+#[test]
+fn install_script_refuses_a_system_install_it_cannot_do() {
+    // As root these would not be refused for the reason under test; see smoke-system-install.sh.
+    if running_as_root() {
+        return;
+    }
+    let h = InstallHarness::new();
+    assert_install_refused(&h, &["--system"], "must run as root");
+    for flag in ["--root", "--bin-dir"] {
+        let dir = h._temp.path().join("target-dir");
+        let args = ["--system", flag, dir.to_str().expect("dir utf8")];
+        assert_install_refused(&h, &args, "cannot be combined");
+        assert!(!dir.exists(), "nothing may be written");
+    }
+}
+
+#[test]
+fn install_script_refuses_a_root_owned_by_another_user_before_installing() {
+    // Root owns `/usr`, so this needs a test user who is not root.
+    if running_as_root() {
+        return;
+    }
+    let h = InstallHarness::new();
+    let bin_dir = h._temp.path().join("bin");
+    let args = [
+        "--root",
+        "/usr",
+        "--bin-dir",
+        bin_dir.to_str().expect("bin utf8"),
+        "--no-modify-path",
+    ];
+    assert_install_refused(&h, &args, "is owned by root");
+    assert!(!bin_dir.exists(), "no binary may be installed");
 }

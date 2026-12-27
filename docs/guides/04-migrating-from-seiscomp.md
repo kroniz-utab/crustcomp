@@ -28,7 +28,7 @@ Before running the importer:
 2. **Locate and inspect `$SEISCOMP_ROOT`:** Typically `/opt/seiscomp` or `~/seiscomp`. Ensure your current user has read permissions on `$SEISCOMP_ROOT/etc/`.
 3. **Check for symlinks inside `$SEISCOMP_ROOT/etc/`:** For safety, `crustcomp import seiscomp` skips symlinks in `etc/`, `etc/key/`, and `etc/inventory/` and emits a warning. If you rely on symlinked `.cfg` or inventory files, resolve or copy the real target files first, or copy them manually afterward.
 4. **Check for `include` paths escaping `$SEISCOMP_ROOT`:** The importer parses `include` directives recursively, but enforces strict path containment inside `$SEISCOMP_ROOT`. Any `include` pointing outside `$SEISCOMP_ROOT` aborts the import with a parse error.
-5. **Choose a target `$CRUSTCOMP_ROOT`:** For your first pass, test against a staging directory using `--root /tmp/crustcomp-staging` before importing into your production `$CRUSTCOMP_ROOT` (default `~/.crustcomp`).
+5. **Choose a target `$CRUSTCOMP_ROOT`:** For your first pass, test against a staging directory using `--root /tmp/crustcomp-staging` before importing into your production `$CRUSTCOMP_ROOT` (see the [lookup order](02-folder-architecture.md#1-resolving-crustcomp_root)).
 
 ---
 
@@ -54,7 +54,7 @@ Run the importer pointing at your legacy `$SEISCOMP_ROOT`:
 crustcomp --root /srv/crustcomp import seiscomp /opt/seiscomp
 ```
 
-Or using the default `~/.crustcomp` (or exported `CRUSTCOMP_ROOT`):
+Or without `--root`, using the [lookup order](02-folder-architecture.md#1-resolving-crustcomp_root):
 
 ```bash
 crustcomp import seiscomp /opt/seiscomp
@@ -210,10 +210,13 @@ Verify:
 
 ### Cutover Checklist
 
-1. Generate the `systemd` unit pinned to your target `$CRUSTCOMP_ROOT` (see [01-installation.md](01-installation.md)):
+1. Install CrustComP as a system service, which creates the user `crustcomp` and the unit, then give your target `$CRUSTCOMP_ROOT` to that user and point the service at it (see [01-installation.md](01-installation.md#install-as-a-system-service)):
    ```bash
-   crustcomp --root /srv/crustcomp systemd generate --out /etc/systemd/system
+   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
+   sudo chown -R crustcomp:crustcomp /srv/crustcomp
+   sudo systemctl edit crustcompd.service   # add: [Service] and Environment="CRUSTCOMP_ROOT=/srv/crustcomp"
    ```
+   From here on, run every command for this root as that user: `sudo -u crustcomp /usr/local/bin/crustcomp --root /srv/crustcomp ...`.
 2. Verify that `crustcomp inventory sync` (add `--with-responses` if serving response metadata) and `crustcomp config show` succeed cleanly with zero errors.
 3. On a staging host or maintenance window, start `crustcompd`, inspect `crustcomp status`, and tail `crustcomp logs <name>`.
 4. Stop legacy SeisComP services once the CrustComP node is validated.
@@ -224,7 +227,7 @@ Because `crustcomp import seiscomp` never writes to `$SEISCOMP_ROOT`:
 
 1. Stop `crustcompd`:
    ```bash
-   crustcomp --root /srv/crustcomp stop
+   sudo -u crustcomp /usr/local/bin/crustcomp --root /srv/crustcomp stop
    ```
 2. Disable `crustcompd.service` if registered in `systemd`.
 3. Re-enable and start your original SeisComP installation from `$SEISCOMP_ROOT`.

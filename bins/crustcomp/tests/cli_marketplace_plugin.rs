@@ -435,6 +435,16 @@ fn compat_gate_rejects_incompatible_manifests_and_tampered_archives_unless_force
         );
     }
 
+    // --force never skips the integrity checks
+    for (target, reason) in [
+        ("bad-hash@gate", "SHA-256 mismatch"),
+        ("bad-sig@gate", "invalid Ed25519 signature"),
+    ] {
+        let out = run_cli(&root, &["plugin", "install", target, "--force"]);
+        assert!(!out.status.success(), "{target} installed with --force");
+        assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+    }
+
     // Explicit --force overrides the gate for dev testing
     let forced = run_cli(&root, &["plugin", "install", "bad-api@gate", "--force"]);
     assert!(
@@ -1207,4 +1217,227 @@ fn remove_of_not_enabled_plugin_leaves_enabled_toml_untouched() {
         enabled_before,
         fs::read(root.join("etc/enabled.toml")).unwrap()
     );
+}
+
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Run with `proxy` as the only route for plain HTTP, so `.invalid` hosts stay on this machine.
+fn run_cli_proxied(root: &Path, proxy: &str, args: &[&str]) -> std::process::Output {
+    Command::new(crustcomp_bin())
+        .env("http_proxy", proxy)
+        .env("no_proxy", "127.0.0.1")
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("execute crustcomp CLI")
+}
+
+/// Catalog and archive for one `seedcrust` release. `archive_base` prefixes the archive field.
+fn release(version: &str, signed: bool, archive_base: &str) -> (MarketplaceCatalog, BuiltArchive) {
+    let manifest = default_manifest("seedcrust", version);
+    let (pub_hex, arc) = build_signed_plugin_archive(&manifest, None, b"bin", &[81_u8; 32]);
+    let catalog = MarketplaceCatalog {
+        marketplace: MarketplaceMeta {
+            name: "m".to_string(),
+            description: None,
+            public_key: signed.then_some(pub_hex),
+        },
+        plugins: vec![CatalogPluginEntry::from_manifest(
+            &manifest,
+            format!("{archive_base}{}", arc.filename),
+            arc.sha256.clone(),
+            signed.then(|| arc.signature_hex.clone()),
+        )],
+        bundles: BTreeMap::from([("all".to_string(), vec!["seedcrust".to_string()])]),
+    };
+    (catalog, arc)
+}
+
+fn publish(dir: &Path, version: &str, signed: bool) {
+    let (catalog, arc) = release(version, signed, "");
+    write_catalog_to_dir(dir, &catalog);
+    fs::write(dir.join(&arc.filename), &arc.bytes).expect("write archive");
+}
+
+#[test]
+fn unencrypted_sources_and_archives_need_a_signature_and_allow_insecure() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+
+    let base = "http://plugins.invalid/";
+    let (signed, arc) = release("0.1.0", true, base);
+    let (unsigned, _) = release("0.1.0", false, base);
+    let signed_toml = signed.to_toml_string().expect("toml").into_bytes();
+    // A proxied request line carries the full URL; a direct loopback one only the path.
+    let server = LoopbackHttpServer::start(BTreeMap::from([
+        (format!("{base}{}", arc.filename), arc.bytes.clone()),
+        (
+            "http://signed.invalid/marketplace.toml".to_string(),
+            signed_toml.clone(),
+        ),
+        (
+            "http://unsigned.invalid/marketplace.toml".to_string(),
+            unsigned.to_toml_string().expect("toml").into_bytes(),
+        ),
+        ("/marketplace.toml".to_string(), signed_toml),
+    ]));
+    let proxy = server.base_url();
+    let run = |args: &[&str]| run_cli_proxied(&root, &proxy, args);
+    let refused = |args: &[&str]| {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?} must be refused");
+        assert!(
+            stderr(&out).contains("is not encrypted"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        stderr(&out)
+    };
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    };
+
+    for source in [
+        "http://signed.invalid",
+        "git://signed.invalid/repo.git",
+        "git+http://signed.invalid/repo",
+        "ftp://signed.invalid",
+    ] {
+        refused(&["marketplace", "add", "m", source]);
+    }
+    refused(&[
+        "marketplace",
+        "add",
+        "m",
+        "http://unsigned.invalid",
+        "--allow-insecure",
+    ]);
+    ok(&[
+        "marketplace",
+        "add",
+        "far",
+        "http://signed.invalid",
+        "--allow-insecure",
+    ]);
+    // Loopback needs no flag.
+    ok(&["marketplace", "add", "local", &proxy]);
+
+    // An http:// archive inside an allowed catalog.
+    let dir = temp.path().join("dir-mkt");
+    write_catalog_to_dir(&dir, &unsigned);
+    ok(&["marketplace", "add", "plain", dir.to_str().expect("utf8")]);
+    refused(&["plugin", "install", "seedcrust@plain"]);
+    refused(&["plugin", "install", "seedcrust@plain", "--allow-insecure"]);
+    refused(&["plugin", "install", "seedcrust@local"]);
+    ok(&["plugin", "install", "seedcrust@local", "--allow-insecure"]);
+    refused(&["plugin", "upgrade", "seedcrust@local"]);
+    ok(&["plugin", "upgrade", "seedcrust@local", "--allow-insecure"]);
+
+    // A Marketplace registered over http:// before the rule existed.
+    let registry = root.join("etc/marketplaces.toml");
+    let raw = fs::read_to_string(&registry).expect("read registry");
+    assert!(raw.contains(&proxy));
+    fs::write(&registry, raw.replace(&proxy, "http://signed.invalid")).expect("write registry");
+    for args in [
+        &["marketplace", "update", "local"][..],
+        &["plugin", "install", "seedcrust@local", "--force"],
+    ] {
+        let message = refused(args);
+        assert!(message.contains("remove it and add it again"), "{message}");
+        assert!(message.contains("--allow-insecure"), "{message}");
+    }
+    ok(&["marketplace", "update", "local", "--allow-insecure"]);
+}
+
+#[test]
+fn downgrades_need_allow_downgrade() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let dir = temp.path().join("mkt");
+    init_root(&root);
+    let run = |args: &[&str]| run_cli(&root, args);
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    };
+    let refused = |args: &[&str]| {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?} must be refused");
+        assert!(
+            stderr(&out).contains("--allow-downgrade"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    };
+    let publish_and_update = |version: &str| {
+        publish(&dir, version, true);
+        ok(&["marketplace", "update"]);
+    };
+
+    publish(&dir, "0.2.0", true);
+    ok(&["marketplace", "add", "m", dir.to_str().expect("utf8")]);
+    ok(&["plugin", "install", "seedcrust@m"]);
+
+    publish_and_update("0.1.0");
+    refused(&["plugin", "install", "seedcrust@m", "--force"]);
+    refused(&["plugin", "upgrade", "seedcrust@m", "--force"]);
+    ok(&["plugin", "upgrade", "seedcrust@m", "--allow-downgrade"]);
+    publish_and_update("0.0.9");
+    ok(&[
+        "plugin",
+        "install",
+        "seedcrust@m",
+        "--force",
+        "--allow-downgrade",
+    ]);
+
+    // The old letter suffix is not SemVer, so it cannot be compared. Local archives are exempt.
+    let (_, old) = release("0.1.4b-nightly", true, "");
+    let old_path = temp.path().join(&old.filename);
+    fs::write(&old_path, &old.bytes).expect("write old archive");
+    ok(&["plugin", "upgrade", old_path.to_str().expect("utf8")]);
+    publish_and_update("0.1.4");
+    refused(&["plugin", "upgrade", "seedcrust@m"]);
+    ok(&["plugin", "upgrade", "seedcrust@m", "--allow-downgrade"]);
+}
+
+#[test]
+fn unsigned_marketplace_warns_once_on_add_install_and_upgrade() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    init_root(&root);
+    let warnings = |args: &[&str]| {
+        let out = run_cli(&root, args);
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("unsigned"),
+            "warning belongs on stderr"
+        );
+        stderr(&out).matches("is unsigned").count()
+    };
+
+    for (name, signed, expected) in [("open", false, 1), ("sealed", true, 0)] {
+        let dir = temp.path().join(name);
+        publish(&dir, "0.1.0", signed);
+        let dir = dir.to_str().expect("utf8");
+        assert_eq!(warnings(&["marketplace", "add", name, dir]), expected);
+        let target = format!("seedcrust@{name}");
+        let bundle = format!("all@{name}");
+        for args in [
+            &["plugin", "install", target.as_str()][..],
+            &["plugin", "upgrade", target.as_str()],
+            &["plugin", "install", "--bundle", bundle.as_str(), "--force"],
+        ] {
+            assert_eq!(warnings(args), expected, "{args:?}");
+        }
+    }
+
+    let local = temp.path().join("open/seedcrust-0.1.0.tar.zst");
+    let local = local.to_str().expect("utf8");
+    assert_eq!(warnings(&["plugin", "upgrade", local]), 0);
+    assert_eq!(warnings(&["plugin", "install", "seedcrust@missing"]), 0);
 }

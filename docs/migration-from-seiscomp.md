@@ -18,7 +18,7 @@ CrustComP includes a non-destructive importer (`crustcomp import seiscomp`) that
 
 ### 1. Initialize `$CRUSTCOMP_ROOT` (Optional)
 
-`crustcomp import seiscomp` initializes `$CRUSTCOMP_ROOT` automatically if needed, or you can initialize it explicitly first (defaults to `~/.crustcomp`, overridable via `CRUSTCOMP_ROOT` or `--root`):
+`crustcomp import seiscomp` initializes `$CRUSTCOMP_ROOT` automatically if needed, or you can initialize it explicitly first (`--root` or `CRUSTCOMP_ROOT` chooses it; [lookup order](guides/02-folder-architecture.md#1-resolving-crustcomp_root)):
 
 ```bash
 crustcomp init
@@ -82,6 +82,8 @@ The resolution order is:
 
 ### 5. Install Equivalent Plugins, Enable, and Start
 
+Each Plugin must meet the Plugin contract (a valid `plugin.toml`, matching API and IPC versions and an answer to `Health`, through `crustcomp-sdk` or in any language), which covers compatibility, not safety: a wrong manifest or version is refused at install, and a Plugin that never answers `Health` keeps running but is reported by `crustcomp status`.
+
 Register your Marketplace catalog, install the required Plugins or Bundle, enable them, and start `crustcompd`:
 
 ```bash
@@ -92,8 +94,12 @@ crustcomp start
 crustcomp status
 ```
 
-To manage `crustcompd` via `systemd`, generate a unit file configured for your `$CRUSTCOMP_ROOT`:
+Use an `https://` or `ssh://` Marketplace source; plain `http://` is refused unless it is loopback or a signed Marketplace with `--allow-insecure`.
+
+To run `crustcompd` as a system service, install with `--system`. It creates the user `crustcomp`, `/var/lib/crustcomp` and the `systemd` unit:
 
 ```bash
-crustcomp systemd generate --out /etc/systemd/system
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
 ```
+
+For a root in another directory, see [the installation guide](guides/01-installation.md#install-as-a-system-service).

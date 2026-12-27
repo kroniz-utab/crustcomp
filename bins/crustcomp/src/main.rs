@@ -9,7 +9,9 @@ mod cmd_scaffold;
 mod cmd_supervisor;
 mod cmd_systemd;
 
-use std::path::PathBuf;
+use std::ffi::CStr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -25,7 +27,7 @@ const DISPLAY_VERSION: &str = match option_env!("CRUSTCOMP_BUILD_VERSION") {
 #[derive(Debug, Parser)]
 #[command(name = "crustcomp", version = DISPLAY_VERSION, about = "CrustComP core platform CLI")]
 struct Cli {
-    /// Override $CRUSTCOMP_ROOT directory (defaults to $CRUSTCOMP_ROOT or ~/.crustcomp)
+    /// Root directory [default: $CRUSTCOMP_ROOT, else ~/.crustcomp if it exists, else /var/lib/crustcomp if it exists, else ~/.crustcomp]
     #[arg(long, global = true, value_name = "PATH")]
     root: Option<PathBuf>,
 
@@ -155,6 +157,96 @@ enum OutputFormat {
     Json,
 }
 
+/// Whether `command` changes the root, and so must run as its owner.
+// No catch-all arm: a new command has to decide.
+fn changes_root(command: &Commands) -> bool {
+    use cmd_agent_pack::AgentPackCommands as AgentPack;
+    use cmd_import::ImportCommands as Import;
+    use cmd_inventory::InventoryCommands as Inventory;
+    use cmd_marketplace::{MarketplaceCommands as Marketplace, PluginCommands as Plugin};
+
+    match command {
+        Commands::Init
+        | Commands::Enable { .. }
+        | Commands::Disable { .. }
+        | Commands::Stop { .. }
+        | Commands::Reload { .. } => true,
+        // Containers run `start --foreground` as whatever user the image sets.
+        Commands::Start { foreground, .. } => !foreground,
+        Commands::Import { command } => match command {
+            Import::Seiscomp { .. } => true,
+        },
+        Commands::Inventory { command } => match command {
+            Inventory::Sync { .. } => true,
+            Inventory::List { .. } => false,
+        },
+        Commands::Marketplace { command } => match command {
+            Marketplace::Add { .. } | Marketplace::Update { .. } | Marketplace::Remove { .. } => {
+                true
+            }
+            Marketplace::List => false,
+        },
+        Commands::Plugin { command } => match command {
+            Plugin::Install { .. }
+            | Plugin::Upgrade { .. }
+            | Plugin::Remove { .. }
+            | Plugin::AssignStations { .. }
+            | Plugin::UnassignStations { .. }
+            | Plugin::SetScope { .. } => true,
+            Plugin::Search { .. }
+            | Plugin::List
+            | Plugin::New { .. }
+            | Plugin::Pack { .. }
+            | Plugin::VisibleStations { .. } => false,
+        },
+        Commands::AgentPack { command } => match command {
+            AgentPack::Export { out, .. } => out.is_none(),
+            AgentPack::Show => false,
+        },
+        // `__daemon` is internal: `start`, which is checked, spawns it.
+        Commands::Daemon { .. }
+        | Commands::Config {
+            command: ConfigCommands::Show { .. },
+        }
+        | Commands::Status { .. }
+        | Commands::Logs { .. }
+        | Commands::Systemd {
+            command: cmd_systemd::SystemdCommands::Generate { .. },
+        }
+        | Commands::Mcp
+        | Commands::Version => false,
+    }
+}
+
+/// Refuse a user who does not own the root: what they write, the owner cannot replace.
+fn refuse_wrong_user(root: &Path) -> Result<(), String> {
+    // A root that does not exist yet has no owner.
+    let Ok(metadata) = std::fs::metadata(root) else {
+        return Ok(());
+    };
+    let owner = metadata.uid();
+    // SAFETY: `geteuid()` has no failure mode.
+    if owner == unsafe { libc::geteuid() } {
+        return Ok(());
+    }
+    // SAFETY: the process is single-threaded here and the result is copied before any other call.
+    let entry = unsafe { libc::getpwuid(owner) };
+    let (name, sudo_user) = if entry.is_null() {
+        (format!("uid {owner}"), format!("'#{owner}'"))
+    } else {
+        // SAFETY: `pw_name` of a non-null entry is a NUL-terminated string.
+        let name = unsafe { CStr::from_ptr((*entry).pw_name) }
+            .to_string_lossy()
+            .into_owned();
+        (name.clone(), name)
+    };
+    Err(format!(
+        "{0} is owned by {name}; run this command as that user: \
+         sudo -u {sudo_user} crustcomp ... (with --root {0})",
+        root.display()
+    ))
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     if matches!(cli.command, Commands::Version) {
         println!("{} {}", env!("CARGO_PKG_NAME"), DISPLAY_VERSION);
@@ -162,6 +254,9 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     let root = CrustRoot::resolve(cli.root.as_deref()).map_err(|e| e.to_string())?;
+    if changes_root(&cli.command) {
+        refuse_wrong_user(root.path())?;
+    }
 
     match cli.command {
         Commands::Init => {

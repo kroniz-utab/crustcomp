@@ -7,6 +7,8 @@ description: Author, package, and verify out-of-process CrustComP Plugins and Ma
 
 Use this guide when building or validating an out-of-process CrustComP **Plugin** or **Marketplace** repository (ADR-0001 through ADR-0011).
 
+**The Plugin contract:** a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health` on the control socket (`var/run/<plugin>.sock`). `crustcomp-sdk` is the official way to meet it; any language may be used. A wrong manifest or version is refused at install. A Plugin that never answers `Health` keeps running, but after 30 s `crustcomp status` reports it (`contract=unmet`, `contract_unmet` in `--json`) and its log gets one warning per start. A Plugin that opens its control socket but never replies is treated as hung and restarted. The contract covers compatibility, not safety: a Plugin that meets it can still do harm.
+
 ## 1. Quick Scaffolding
 
 Generate a ready-to-build Plugin or Marketplace skeleton directly with `crustcomp`:
@@ -42,12 +44,16 @@ provides = []       # e.g. ["event-store"] for event/catalog providers
 consumes = []       # e.g. ["event-store"] for event/catalog consumers
 ```
 
+`version` must be SemVer (such as `0.1.4` or `0.1.4-nightly.2`), or `plugin pack` refuses it.
+
 Pre-install compatibility gate enforced by `crustcomp plugin install`:
 - `os` must match `"linux"`, `arch` must match `"x86_64"` (ADR-0005).
 - `crustcomp_api` is a `semver` requirement matched against Core API version `0.1.0`.
 - `ipc_proto` (`"<major>.<minor>"`) major version must match `IPC_PROTO_MAJOR` (`1`).
 - Every entry in `dependencies` must already be installed or in the same Bundle transaction.
 - Canonical event/catalog capability token: `CAPABILITY_EVENT_STORE` (`"event-store"`).
+
+`--force` skips only these compatibility checks (and overwrites an existing install); it never skips a Marketplace's SHA-256, signature or catalog-to-manifest checks. Also enforced for Marketplace installs: a lower or incomparable `version` than the installed one needs `--allow-downgrade`, so publish SemVer versions; and unencrypted (`http://`, `git://`, `ftp://`) non-loopback URLs need a signed Marketplace and `--allow-insecure`. An unsigned Marketplace (no `public_key`) draws a warning.
 
 ### `marketplace.toml`
 
@@ -87,12 +93,12 @@ All production Rust code MUST forbid panics in non-test builds:
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 ```
 
-Generated plugins depend on the facade crate `crustcomp-sdk = "0.1.1"` from crates.io.
+Generated plugins depend on the facade crate `crustcomp-sdk = "0.2.0"` from crates.io.
 
 Key SDK primitives (`crustcomp_sdk::plugin`):
 
 - **`PluginContext`**:
-  - `PluginContext::load(plugin_name)` / `PluginContext::load_with_root(root, plugin_name)` resolves `$CRUSTCOMP_ROOT` (default `~/.crustcomp`), merges the 6-layer TOML config (`plugins/<name>/defaults.toml` -> `etc/global.toml` -> `etc/plugins/<name>.toml` -> `Binding Profile`s -> `Station Binding` -> CLI `--set`), and maps `var/cache/inventory.rkyv` read-only via `MmapInventory` if present.
+  - `PluginContext::load(plugin_name)` / `PluginContext::load_with_root(root, plugin_name)` resolves `$CRUSTCOMP_ROOT` (`load_with_root` path, else `CRUSTCOMP_ROOT`, else an existing `~/.crustcomp`, else an existing `/var/lib/crustcomp`, else `~/.crustcomp`), merges the 6-layer TOML config (`plugins/<name>/defaults.toml` -> `etc/global.toml` -> `etc/plugins/<name>.toml` -> `Binding Profile`s -> `Station Binding` -> CLI `--set`), and maps `var/cache/inventory.rkyv` read-only via `MmapInventory` if present.
   - `ctx.config()` returns the resolved `ResolvedConfig` (`as_value()`, `deserialize::<T>()`, `tags()`).
   - `ctx.inventory()` returns `Option<&MmapInventory>` for lightweight station/channel metadata (`var/cache/inventory.rkyv`).
   - `ctx.open_response_inventory()` returns `Result<Option<MmapResponseInventory>, PluginSdkError>` to open the opt-in Tier 2 response cache (`var/cache/inventory-responses.rkyv`, schema v1) on demand for full instrument-response cascades and `restrictedStatus` (`Ok(None)` when absent). Populate it with `crustcomp inventory sync --with-responses` or `[inventory].sync_responses = true` in `etc/global.toml`, and inspect it with `crustcomp inventory list --with-responses`.

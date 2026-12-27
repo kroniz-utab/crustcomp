@@ -9,25 +9,26 @@ This repository (`kroniz-utab/crustcomp`) holds the agnostic **core platform** (
 On Linux `x86_64`, run the public installer:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
 ```
 
-To track the `stable` branch or install from a specific tag/source checkout:
+This installs the latest [release](https://github.com/kroniz-utab/crustcomp/releases). A release archive is installed only after its SHA-256 was verified, so this needs `sha256sum`. To build the `development` branch, or force a source build:
 
 ```bash
-# Install from the stable branch
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch stable
+# Build the development branch from source
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch development
 
 # Force building from source (bootstraps minimal rustup if cargo is missing)
-curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --from-source
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --from-source
 ```
 
 Supported installer flags (`install.sh --help`):
 
-- `--branch <name>` — Git branch to build from source (default: `development`)
+- `--branch <name>` — Git branch to build from source (default: `stable`)
 - `--version <tag>` — Specific release tag to install
 - `--from-source` — Skip release lookup and build `crustcomp` (`--release --locked`) from source
 - `--source-dir <path>` — Build and install from an existing local checkout
+- `--system` — Install as a system service (root, systemd); not with `--root` or `--bin-dir`
 - `--root <path>` — Target `$CRUSTCOMP_ROOT` directory (default: `~/.crustcomp`)
 - `--bin-dir <path>` — Target directory for the `crustcomp` binary (default: `~/.local/bin`, or `/usr/local/bin` as root)
 - `--no-init` — Skip running `crustcomp init`
@@ -67,12 +68,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Build and install the local binary directly with install.sh
-./install.sh --source-dir .
+./install.sh --source-dir . --branch development
 ```
 
 ### Core Platform Workflow
 
-1. **Initialize `$CRUSTCOMP_ROOT`** (defaults to `~/.crustcomp`, overridable via `CRUSTCOMP_ROOT` or `--root <PATH>`):
+1. **Initialize `$CRUSTCOMP_ROOT`** (`--root <PATH>` or `CRUSTCOMP_ROOT` chooses it; [lookup order](docs/guides/02-folder-architecture.md#1-resolving-crustcomp_root)):
 
    ```bash
    crustcomp init
@@ -91,7 +92,11 @@ cargo test --workspace
    crustcomp plugin list
    ```
 
-   `crustcomp plugin install` (and `plugin upgrade`) verifies each archive's SHA-256 digest, its Ed25519 signature against the Marketplace's pinned `public_key` when configured, catalog-to-`plugin.toml` identity, and platform/API/IPC/dependency compatibility. Passing `--force` skips all of these checks (and overwrites an existing install); never use `--force` with archives or Marketplaces from an untrusted or possibly compromised source.
+   `crustcomp plugin install` (and `plugin upgrade`) checks a Marketplace archive's SHA-256 digest, its Ed25519 signature against the Marketplace's pinned `public_key` when there is one, the match between catalog and `plugin.toml`, and platform, API, IPC and dependency compatibility. A Marketplace without a `public_key` is unsigned: `marketplace add`, `plugin install` and `plugin upgrade` print a warning.
+
+   - `--force` overwrites an existing install (`install`) and skips the platform, API, IPC and dependency checks. It never skips the SHA-256, signature or catalog checks, and does not allow a downgrade. A local `.tar.zst` archive has no catalog, so it has no SHA-256 or signature check at all: install only archives you trust.
+   - `--allow-downgrade` accepts a Marketplace version that is lower than the installed one, or cannot be compared with it (for example the old letter suffix `0.1.4b-nightly`). Local archives are not checked for this.
+   - `http://`, `git://`, `git+http://` and `ftp://` sources and archive URLs are refused, except on loopback. `--allow-insecure` (on `marketplace add`, `marketplace update`, `plugin install` and `plugin upgrade`) accepts `http://` URLs and unencrypted Git sources, from a signed Marketplace only. A Marketplace already registered over such a URL must use that flag, or be removed and added again with an encrypted one.
 
 3. **Load Inventory and inspect resolved configuration:**
 
@@ -120,6 +125,8 @@ cargo test --workspace
    crustcomp stop [plugins...]
    ```
 
+   The Plugin contract is a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health` on the control socket; `crustcomp-sdk` is the official way to meet it, but any language may be used. A wrong manifest or version is refused at install. A Plugin that never answers `Health` keeps running, but `status` reports it. The contract covers compatibility, not safety: a Plugin that meets it can still do harm.
+
    Shutdown grace timeouts default to `10s` and can be configured globally or per-Plugin via `[supervisor].stop_grace_timeout_secs` in `etc/global.toml`, `[supervisor.plugins.<name>].stop_grace_timeout_secs`, or `etc/plugins/<name>.toml`.
 
    For `systemd` deployments:
@@ -127,6 +134,14 @@ cargo test --workspace
    ```bash
    crustcomp systemd generate [--user] [--out /etc/systemd/system]
    ```
+
+   For a system service, the installer creates the unprivileged user `crustcomp`, `/var/lib/crustcomp` and the unit, and starts nothing:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | sudo bash -s -- --system
+   ```
+
+   See [Setting Up `systemd`](docs/guides/01-installation.md#6-setting-up-systemd-for-crustcompd-optional).
 
 5. **Scaffold and package new Plugins (SDK):**
 
@@ -146,6 +161,7 @@ cargo test --workspace
 
 - [Core Guides](docs/guides/README.md): Installation from zero, folder architecture, TOML configuration, SeisComP migration, and configuration recommendations
 - [Migrating from SeisComP](docs/migration-from-seiscomp.md) — Converting `.cfg`, `etc/key/`, and `etc/inventory/` into CrustComP
+- [Changelog](CHANGELOG.md) — What changed in each release
 - [Dependency Footprint](docs/dependency-footprint.md) — crates.io SDK dependency source map and crate-level bug ticket routing
 - [Glossary](GLOSSARY.md) — Canonical domain terms (`Plugin`, `Marketplace`, `Bundle`, `Supervisor`, `Inventory`, `Station Binding`, `Binding Profile`, `Orchestrator`, `Assignment`, `Scope`)
 - [Architecture & Roadmap](docs/PLAN.md) — Core workspace design and phased plan

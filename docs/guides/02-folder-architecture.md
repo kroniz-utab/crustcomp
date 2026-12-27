@@ -4,13 +4,15 @@ CrustComP keeps all configuration, **Inventory** metadata, runtime sockets, cach
 
 ## 1. Resolving `$CRUSTCOMP_ROOT`
 
-Every `crustcomp` CLI invocation (except `crustcomp version`) resolves `$CRUSTCOMP_ROOT` using strict 3-level precedence:
+Every `crustcomp` CLI invocation (except `crustcomp version`) resolves `$CRUSTCOMP_ROOT` and takes the first match:
 
 1. **CLI flag:** `--root <PATH>` (highest priority; overrides environment variables)
 2. **Environment variable:** `CRUSTCOMP_ROOT` (used when non-empty and `--root` is omitted)
-3. **Default fallback:** `$HOME/.crustcomp`
+3. **Own root:** `$HOME/.crustcomp`, if that directory exists
+4. **System root:** `/var/lib/crustcomp`, if that directory exists
+5. **New install:** `$HOME/.crustcomp`
 
-If `--root` is not passed, `CRUSTCOMP_ROOT` is unset or empty, and `HOME` is unset or empty, `crustcomp` exits with an error rather than guessing a directory.
+If none of these gives a directory (`HOME` is unset or empty and there is no system root), `crustcomp` exits with an error rather than guessing one. `install.sh` does not use this order: it installs into `--root`, `CRUSTCOMP_ROOT` or `~/.crustcomp`, and with `--system` into `/var/lib/crustcomp`.
 
 Because every path inside CrustComP derives from `$CRUSTCOMP_ROOT`, you can run multiple completely isolated CrustComP instances on a single Linux host (for example production vs staging) by pointing each instance at a different directory with `--root` or `CRUSTCOMP_ROOT`.
 
@@ -21,7 +23,7 @@ Because every path inside CrustComP derives from `$CRUSTCOMP_ROOT`, you can run 
 Running `crustcomp init` creates the base directory structure. Runtime state files under `var/` and `etc/enabled.toml` are written as services operate:
 
 ```text
-$CRUSTCOMP_ROOT/                       # Default: ~/.crustcomp
+$CRUSTCOMP_ROOT/                       # Location: see section 1
 ├── bin/
 │   └── crustcomp                      # Core CLI and crustcompd Supervisor binary
 ├── etc/
@@ -59,7 +61,7 @@ $CRUSTCOMP_ROOT/                       # Default: ~/.crustcomp
 
 ### `bin/`
 
-Stores the single static core executable `bin/crustcomp`. During installation via [install.sh](../../install.sh), the binary is placed here as well as in your user or system `$BIN_DIR` (`~/.local/bin` or `/usr/local/bin`). The same executable provides both the operator CLI and the `crustcompd` **Supervisor**.
+Stores the single static core executable `bin/crustcomp`. During installation via [install.sh](../../install.sh), the binary is placed here as well as in your user or system `$BIN_DIR` (`~/.local/bin` or `/usr/local/bin`). A [system install](01-installation.md#install-as-a-system-service) (`--system`) puts it in `/usr/local/bin` only. The same executable provides both the operator CLI and the `crustcompd` **Supervisor**.
 
 ### `etc/`
 
@@ -132,6 +134,8 @@ When auto-creating the `/dev/shm` directory (`ensure_shm_dir()`), CrustComP open
 ---
 
 ## 5. Ownership, Permissions, and Backup Summary
+
+A command that changes the root (for example `init`, `import`, `plugin install`, `enable`, `start`, `stop` and `reload`) must run as the user who owns the root directory. Anyone else, `root` included, is refused before anything changes, and the message names the command to run, for a system install `sudo -u crustcomp crustcomp ...`. `sudo` drops `CRUSTCOMP_ROOT`, so pass `--root` as the message shows. Commands that only read, and `start --foreground` (for containers), skip the check; file permissions still apply to them.
 
 | Path | Managed By | Typical Permissions | Back Up / Track in Git |
 | :--- | :--- | :--- | :--- |
