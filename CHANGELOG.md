@@ -17,6 +17,7 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 - **Inventory:** reads StationXML, SC3ML and Dataless SEED into one shared cache, with an optional cache for full instrument responses.
 - **SeisComP migration:** `crustcomp import seiscomp` converts configuration, bindings and Inventory without changing the SeisComP installation.
 - **Root directory:** `--root`, `CRUSTCOMP_ROOT`, an existing `~/.crustcomp`, an existing `/var/lib/crustcomp`, else `~/.crustcomp`.
+- **Root owner check:** a command that changes the root is refused unless run by the user who owns it, `root` included; `start --foreground` is exempt.
 - **Deployment:** a static binary for Linux `x86_64`, a one-line installer, and `crustcomp systemd generate`.
 - **Plugin authoring:** `crustcomp plugin new` and `plugin pack`, the `crustcomp-sdk` crate on crates.io, and a built-in MCP server with the Plugin contract. `plugin pack` refuses a version that is not SemVer.
 
