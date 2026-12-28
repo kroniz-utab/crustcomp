@@ -1,8 +1,8 @@
 SeedCrust
-Copyright 2026 SeedCrust Contributors
-Copyright 2026 kroniz-utab
+Copyright 2026 kroniz-utab and contributors
 
-The notices below apply to the named parts of crust-mseed. The same file is
+The notices below apply to the named parts of crust-mseed and
+crust-slink-proto. The same file is
 shipped with every crate of this workspace.
 
 1. libmseed
@@ -69,3 +69,16 @@ shipped with every crate of this workspace.
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
+
+4. libslink (crates/crust-slink-proto)
+   Parts of crust-slink-proto are Rust adaptations of EarthScope libslink
+   4.4.0, modified from the C original: src/utils.rs (from genutils.c),
+   src/frame.rs (record length detection, from slutils.c),
+   src/state_machine.rs (station negotiation, from network.c) and test values
+   in tests/proto_tests.rs (from tests/test_globmatch.c and
+   tests/test_genutils.c). The Apache License 2.0 text is in LICENSE.
+
+    Copyright (C) 2024-2025 Chad Trabant, EarthScope Data Services
+
+   src/glob.rs follows libslink globmatch.c, which is released into the public
+   domain; it is credited here as a courtesy.

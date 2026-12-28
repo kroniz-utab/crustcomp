@@ -70,7 +70,7 @@ jobs:
           name="crustcomp-${VERSION}-x86_64-unknown-linux-musl"
           mkdir -p "dist/${name}"
           cp target/x86_64-unknown-linux-musl/release/crustcomp target/THIRD-PARTY-LICENSES.txt \
-            LICENSE README.md CHANGELOG.md "dist/${name}/"
+            LICENSE NOTICE README.md CHANGELOG.md "dist/${name}/"
           cd dist
           tar -czf "${name}.tar.gz" "${name}"
           sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
