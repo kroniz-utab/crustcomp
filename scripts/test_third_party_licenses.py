@@ -1,0 +1,140 @@
+"""Regression checks: the release license gate and the installer keeping its output."""
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+NOTICES = "THIRD-PARTY-LICENSES.txt"
+
+
+class Gate(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.packages = []
+        self.deps = []
+
+    def add(self, name, license="MIT", files=("LICENSE",), kind=None, version="1.0.0", **extra):
+        crate = self.tmp / name
+        crate.mkdir()
+        for file in files:
+            (crate / file).parent.mkdir(exist_ok=True)
+            (crate / file).write_text(f"text of {name}/{file}\n")
+        self.packages.append({"id": name, "name": name, "version": version, "license": license,
+                              "manifest_path": str(crate / "Cargo.toml"), "source": CRATES_IO,
+                              "repository": None, **extra})
+        self.deps.append({"pkg": name, "dep_kinds": [{"kind": kind}]})
+
+    def run_gate(self, *extra):
+        nodes = [{"id": "app", "deps": self.deps}]
+        nodes += [{"id": p["id"], "deps": []} for p in self.packages]
+        app = {"id": "app", "name": "app"}
+        meta = self.tmp / "meta.json"
+        meta.write_text(json.dumps({"packages": [app, *self.packages], "workspace_members": ["app"],
+                                    "resolve": {"nodes": nodes}}))
+        self.out = self.tmp / NOTICES
+        return subprocess.run([sys.executable, "-I", ROOT / "scripts/third-party-licenses.py",
+                               meta, self.out, *extra], capture_output=True, text=True)
+
+    def assert_rejected(self, message, *extra):
+        result = self.run_gate(*extra)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_bundles_texts_of_normal_dependencies_only(self):
+        self.add("ring", "Apache-2.0 AND ISC", ("LICENSE", "third_party/LICENSE"))
+        self.add("dev-only", kind="dev")
+        self.add("build-only", kind="build")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.out.read_text()
+        self.assertIn("text of ring/LICENSE", text)
+        self.assertIn("text of ring/third_party/LICENSE", text)
+        self.assertNotIn("-only", text)
+        self.assertNotIn(str(self.tmp), text)
+
+    def test_rejects_unreviewed_license(self):
+        self.add("copyleft", "GPL-3.0-only")
+        self.assert_rejected("copyleft 1.0.0: license 'GPL-3.0-only'")
+
+    def test_rejects_crate_without_license_text(self):
+        self.add("bare", files=())
+        self.assert_rejected("bare 1.0.0: no license file")
+
+    def sdk(self, version):
+        self.add("crust-mseed", "Apache-2.0", (), version=version,
+                 repository="https://github.com/kroniz-utab/seedcrust-sdk")
+
+    def test_reviewed_sdk_crate_gets_attribution_and_apache_text(self):
+        self.sdk("0.1.2")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.out.read_text()
+        self.assertIn("Chad Trabant", text)
+        self.assertIn("TERMS AND CONDITIONS", text)
+
+    def test_unreviewed_sdk_version_is_rejected(self):
+        self.sdk("9.9.9")
+        self.assert_rejected("crust-mseed 9.9.9: no license file")
+
+    def test_extra_file_is_appended_and_required(self):
+        extra = self.tmp / "std.html"
+        self.assert_rejected("std.html", extra)
+        extra.write_text("rust std notices")
+        self.assertEqual(self.run_gate(extra).returncode, 0)
+        self.assertIn("rust std notices", self.out.read_text())
+
+
+class Installer(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        curl = self.tmp / "stubs/curl"
+        curl.parent.mkdir()
+        curl.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do url="$1"; shift; done\n'
+                        f'cp "{self.tmp}/releases/${{url##*/}}" "$2"\n')
+        curl.chmod(0o755)
+
+    def install(self, tag, with_notices):
+        stage = self.tmp / f"stage-{tag}"
+        stage.mkdir()
+        (stage / "crustcomp").write_text("#!/bin/sh\n")
+        (stage / "crustcomp").chmod(0o755)
+        if with_notices:
+            (stage / NOTICES).write_text(f"notices {tag}")
+        releases = self.tmp / "releases"
+        releases.mkdir(exist_ok=True)
+        asset = releases / f"crustcomp-{tag}-x86_64-unknown-linux-musl.tar.gz"
+        with tarfile.open(asset, "w:gz") as tar:
+            tar.add(stage, "crustcomp-release")
+        Path(f"{asset}.sha256").write_text(hashlib.sha256(asset.read_bytes()).hexdigest())
+        env = {"HOME": str(self.tmp), "PATH": f"{self.tmp}/stubs:{os.environ['PATH']}"}
+        subprocess.run(["bash", ROOT / "install.sh", "--version", tag, "--root", self.tmp / "root",
+                        "--bin-dir", self.tmp / "bin", "--no-init", "--no-modify-path"],
+                       env=env, check=True, capture_output=True)
+
+    def test_notices_follow_the_binary_and_legacy_archives_still_install(self):
+        installed = [self.tmp / d / f"crustcomp.{NOTICES}" for d in ("bin", "root/bin")]
+        self.install("1.0.0", with_notices=True)
+        for file in installed:
+            self.assertEqual(file.read_text(), "notices 1.0.0")
+            self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o644)
+        self.install("0.1.0", with_notices=False)
+        for file in installed:
+            self.assertTrue(file.with_name("crustcomp").exists())
+            self.assertFalse(file.exists(), "notices of another build must not stay")
+
+
+if __name__ == "__main__":
+    unittest.main()

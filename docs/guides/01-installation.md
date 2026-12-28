@@ -41,7 +41,7 @@ This installs the latest stable release. To build the `development` branch from 
 
 1. On the `stable` branch (the default) or with `--version <tag>` (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive. It installs the archive only after verifying its SHA-256, and stops with nothing installed if `sha256sum` is missing or the `.sha256` file cannot be downloaded.
 2. For non-`stable` branches (`development`, `nightly`) without `--version`, or when no prebuilt release is found, skips `/releases/latest` lookup on non-`stable` branches, downloads source from the selected branch/tag, and compiles `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set appropriately for the channel or tag.
-3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`. It stops before this if `$CRUSTCOMP_ROOT` exists and belongs to another user.
+3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`. It stops before this if `$CRUSTCOMP_ROOT` exists and belongs to another user. When the release archive carries third-party license texts, they are kept beside each copy as `crustcomp.THIRD-PARTY-LICENSES.txt` (mode `0644`); older releases and source builds have no such file.
 4. Runs `crustcomp --root "$CRUSTCOMP_ROOT" init`.
 5. Appends `$BIN_DIR` to `~/.profile`, `~/.bashrc`, and `~/.zshrc` when `$BIN_DIR` is not already in `PATH`.
 6. Verifies the installation by running `crustcomp version` and `crustcomp help`.
