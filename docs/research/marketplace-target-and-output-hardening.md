@@ -1,6 +1,6 @@
 # Marketplace Target Resolution, Terminal Output Escaping, and Redirect Downgrade Hardening
 
-This research note grounds CrustComP Issues [#36](https://github.com/kroniz-utab/crustcomp/issues/36), [#41](https://github.com/kroniz-utab/crustcomp/issues/41), and [#49](https://github.com/kroniz-utab/crustcomp/issues/49) (parent audit [#35](https://github.com/kroniz-utab/crustcomp/issues/35) and transport/trust umbrella [#40](https://github.com/kroniz-utab/crustcomp/issues/40)) in the current workspace code, primary upstream documentation/implementations, and SeisComP behavioral oracle checks (`docs/adr/0005-apache2-clean-room-linux-x86_64.md`).
+This research note grounds CrustComP Issues [#36](https://github.com/kroniz-utab/crustcomp/issues/36), [#41](https://github.com/kroniz-utab/crustcomp/issues/41), and [#49](https://github.com/kroniz-utab/crustcomp/issues/49) (parent audit [#35](https://github.com/kroniz-utab/crustcomp/issues/35) and transport/trust umbrella [#40](https://github.com/kroniz-utab/crustcomp/issues/40)) in the current workspace code, primary upstream documentation/implementations, and SeisComP behaviour checks. SeisComP (AGPL-3.0) source was read directly; this was not a clean-room or black-box process (see [ADR-0005](../adr/0005-apache2-clean-room-linux-x86_64.md)).
 
 ---
 
@@ -19,7 +19,7 @@ In `crates/crust-marketplace/src/store.rs`, both `install_target` (`store.rs:267
 
 **Security consequence:** Because `tarball_path.is_file()` probes the current working directory (`cwd`) **before** `@` syntax is checked, placing a file named `seedcrust@official` in `cwd` causes `crustcomp plugin install seedcrust@official` (and `plugin upgrade seedcrust@official`) to invoke `install_from_local_tarball` (`store.rs:481-545`) instead of `install_from_marketplace`. `install_from_local_tarball` never calls `verify_catalog_archive_integrity` (`crates/crust-marketplace/src/gate.rs:25-64`, SHA-256 + Ed25519) or `verify_catalog_matches_manifest` (`gate.rs:70-93`), silently installing an unverified local archive when the user explicitly requested a marketplace target.
 
-### 1.2 Established Package Manager Precedent & SeisComP Oracle
+### 1.2 Established Package Manager Precedent & SeisComP Reference
 
 | Tool | How "Local Path vs. Registry Name" Is Decided | Primary Source |
 | :--- | :--- | :--- |
@@ -27,7 +27,7 @@ In `crates/crust-marketplace/src/store.rs`, both `install_target` (`store.rs:267
 | **APT** (`apt install`) | Positional package names never match local files in `cwd`, even if a `.deb` file with that name exists. Local `.deb` installs require a path prefix (`/`, `./`, or `../`, e.g., `apt install ./pkg.deb`); otherwise `apt` treats the argument as a repository package name. | `apt(8)`, `apt-get(8)`; Debian `apt-team/apt` `apt-private/private-install.cc` |
 | **npm** (`npm install`) | `npm-package-arg` distinguishes registry specs (`pkg`, `pkg@1.2.3`, `@scope/pkg`) from local filesystem targets purely by syntax: local paths must start with `/`, `./`, `../`, or `file:`. | npm docs (`docs.npmjs.com` `package-spec`, `npm-install`) |
 | **pip** (`pip install`) | Evaluates URLs, local project/archive paths, and requirement specifiers in order. In `pip/_internal/req/constructors.py`, local path handling is gated on path-like syntax (`_looks_like_path` / `os.path.sep` / archive extensions) rather than letting arbitrary bare names in `cwd` shadow PyPI packages. | PyPA `pip install` docs (`pip.pypa.io`); `pypa/pip` `src/pip/_internal/req/constructors.py` |
-| **SeisComP** (`seiscomp install-deps`) | **None (no analogous mechanism).** `seiscomp install-deps PKG1 [PKG2 ...]` (`src/system/apps/seiscomp/seiscomp-control.py:850-925`, identical behavior in `seiscomp-6.9.2`) maps fixed OS dependency group names (`base`, `gui`, `mariadb-server`, etc.) to bundled shell scripts under `share/deps/<distro>/<ver>/install-<pkg>.sh`. SeisComP has no plugin marketplace, no `<name>@<source>` target syntax, and no local-archive vs. registry target disambiguation. | Behavioral oracle: `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py:850-925` |
+| **SeisComP** (`seiscomp install-deps`) | **None (no analogous mechanism).** `seiscomp install-deps PKG1 [PKG2 ...]` (`src/system/apps/seiscomp/seiscomp-control.py:850-925`, identical behavior in `seiscomp-6.9.2`) maps fixed OS dependency group names (`base`, `gui`, `mariadb-server`, etc.) to bundled shell scripts under `share/deps/<distro>/<ver>/install-<pkg>.sh`. SeisComP has no plugin marketplace, no `<name>@<source>` target syntax, and no local-archive vs. registry target disambiguation. | Source read: `seiscomp/src/system/apps/seiscomp/seiscomp-control.py:850-925` |
 
 ### 1.3 Recommended Fix, Edge Cases, and Brief Ambiguities
 
@@ -98,8 +98,8 @@ Never call `Path::exists()` or `Path::is_file()` during target classification. K
   Uses `string_has_cc()` to detect control characters in untrusted metadata (device strings, environment entries, `os-release` fields) and `cescape()` to render control/non-printable sequences visibly before logging or terminal display.
 - **Git (`git-config(1)`, https://git-scm.com/docs/git-config `core.quotePath`):**
   Escapes control characters (`\t`, `\n`, etc.) using C-style backslash sequences before writing paths to terminal output (`core.quotePath = true` by default; `false` passes non-ASCII UTF-8 bytes >= `0x80` through unquoted).
-- **SeisComP behavioral oracle:**
-  **None.** `seiscomp-control.py` (`on_list` at `617-703`, `on_status` at `718-752` in `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py`) inspects only local installed modules and has no remote catalog search or terminal-control-character escaping.
+- **SeisComP comparison:**
+  **None.** `seiscomp-control.py` (`on_list` at `617-703`, `on_status` at `718-752` in `seiscomp/src/system/apps/seiscomp/seiscomp-control.py`) inspects only local installed modules and has no remote catalog search or terminal-control-character escaping.
 
 ### 2.3 Recommended Fix, Edge Cases, and Brief Ambiguities
 
@@ -157,7 +157,7 @@ In `crates/crust-marketplace/src/source.rs:278-295`, `build_curl_args(url: &str,
 
 Because `--proto-redir =http,https` permits HTTP redirects, a fetch beginning at `https://...` follows a `301`/`302`/`303`/`307`/`308` `Location: http://...` redirect over unencrypted, unauthenticated HTTP. Combined with an unsigned marketplace or initial TOFU key-pinning at `marketplace add` time (parent issue `#40`), an on-path attacker can tamper with `marketplace.toml` or inject a malicious `public_key`.
 
-### 3.2 Primary Sources (`curl` Man Page & Empirical Verification) & SeisComP Oracle
+### 3.2 Primary Sources (`curl` Man Page & Empirical Verification) & SeisComP Reference
 
 - **`curl(1)` man page (`--proto` and `--proto-redir`, https://curl.se/docs/manpage.html; verified locally on `curl 8.18.0`):**
   - `--proto =http,https`: resets the permitted initial transfer protocols to `http` and `https` only (`=` means "permit only this protocol, ignoring the list already permitted").
@@ -165,7 +165,7 @@ Because `--proto-redir =http,https` permits HTTP redirects, a fetch beginning at
   - Underlying libcurl option: `CURLOPT_REDIR_PROTOCOLS_STR` (`https://curl.se/libcurl/c/CURLOPT_REDIR_PROTOCOLS_STR.html`, replacing the earlier bitmask `CURLOPT_REDIR_PROTOCOLS`; CLI `--proto-redir` syntax has been stable since curl 7.19.4).
   - **Empirical check on host `curl 8.18.0`:** Running `curl -fsSL --globoff --proto =http,https --proto-redir =https -- http://127.0.0.1:<port>/r` where `/r` returns `302 Found` with `Location: http://127.0.0.1:1/target` fails immediately without connecting to port 1, exiting with status **`1`** (`CURLE_UNSUPPORTED_PROTOCOL`, https://curl.se/libcurl/c/libcurl-errors.html) and stderr:
     `curl: (1) Protocol "http" disabled (in redirect)`
-- **SeisComP behavioral oracle:**
+- **SeisComP comparison:**
   **None.** SeisComP's dependency script `src/system/apps/seiscomp/share/deps/{debian/13,rhel/10}/install-iloc.sh:6,42` invokes `wget -O ...` without redirect protocol restrictions.
 
 ### 3.3 Recommended Fix, Edge Cases, and Brief Ambiguities
@@ -240,8 +240,8 @@ All three issues are independent, small, and can be implemented in parallel or i
   - PyPA `pip install` docs and `pypa/pip` `constructors.py`: https://pip.pypa.io/en/stable/cli/pip_install/ and https://github.com/pypa/pip/blob/main/src/pip/_internal/req/constructors.py
   - `systemd` (`src/basic/escape.c`, `string-util.h`, `src/shared/logs-show.c`): https://github.com/systemd/systemd
   - Git `git-config(1)` (`core.quotePath`): https://git-scm.com/docs/git-config
-- **SeisComP behavioral oracle (AGPL-3.0, inspected for behavior only):**
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py:617-752, 850-925`
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/share/deps/debian/13/install-iloc.sh:6, 42`
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/share/deps/rhel/10/install-iloc.sh:6, 42`
-  - `/home/utabdev/seiscomp_work/seiscomp-6.9.2/src/system/apps/seiscomp/seiscomp-control.py:850-925`
+- **SeisComP source files consulted (AGPL-3.0):**
+  - `seiscomp/src/system/apps/seiscomp/seiscomp-control.py:617-752, 850-925`
+  - `seiscomp/src/system/apps/seiscomp/share/deps/debian/13/install-iloc.sh:6, 42`
+  - `seiscomp/src/system/apps/seiscomp/share/deps/rhel/10/install-iloc.sh:6, 42`
+  - `seiscomp-6.9.2/src/system/apps/seiscomp/seiscomp-control.py:850-925`

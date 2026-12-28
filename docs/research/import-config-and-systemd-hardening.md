@@ -1,6 +1,6 @@
 # SeisComP Inventory Import, Explicit `shm_dir` Hardening, and `systemd` Unit Escaping
 
-This research note grounds the design for CrustComP Issues [#42](https://github.com/kroniz-utab/crustcomp/issues/42), [#43](https://github.com/kroniz-utab/crustcomp/issues/43), and [#48](https://github.com/kroniz-utab/crustcomp/issues/48) (split from parent audit/hardening issues [#35](https://github.com/kroniz-utab/crustcomp/issues/35) and [#46](https://github.com/kroniz-utab/crustcomp/issues/46)) in CrustComP's current implementation, SeisComP v7 behavioral references (`/home/utabdev/seis-project/seiscomp` and `/home/utabdev/seiscomp_work/seiscomp-6.9.2`, used strictly as a black-box behavioral oracle per `docs/adr/0005-apache2-clean-room-linux-x86_64.md`), Linux/POSIX system call manuals, and `systemd` specifications.
+This research note grounds the design for CrustComP Issues [#42](https://github.com/kroniz-utab/crustcomp/issues/42), [#43](https://github.com/kroniz-utab/crustcomp/issues/43), and [#48](https://github.com/kroniz-utab/crustcomp/issues/48) (split from parent audit/hardening issues [#35](https://github.com/kroniz-utab/crustcomp/issues/35) and [#46](https://github.com/kroniz-utab/crustcomp/issues/46)) in CrustComP's current implementation, SeisComP v7 behavioral references (`seiscomp` and `seiscomp-6.9.2`), Linux/POSIX system call manuals, and `systemd` specifications. SeisComP (AGPL-3.0) source was read directly; this was not a clean-room or black-box process (see [ADR-0005](../adr/0005-apache2-clean-room-linux-x86_64.md)).
 
 > **Key Finding on Issue #48:** Empirical testing on `systemd 259.5` and inspection of `systemd.service(5)` show that the `#48` issue brief's premise is inverted for `Exec*=` executable paths (`argv[0]`): `systemd` **neither expands `$VAR`/`${VAR}` nor unescapes `$$` in the binary path (`c->path`)** of `ExecStart=`/`ExecReload=`/`ExecStop=`. Escaping `$` as `$$` in the binary path breaks units whose binary path actually contains `$`, causing `203/EXEC` (`No such file or directory`). See [Section 3](#3-issue-48-escaping--in-systemd-unit-exec-lines) before implementing `#48`.
 
@@ -24,7 +24,7 @@ This research note grounds the design for CrustComP Issues [#42](https://github.
 
 ### 1.2 SeisComP Behavioral Reference
 
-> Note on local SeisComP tree: As documented in `docs/research/seiscomp-architecture.md`, `/home/utabdev/seis-project/seiscomp` and `/home/utabdev/seiscomp_work/seiscomp-6.9.2` contain SeisComP's build/system/docs superproject (`src/system/`, `doc/base/`), while the C++ module sub-repos (`src/base/common`, `src/base/main`) housing `scinv` and `import_inv` are not cloned locally (`src/base/README:1-2`). Behavior below is cited from the local RST documentation and official SeisComP documentation.
+> Note on local SeisComP tree: As documented in `docs/research/seiscomp-architecture.md`, `seiscomp` and `seiscomp-6.9.2` contain SeisComP's build/system/docs superproject (`src/system/`, `doc/base/`), while the C++ module sub-repos (`src/base/common`, `src/base/main`) housing `scinv` and `import_inv` are not cloned locally (`src/base/README:1-2`). Behavior below is cited from the local RST documentation and official SeisComP documentation.
 
 - **`etc/inventory/` as operator-maintained source pool:** Per `doc/base/concepts/inventory.rst:48-74, 129-191`, SeisComP treats `$SEISCOMP_ROOT/etc/inventory/*.xml` as the authoritative SCML input pool maintained by the operator or external tools (e.g., SMP, `import_inv`, `fdsnxml2inv`).
 - **`seiscomp update-config inventory` / `scinv sync`:** Per `src/system/apps/seiscomp/descriptions/seiscomp.rst:340-345`, `src/system/apps/seiscomp/seiscomp-control.py:927-979`, `doc/base/concepts/inventory.rst:70-74, 139-145`, and [docs.gempa.de/seiscomp/current/apps/scinv.html](https://docs.gempa.de/seiscomp/current/apps/scinv.html), `scinv sync` **reads** all XML files in `etc/inventory/`, merges them, and overwrites/synchronizes the **SQL database** so the database matches the `etc/inventory/` pool (removing unreferenced objects from the database). It does **not** overwrite the XML files in `etc/inventory/`. Non-XML files in `etc/inventory/` are ignored with a warning (`doc/base/tutorials/addstation.rst:104-108`).
@@ -190,7 +190,7 @@ In `bins/crustcomp/src/cmd_systemd.rs`:
 
 ### 3.2 SeisComP Behavioral Reference
 
-- Across `/home/utabdev/seis-project/seiscomp/{src,doc}` and `/home/utabdev/seiscomp_work/seiscomp-6.9.2/{src,doc}`, **zero** files reference `systemd`.
+- Across `seiscomp/{src,doc}` and `seiscomp-6.9.2/{src,doc}`, **zero** files reference `systemd`.
 - SeisComP does not generate or document `systemd` unit files. It supervises daemons using its Python `bin/seiscomp` wrapper (`src/system/apps/seiscomp/seiscomp-control.py`) + `seiscomp.kernel` (`src/system/libs/python/seiscomp/kernel.py:184-229`) with `nohup ... &`, `fcntl` lockfiles (`src/system/apps/utils/trylock.c`, `waitlock.c`), and `crontab` watchdog entries (`seiscomp print crontab`, `doc/base/management.rst:143, 446-451`).
 - Thus `crustcomp systemd generate` has no SeisComP precedent and must follow `systemd` unit specifications directly.
 
@@ -309,14 +309,14 @@ In `bins/crustcomp/src/cmd_systemd.rs`:
   - `bins/crustcomp/src/cmd_supervisor.rs:974-984`
   - `docs/adr/0005-apache2-clean-room-linux-x86_64.md`, `docs/research/shm-tmpfs-and-overrun.md`, `docs/research/seiscomp-architecture.md`
   - GitHub Issues: `#35`, `#42`, `#43`, `#46`, `#48` (`kroniz-utab/crustcomp`)
-- **SeisComP behavioral reference (AGPL oracle only, no source copied):**
-  - `/home/utabdev/seis-project/seiscomp/doc/base/concepts/inventory.rst:48-74, 129-191`
-  - `/home/utabdev/seis-project/seiscomp/doc/base/getting-started.rst:417-424`
-  - `/home/utabdev/seis-project/seiscomp/doc/base/tutorials/addstation.rst:84-108`
-  - `/home/utabdev/seis-project/seiscomp/doc/base/management.rst:26-36, 143, 159-161, 446-451`
-  - `/home/utabdev/seis-project/seiscomp/doc/base/installation.rst:301`
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/descriptions/seiscomp.rst:103-114, 340-345`
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py:367-392, 927-979, 1500-1503`
-  - `/home/utabdev/seis-project/seiscomp/src/system/libs/python/seiscomp/kernel.py:47-48, 80-90, 168-229`
-  - `/home/utabdev/seiscomp_work/seiscomp-6.9.2/src/system/apps/config/diskmon.py:16-17`
+- **SeisComP references consulted (AGPL-3.0):**
+  - `seiscomp/doc/base/concepts/inventory.rst:48-74, 129-191`
+  - `seiscomp/doc/base/getting-started.rst:417-424`
+  - `seiscomp/doc/base/tutorials/addstation.rst:84-108`
+  - `seiscomp/doc/base/management.rst:26-36, 143, 159-161, 446-451`
+  - `seiscomp/doc/base/installation.rst:301`
+  - `seiscomp/src/system/apps/seiscomp/descriptions/seiscomp.rst:103-114, 340-345`
+  - `seiscomp/src/system/apps/seiscomp/seiscomp-control.py:367-392, 927-979, 1500-1503`
+  - `seiscomp/src/system/libs/python/seiscomp/kernel.py:47-48, 80-90, 168-229`
+  - `seiscomp-6.9.2/src/system/apps/config/diskmon.py:16-17`
   - Upstream SeisComP docs: [scinv](https://docs.gempa.de/seiscomp/current/apps/scinv.html), [import_inv](https://docs.gempa.de/seiscomp/current/apps/import_inv.html)

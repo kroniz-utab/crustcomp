@@ -2,17 +2,17 @@
 
 **Goal:** Build the agnostic, Apache-2.0 **CrustComP** core platform (`crustcomp` CLI, `crustcompd` Supervisor, `crust-config`, `crust-inventory`, `crust-ipc`, `crust-plugin-sdk`) natively for Linux `x86_64`, enabling independent Plugin repositories (`seedcrust`, `crustarc`, `crust-watcher`, etc.) to be installed and run seamlessly.
 
-Reference oracle (kept untouched): `/home/utabdev/seis-project/seiscomp`
+Reference tree (AGPL-3.0 source read, not modified): `seiscomp`. See [ADR-0005](../docs/adr/0005-apache2-clean-room-linux-x86_64.md).
 
 ## Index
 
-- Domain Glossary: [GLOSSARY.md](file:///home/utabdev/seis-project/crustcomp/GLOSSARY.md)
+- Domain Glossary: [GLOSSARY.md](../GLOSSARY.md)
 - Accepted ADRs: `docs/adr/0001` through `docs/adr/0011`
-- Core Roadmap: [PLAN.md](file:///home/utabdev/seis-project/crustcomp/docs/PLAN.md)
-- SeedCrust Handoff (external repo): [seedcrust/HANDOFF.md](file:///home/utabdev/seis-project/seedcrust/HANDOFF.md)
+- Core Roadmap: [PLAN.md](../docs/PLAN.md)
+- SeedCrust Handoff (external repo): [seedcrust/HANDOFF.md](https://github.com/kroniz-utab/seedcrust/blob/HEAD/HANDOFF.md)
 - Research Notes:
-  - [seiscomp-architecture.md](file:///home/utabdev/seis-project/crustcomp/docs/research/seiscomp-architecture.md)
-  - [modular-plugin-ipc.md](file:///home/utabdev/seis-project/crustcomp/docs/research/modular-plugin-ipc.md)
+  - [seiscomp-architecture.md](../docs/research/seiscomp-architecture.md)
+  - [modular-plugin-ipc.md](../docs/research/modular-plugin-ipc.md)
 
 ## Core Waves & Unit Claim Table
 
@@ -28,4 +28,4 @@ Reference oracle (kept untouched): `/home/utabdev/seis-project/seiscomp`
 
 - Individual Plugins (`seedcrust`, `crustarc`, `crust-watcher`, `crust-bus`, `crust-coord`, `crust-scope`, processing Plugins) — each lives in its own repository per `ADR-0008`.
 - Desktop Qt GUIs (`scconfig`, `scolv`, `scrttv`).
-- Modifying `/home/utabdev/seis-project/seiscomp`.
+- Modifying `seiscomp`.
