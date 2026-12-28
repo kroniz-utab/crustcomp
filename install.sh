@@ -306,7 +306,7 @@ try_install_release() {
     extract_dir="${WORK_DIR}/release"
     mkdir -p "${extract_dir}"
     tar -xzf "${archive_path}" -C "${extract_dir}" || return 1
-    found_bin="$(find "${extract_dir}" -type f -name crustcomp -perm -111 | head -n 1 || true)"
+    found_bin="$(find "${extract_dir}" -type f -name crustcomp -perm -100 | head -n 1 || true)"
     [ -n "${found_bin}" ] || return 1
 
     STAGED_BIN="${found_bin}"

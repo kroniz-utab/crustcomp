@@ -63,6 +63,15 @@ class Gate(unittest.TestCase):
         self.assertNotIn("-only", text)
         self.assertNotIn(str(self.tmp), text)
 
+    def test_zstd_uses_bsd_and_retains_other_copying_files(self):
+        self.add("zstd-sys", "BSD-3-Clause AND BSD-2-Clause", ("zstd/LICENSE", "zstd/COPYING"))
+        self.add("other", files=("COPYING",))
+        self.assertEqual(self.run_gate().returncode, 0)
+        text = self.out.read_text()
+        self.assertIn("text of zstd-sys/zstd/LICENSE", text)
+        self.assertNotIn("text of zstd-sys/zstd/COPYING", text)
+        self.assertIn("text of other/COPYING", text)
+
     def test_rejects_unreviewed_license(self):
         self.add("copyleft", "GPL-3.0-only")
         self.assert_rejected("copyleft 1.0.0: license 'GPL-3.0-only'")
@@ -122,7 +131,7 @@ class Installer(unittest.TestCase):
         env = {"HOME": str(self.tmp), "PATH": f"{self.tmp}/stubs:{os.environ['PATH']}"}
         subprocess.run(["bash", ROOT / "install.sh", "--version", tag, "--root", self.tmp / "root",
                         "--bin-dir", self.tmp / "bin", "--no-init", "--no-modify-path"],
-                       env=env, check=True, capture_output=True)
+                       env=env, check=True, capture_output=True, umask=0o077)
 
     def test_notices_follow_the_binary_and_legacy_archives_still_install(self):
         installed = [self.tmp / d / f"crustcomp.{NOTICES}" for d in ("bin", "root/bin")]

@@ -10,6 +10,7 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 
 ### Added
 
+- Release archives include third-party license texts. The installer keeps them beside each prebuilt binary as `crustcomp.THIRD-PARTY-LICENSES.txt`.
 - **Supervisor:** starts enabled Plugins in dependency order, checks their health, restarts crashed Plugins with a growing delay, and stops them cleanly.
 - **Plugin contract:** a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health`. A Plugin that never answers keeps running, and `crustcomp status` and its log report it. The contract covers compatibility, not safety.
 - **Marketplaces:** register a catalog from HTTPS, Git or a local directory, then install, upgrade and remove single Plugins or Bundles.

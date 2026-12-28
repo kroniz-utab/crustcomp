@@ -367,7 +367,7 @@ For a system install (back up `/var/lib/crustcomp/etc/` first if you want to kee
 sudo systemctl disable --now crustcompd.service
 sudo rm -rf /etc/systemd/system/crustcompd.service /etc/systemd/system/crustcompd.service.d
 sudo systemctl daemon-reload
-sudo rm -f /usr/local/bin/crustcomp /etc/logrotate.d/crustcomp
+sudo rm -f /usr/local/bin/crustcomp /usr/local/bin/crustcomp.THIRD-PARTY-LICENSES.txt /etc/logrotate.d/crustcomp
 sudo rm -rf /var/lib/crustcomp
 sudo userdel crustcomp
 ```
@@ -387,7 +387,7 @@ For a per-user install:
 3. Remove the binary and root directory:
 
    ```bash
-   rm -f "${HOME}/.local/bin/crustcomp"
+   rm -f "${HOME}/.local/bin/crustcomp" "${HOME}/.local/bin/crustcomp.THIRD-PARTY-LICENSES.txt"
    rm -rf "${CRUSTCOMP_ROOT:-$HOME/.crustcomp}"
    ```
 

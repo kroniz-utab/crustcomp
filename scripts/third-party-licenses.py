@@ -38,6 +38,9 @@ def texts(package):
     crate = Path(package["manifest_path"]).parent
     files = {p for p in crate.rglob("*")
              if p.is_file() and p.name.upper().startswith(PREFIXES) and p.suffix != ".rs"}
+    # Use zstd's BSD option. Keep its LICENSE and the crate's BSD notices.
+    if package["name"] == "zstd-sys" and package["license"] == "BSD-3-Clause AND BSD-2-Clause":
+        files.discard(crate / "zstd/COPYING")
     if package.get("license_file"):
         files.add(crate / package["license_file"])
     if files:
