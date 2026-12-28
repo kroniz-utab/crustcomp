@@ -13,7 +13,7 @@ Relationship is one of: **own work**, **adapted** (includes copied or translated
 | `bins/crustcomp`: Supervisor and CLI | SeisComP `seiscomp` 7.5.0 and 6.9.2 (control script and kernel), cited in [research notes](docs/research/) | AGPL-3.0 | reference read | No adaptation recorded |
 | `bins/crustcomp/src/cmd_import.rs`: `import seiscomp` command | SeisComP configuration and directory layout; the parser is in `crust-config`, below | AGPL-3.0 | interface facts only | No adaptation recorded in this file |
 | `bins/crustcomp/tests/cli_import_seiscomp.rs`: import fixtures | SeisComP file layout | n/a | interface facts only | Replaced with synthetic data in [#83](https://github.com/kroniz-utab/crustcomp/pull/83); earlier fixtures remain in git history |
-| Other test fixtures under `bins/crustcomp/tests` | StationXML and SC3ML element names and namespaces | n/a | interface facts only | Origin of sample values not verified |
+| Other test fixtures under `bins/crustcomp/tests` | StationXML and SC3ML element names and namespaces; names of real stations | n/a | interface facts only | Compared with SeisComP 7.5.0 on 2026-12-28: station coordinates that also appear in its documentation were replaced with invented ones |
 | `install.sh`, `scripts/`, `.github/` | this project | Apache-2.0 | own work | No third-party source recorded |
 | `docs/guides`, `docs/agent-pack`, `docs/adr` | this project | Apache-2.0 | own work | SeisComP is named where migration is described |
 | `docs/research` | SeisComP documentation and source; Rust and Linux documentation | AGPL-3.0 and others | reference read | Historical research notes |
