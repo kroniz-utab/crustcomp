@@ -8,7 +8,7 @@ use crustcomp_sdk::marketplace::{
     update_marketplaces_with, upgrade_target_with,
 };
 
-use crate::cmd_scaffold::{ScaffoldOptions, pack_plugin, scaffold_project};
+use crate::cmd_scaffold::{LicenseFiles, ScaffoldOptions, pack_plugin, scaffold_project};
 
 /// `crustcomp marketplace` subcommands for registering and syncing Plugin catalogs.
 #[derive(Debug, Subcommand)]
@@ -127,6 +127,16 @@ pub enum PluginCommands {
         /// Output archive file path (defaults to <plugin_dir>/<name>-<version>.tar.zst)
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
+        /// Licence file to pack as LICENSE (default: <plugin_dir>/LICENSE)
+        #[arg(long, value_name = "FILE")]
+        license: Option<PathBuf>,
+        /// Notice file to pack as NOTICE (default: <plugin_dir>/NOTICE, when present)
+        #[arg(long, value_name = "FILE")]
+        notice: Option<PathBuf>,
+        /// Licence texts of everything linked into the binary (default:
+        /// <plugin_dir>/THIRD-PARTY-LICENSES.txt, when present)
+        #[arg(long, value_name = "FILE")]
+        third_party_licenses: Option<PathBuf>,
     },
     /// Assign seismic stations to a running Plugin at a strict monotonic fencing generation
     AssignStations {
@@ -347,8 +357,22 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
             plugin_dir,
             bin,
             out,
+            license,
+            notice,
+            third_party_licenses,
         } => {
-            let report = pack_plugin(&plugin_dir, bin.as_deref(), out.as_deref())?;
+            let texts = LicenseFiles {
+                license: license.as_deref(),
+                notice: notice.as_deref(),
+                third_party: third_party_licenses.as_deref(),
+            };
+            let report = pack_plugin(&plugin_dir, bin.as_deref(), out.as_deref(), texts)?;
+            if report.missing_third_party {
+                eprintln!(
+                    "warning: no THIRD-PARTY-LICENSES.txt: add the licence texts of everything \
+                     linked into the binary, or pass --third-party-licenses <file>"
+                );
+            }
             println!(
                 "Packed {} v{} ({} bytes, sha256={}) -> {}",
                 report.plugin_name,

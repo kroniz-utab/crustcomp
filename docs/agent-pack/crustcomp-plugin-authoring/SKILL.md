@@ -21,14 +21,23 @@ crustcomp plugin new my-plugin [--out <dir>] [--sdk-path <path-to-crustcomp-sdk>
 crustcomp plugin new my-plugin --marketplace [--out <dir>] [--sdk-path <path-to-crustcomp-sdk>]
 
 # Package compiled Plugin into a .tar.zst archive
-crustcomp plugin pack <plugin_dir> [--bin <path-to-binary>] [--out <file.tar.zst>]
+crustcomp plugin pack <plugin_dir> [--bin <path-to-binary>] [--out <file.tar.zst>] \
+    [--license <file>] [--notice <file>] [--third-party-licenses <file>]
 ```
 
 ## 2. Manifest Schemas
 
 ### `plugin.toml`
 
-Every Plugin archive (`<name>-<version>.tar.zst`) contains `plugin.toml`, optional `defaults.toml`, and the executable binary at `entrypoint`:
+Every Plugin archive (`<name>-<version>.tar.zst`) contains `plugin.toml`, optional `defaults.toml`, the executable binary at `entrypoint`, and the licence files:
+
+| File | Packed from | Rule |
+| :--- | :--- | :--- |
+| `LICENSE` | `<plugin_dir>/LICENSE` or `--license` | Required. `plugin new` writes the Apache-2.0 text. |
+| `NOTICE` | `<plugin_dir>/NOTICE` or `--notice` | When the project has one. |
+| `THIRD-PARTY-LICENSES.txt` | `<plugin_dir>/THIRD-PARTY-LICENSES.txt` or `--third-party-licenses` | Texts of everything linked into the binary. Without it `plugin pack` warns. |
+
+An empty licence file is an error. The manifest:
 
 ```toml
 name = "my-plugin"
@@ -93,7 +102,7 @@ All production Rust code MUST forbid panics in non-test builds:
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 ```
 
-Generated plugins depend on the facade crate `crustcomp-sdk = "0.2.0"` from crates.io.
+Generated plugins depend on the facade crate `crustcomp-sdk = "0.3.0"` from crates.io.
 
 Key SDK primitives (`crustcomp_sdk::plugin`):
 

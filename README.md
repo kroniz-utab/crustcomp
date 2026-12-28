@@ -150,6 +150,8 @@ cargo test --workspace
    crustcomp plugin pack <plugin-dir> [--bin <path>] [--out <archive.tar.zst>]
    ```
 
+   `plugin pack` needs a `LICENSE` in the Plugin directory, or `--license <file>`. It also packs `NOTICE` and `THIRD-PARTY-LICENSES.txt` when they are there.
+
    AI-assisted Plugin authoring documentation and stdio MCP contract tools are also built in:
 
    ```bash
