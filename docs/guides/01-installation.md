@@ -361,11 +361,18 @@ For a per-user install:
 
 ### Uninstalling
 
+The shared memory directory of a root, `/dev/shm/crustcomp-<uid>-<hash>`, is not removed by these steps: it stays, with the waveforms in it, until the next reboot. To remove it sooner, note its path while `seedcrust` still runs (`<pid>` is the `seedcrust` pid in `crustcomp status`; run this as the user that owns the root):
+
+```bash
+grep -o '/dev/shm/crustcomp-[^/]*' /proc/<pid>/maps | sort -u
+```
+
+After everything is stopped, delete that one directory. Do not delete by pattern: other roots of the same user have their own `crustcomp-*` directory.
+
 For a system install (back up `/var/lib/crustcomp/etc/` first if you want to keep it):
 
 ```bash
 sudo systemctl disable --now crustcompd.service
-sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp stop --remove-shm
 sudo rm -rf /etc/systemd/system/crustcompd.service /etc/systemd/system/crustcompd.service.d
 sudo systemctl daemon-reload
 sudo rm -f /usr/local/bin/crustcomp /usr/local/bin/crustcomp.THIRD-PARTY-LICENSES.txt /etc/logrotate.d/crustcomp
@@ -375,13 +382,13 @@ sudo userdel crustcomp
 
 For a per-user install:
 
-1. Stop `crustcompd` and remove the user unit, if you installed one. `--remove-shm` also removes the shared memory directory of this root in `/dev/shm`, which otherwise stays until reboot. It leaves a directory that you set with `CRUSTCOMP_SHM_DIR` or `[ipc].shm_dir`.
+1. Stop `crustcompd` and remove the user unit, if you installed one:
 
    ```bash
-   # If using a user unit, first:
+   crustcomp stop
+   # If using a user unit:
    # systemctl --user disable --now crustcompd.service
    # rm -f ~/.config/systemd/user/crustcompd.service && systemctl --user daemon-reload
-   crustcomp stop --remove-shm
    ```
 
 2. Back up `$CRUSTCOMP_ROOT/etc/` if you want to keep your TOML configuration and **Inventory** files.

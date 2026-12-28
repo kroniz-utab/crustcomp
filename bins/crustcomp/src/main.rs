@@ -88,9 +88,6 @@ enum Commands {
     Stop {
         /// Optional explicit Plugin name(s) to stop (stops all + crustcompd when omitted)
         plugins: Vec<String>,
-        /// Also remove this root's shared memory directory in /dev/shm (before an uninstall)
-        #[arg(long, conflicts_with = "plugins")]
-        remove_shm: bool,
     },
     /// Live-reload configuration and Inventory mappings on running Plugins without restarting
     Reload {
@@ -321,15 +318,7 @@ fn run(cli: Cli) -> Result<(), String> {
             foreground,
             plugins,
         } => cmd_supervisor::run_start(&root, foreground, plugins)?,
-        Commands::Stop {
-            plugins,
-            remove_shm,
-        } => {
-            cmd_supervisor::run_stop(&root, plugins)?;
-            if remove_shm {
-                cmd_supervisor::run_remove_shm(&root)?;
-            }
-        }
+        Commands::Stop { plugins } => cmd_supervisor::run_stop(&root, plugins)?,
         Commands::Reload { json, plugins } => cmd_supervisor::run_reload(&root, json, plugins)?,
         Commands::Status { json } => cmd_supervisor::run_status(&root, json)?,
         Commands::Logs { plugin, lines } => cmd_supervisor::run_logs(&root, &plugin, lines)?,

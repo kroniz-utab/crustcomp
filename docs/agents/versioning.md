@@ -37,9 +37,38 @@ A maintainer does these steps. `vx.y.z` is the version in `Cargo.toml`.
 1. In a PR to `development`, check that `Cargo.toml` holds the new version (`x.y.z`, no suffix), that its changelog entry is complete (`scripts/release-notes.sh` prints it) and that the [release checklist](../licensing/release-checklist.md) is ticked. Run the [compat gate](compat-gate.md).
 2. Check that the tag is free: `git ls-remote origin refs/tags/vx.y.z` prints nothing.
 3. Open a PR from `development` to `nightly` and merge it with a **merge commit** (not squash or rebase, so the branches keep a shared history).
-4. Open a PR from `nightly` to `stable`, wait for CI and merge it with a merge commit. Rulesets must allow this update and the new tag: if the pre-release freeze (`phase0-freeze-stable`, `phase0-freeze-release-tags`) is still active, disable both first and restore what you want to keep afterwards.
-5. The push to `stable` runs the `ci` workflow: it tests, builds the static binary, creates the tag `vx.y.z`, publishes the GitHub release with the archive and its `.sha256`, and installs that release with `install.sh`. Watch it: `gh run list --branch stable`, then `gh run watch <id>`.
-6. Check the release: `gh release view vx.y.z` lists both files.
+4. Open a PR from `nightly` to `stable` and wait for its CI to pass. Do not merge it by hand.
+5. Run the block below as one script (`bash release.sh <number of that PR>`). It **disables the rulesets `phase0-freeze-stable` and `phase0-freeze-release-tags`**, which otherwise refuse the merge and the new tag, merges, waits for the release and **restores both, also when something fails**. It needs `gh` with admin rights on the repository.
+
+   ```bash
+   set -euo pipefail
+   repo=kroniz-utab/crustcomp
+   pr="$1"
+   rulesets() { # active | disabled
+       local name id
+       for name in phase0-freeze-stable phase0-freeze-release-tags; do
+           id="$(gh api "repos/$repo/rulesets" --jq ".[] | select(.name == \"$name\") | .id")"
+           gh api -X PUT "repos/$repo/rulesets/$id" -f enforcement="$1" --jq '.name + " " + .enforcement'
+       done
+   }
+   trap 'rulesets active' EXIT
+   rulesets disabled
+   gh pr merge "$pr" -R "$repo" --merge
+   sha="$(gh pr view "$pr" -R "$repo" --json mergeCommit --jq .mergeCommit.oid)"
+   run=""
+   until [ -n "$run" ]; do
+       sleep 5
+       run="$(gh run list -R "$repo" --workflow ci --branch stable --commit "$sha" --json databaseId --jq '.[0].databaseId // ""')"
+   done
+   gh run watch "$run" -R "$repo" --exit-status
+   gh release view "vx.y.z" -R "$repo" --json isDraft,assets --jq '.isDraft, .assets[].name'   # false and both files
+   ```
+
+   Replace `vx.y.z` with the new tag. If the script was killed before it could restore them, run the `rulesets` function with `active` by hand. Check with `gh api repos/kroniz-utab/crustcomp/rulesets --jq '.[] | .name + " " + .enforcement'`.
+
+The push to `stable` runs the `ci` workflow: it tests, builds the static binary and runs `scripts/publish-release.sh`. That creates the release as a **draft**, downloads its assets back, checks the checksum, the licence files and the version of the binary, and only then publishes it, which creates the tag `vx.y.z`. It then installs the published release with `install.sh`.
+
+**After a failure** the job is red and, when a check failed, a draft is left, which nobody else sees. Fix the cause. For a passing fault, lift the rulesets again as above and `gh run rerun <run> --failed`: the draft is replaced. A fix in the code needs a new PR to `development` and the same promotion.
 
 If the tag already exists on another commit, the workflow publishes nothing and leaves a warning. A re-run for the same commit publishes nothing either, but checks the installation again. Nothing is published from `development` or `nightly`.
 

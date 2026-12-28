@@ -98,21 +98,9 @@ jobs:
         with:
           name: release
           path: dist
-      - name: Publish, unless this version is already released
+      - name: Draft, check and publish, unless this version is already released
         id: publish
-        run: |
-          tagged="$(git ls-remote origin "refs/tags/${TAG}" | cut -f 1)"
-          if [ "${tagged}" = "${GITHUB_SHA}" ]; then
-            # A re-run of the release: check the install again, or a failed check would turn green.
-            echo "published=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          elif [ -n "${tagged}" ]; then
-            echo "::warning::${TAG} already exists, nothing published. Raise the version in Cargo.toml to release."
-            exit 0
-          fi
-          scripts/release-notes.sh > notes.md
-          gh release create "${TAG}" dist/* --target "${GITHUB_SHA}" --title "CrustComP ${TAG}" --notes-file notes.md
-          echo "published=true" >> "$GITHUB_OUTPUT"
+        run: scripts/publish-release.sh
       - name: Install the published release
         if: steps.publish.outputs.published == 'true'
         # bash with pipefail, so a failed install is not hidden by tee.

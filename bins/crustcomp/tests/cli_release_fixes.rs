@@ -1,4 +1,4 @@
-//! `plugin pack` file mode, the restart note after an upgrade, and `stop --remove-shm`.
+//! `plugin pack` file mode and the restart note after an upgrade.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -11,14 +11,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crustcomp_sdk::config::CrustRoot;
 use crustcomp_sdk::ipc::{Handshake, TOPIC_CONTROL_RESP, accept_uds};
 use crustcomp_sdk::plugin::{ControlRequest, ControlResponse};
 use tempfile::TempDir;
 
+/// The CLI with a throwaway `HOME` and none of the caller's `CrustComP` variables.
+fn cli(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crustcomp"));
+    cmd.env("HOME", home)
+        .env_remove("CRUSTCOMP_ROOT")
+        .env_remove("CRUSTCOMP_SHM_DIR");
+    cmd
+}
+
 fn run_cli(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_crustcomp"))
-        .env_remove("CRUSTCOMP_SHM_DIR")
+    let home = root.parent().expect("root parent").join("home");
+    cli(&home)
         .arg("--root")
         .arg(root)
         .args(args)
@@ -47,7 +55,7 @@ fn pack(dir: &Path, version: &str) -> PathBuf {
     )
     .expect("manifest");
     fs::write(plugin.join("LICENSE"), "test licence\n").expect("licence");
-    fs::write(plugin.join("demo"), "#!/bin/sh\n").expect("binary");
+    fs::write(plugin.join("demo"), "#!/bin/sh\nexec sleep 60\n").expect("binary");
     let archive = dir.join(format!("demo-{version}.tar.zst"));
     ok(Command::new(env!("CARGO_BIN_EXE_crustcomp"))
         .args(["plugin", "pack"])
@@ -105,62 +113,71 @@ fn fake_running_plugin(sock: &Path, stop: Arc<AtomicBool>) -> thread::JoinHandle
     })
 }
 
+fn utf8(path: &Path) -> &str {
+    path.to_str().expect("utf8")
+}
+
 #[test]
-fn upgrade_of_a_running_plugin_says_how_to_restart_it() {
+fn upgrade_of_a_hand_started_plugin_says_to_restart_it_by_hand() {
     let temp = TempDir::new().expect("tempdir");
     let root = temp.path().join("r");
     let [v1, v2, v3] = ["0.1.0", "0.2.0", "0.3.0"].map(|v| pack(temp.path(), v));
-    let utf8 = |p: &Path| p.to_str().expect("utf8").to_string();
     ok(run_cli(&root, &["init"]));
-    ok(run_cli(&root, &["plugin", "install", &utf8(&v1)]));
+    ok(run_cli(&root, &["plugin", "install", utf8(&v1)]));
 
-    let stopped = ok(run_cli(&root, &["plugin", "upgrade", &utf8(&v2)]));
-    assert!(!stopped.contains("Restart it"), "{stopped}");
+    let stopped = ok(run_cli(&root, &["plugin", "upgrade", utf8(&v2)]));
+    assert!(!stopped.contains("estart"), "{stopped}");
 
     fs::create_dir_all(root.join("var/run")).expect("var/run");
     let stop = Arc::new(AtomicBool::new(false));
     let fake = fake_running_plugin(&root.join("var/run/demo.sock"), Arc::clone(&stop));
-    let running = ok(run_cli(&root, &["plugin", "upgrade", &utf8(&v3)]));
+    let running = ok(run_cli(&root, &["plugin", "upgrade", utf8(&v3)]));
     stop.store(true, Ordering::Relaxed);
     fake.join().expect("fake plugin");
-    assert!(
-        running.contains("crustcomp stop demo && crustcomp start demo"),
-        "{running}"
-    );
+    assert!(running.contains("Restart it by hand"), "{running}");
+    assert!(!running.contains("still running"), "{running}");
+}
+
+/// Stops crustcompd even when an assertion fails.
+struct StopDaemon<'a>(&'a Path);
+
+impl Drop for StopDaemon<'_> {
+    fn drop(&mut self) {
+        let _ = run_cli(self.0, &["stop"]);
+    }
 }
 
 #[test]
-fn stop_remove_shm_removes_only_the_directory_of_this_root() {
+fn upgrade_of_a_supervised_plugin_names_the_restart_command() {
     let temp = TempDir::new().expect("tempdir");
-    let [mine, other] = ["a", "b"].map(|name| {
-        let root = temp.path().join(name);
-        ok(run_cli(&root, &["init"]));
-        let root = CrustRoot::from_path(&root).expect("root");
-        let shm = root.ensure_shm_dir().expect("shm dir");
-        fs::write(shm.join("ring.shm"), b"x").expect("ring");
-        (root, shm)
-    });
-    if !mine.1.starts_with("/dev/shm") {
-        return; // No tmpfs at /dev/shm: the directory lives inside the root.
-    }
+    let root = temp.path().join("r");
+    let home = temp.path().join("home");
+    let [v1, v2, v3, v4] = ["0.1.0", "0.2.0", "0.3.0", "0.4.0"].map(|v| pack(temp.path(), v));
+    ok(run_cli(&root, &["init"]));
+    ok(run_cli(&root, &["plugin", "install", utf8(&v1)]));
+    let _daemon = StopDaemon(&root);
+    ok(run_cli(&root, &["start", "demo"]));
 
-    ok(run_cli(mine.0.path(), &["stop"]));
-    assert!(mine.1.exists(), "a plain stop keeps the ring");
+    // `--root` is not what a bare command would use here: the note carries it.
+    let named = ok(run_cli(&root, &["plugin", "upgrade", utf8(&v2)]));
+    let with_root = format!("crustcomp --root {}", utf8(&root));
+    assert!(
+        named.contains(&format!("{with_root} stop demo && {with_root} start demo")),
+        "{named}"
+    );
 
-    ok(run_cli(mine.0.path(), &["stop", "--remove-shm"]));
-    assert!(!mine.1.exists(), "{} is left", mine.1.display());
-    assert!(other.1.join("ring.shm").exists(), "another root's ring");
+    // The same root from the environment is what a bare command uses.
+    let bare = ok(cli(&home)
+        .env("CRUSTCOMP_ROOT", &root)
+        .args(["plugin", "upgrade", utf8(&v3)])
+        .output()
+        .expect("upgrade"));
+    assert!(
+        bare.contains("crustcomp stop demo && crustcomp start demo"),
+        "{bare}"
+    );
 
-    // A configured directory is the operator's: left alone.
-    let configured = other.1.to_str().expect("utf8");
-    fs::write(
-        mine.0.path().join("etc/global.toml"),
-        format!("[ipc]\nshm_dir = \"{configured}\"\n"),
-    )
-    .expect("global.toml");
-    ok(run_cli(mine.0.path(), &["stop", "--remove-shm"]));
-    assert!(other.1.join("ring.shm").exists(), "configured directory");
-
-    ok(run_cli(other.0.path(), &["stop", "--remove-shm"]));
-    assert!(!other.1.exists());
+    ok(run_cli(&root, &["stop", "demo"]));
+    let stopped = ok(run_cli(&root, &["plugin", "upgrade", utf8(&v4)]));
+    assert!(!stopped.contains("estart"), "{stopped}");
 }
