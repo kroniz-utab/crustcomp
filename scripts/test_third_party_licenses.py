@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -14,6 +16,15 @@ ROOT = Path(__file__).resolve().parent.parent
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 NOTICES = "THIRD-PARTY-LICENSES.txt"
 
+APACHE = ("Apache License\nVersion 2.0, January 2004\n"
+          "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n")
+MIT = "Permission is hereby granted,\nfree of charge, to any person\n"
+# Stands for the texts of all licences, for tests that are not about the content.
+ALL_TEXTS = APACHE + MIT + (
+    "Permission to use, copy, modify, and/or distribute this software, provided that the above "
+    "copyright notice\nRedistribution and use in source and binary forms. Redistributions in binary "
+    "form must reproduce. Endorse or promote.\n")
+
 
 class Gate(unittest.TestCase):
     def setUp(self):
@@ -24,12 +35,14 @@ class Gate(unittest.TestCase):
         self.deps = []
         self.members = {}  # further workspace members: name -> deps
 
-    def add(self, name, license="MIT", files=("LICENSE",), kind=None, version="1.0.0", **extra):
+    def add(self, name, license="MIT", files=("LICENSE",), kind=None, version="1.0.0", text=ALL_TEXTS,
+            **extra):
         crate = self.tmp / name
         crate.mkdir()
         for file in files:
             (crate / file).parent.mkdir(exist_ok=True)
-            (crate / file).write_text(f"text of {name}/{file}\n")
+            body = text[file] if isinstance(text, dict) else text
+            (crate / file).write_text(f"text of {name}/{file}\n{body}")
         self.packages.append({"id": name, "name": name, "version": version, "license": license,
                               "manifest_path": str(crate / "Cargo.toml"), "source": CRATES_IO,
                               "repository": None, **extra})
@@ -88,6 +101,43 @@ class Gate(unittest.TestCase):
         self.add("bare", files=())
         self.assert_rejected("bare 1.0.0: no license file")
 
+    def assert_text_missing(self, license, **crate):
+        self.packages, self.deps = [], []
+        (self.tmp / NOTICES).unlink(missing_ok=True)
+        self.add(f"gap{len(list(self.tmp.iterdir()))}", license, **crate)
+        self.assert_rejected(f"do not hold the text of {license!r}")
+
+    def test_and_needs_every_text(self):
+        self.assert_text_missing("Apache-2.0 AND MIT", text=APACHE)
+        self.assert_text_missing("(MIT OR Apache-2.0) AND Unicode-3.0", text=MIT)
+
+    def test_a_recognised_file_name_is_not_enough(self):
+        self.assert_text_missing("MIT", files=("NOTICE",), text=APACHE)
+
+    def test_a_short_apache_notice_is_not_the_licence(self):
+        self.assert_text_missing(
+            "Apache-2.0", text="Licensed under the Apache License, Version 2.0\n")
+
+    def test_and_reads_all_files_of_the_crate_and_ignores_comment_marks(self):
+        self.add("crust-mseed", "Apache-2.0 AND MIT", ("LICENSE", "NOTICE"),
+                 text={"LICENSE": APACHE,
+                       "NOTICE": "// Permission is hereby\n// granted, free of charge\n"})
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_or_needs_one_text(self):
+        for number, expression in enumerate(("MIT OR Apache-2.0", "MIT/Apache-2.0")):
+            self.add(f"either{number}", expression, text=APACHE)
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_text_missing("MIT OR Apache-2.0", text="no licence here\n")
+
+    def test_every_reviewed_licence_has_a_phrase(self):
+        gate = runpy.run_path(str(ROOT / "scripts/third-party-licenses.py"))
+        names = {word for expression in gate["ALLOWED"]
+                 for word in re.findall(r"[^\s()/]+", expression)} - {"AND", "OR", "WITH"}
+        self.assertEqual(names - gate["PHRASES"].keys(), set())
+
     def test_apache_and_mit_keeps_the_mit_text(self):
         self.add("crust-mseed", "Apache-2.0 AND MIT", ("LICENSE", "LICENSE-MIT"))
         result = self.run_gate()
@@ -102,7 +152,7 @@ class Gate(unittest.TestCase):
         self.members = {"second": [second]}
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("in this crustcomp binary", self.out.read_text())
+        self.assertIn("Third-party software in this", self.out.read_text())
         self.assertIn("of-second", self.out.read_text())
 
         result = self.run_gate("--title", "Inside second", "--root", "second")
