@@ -26,6 +26,8 @@ CrustComP is Apache-2.0. SeisComP is AGPL-3.0. **Do not copy or translate SeisCo
 
 In every pull request, list the sources you or your AI tool consulted (including any SeisComP source), their versions, what you adapted and where test fixtures and examples come from. Earlier work on this project read SeisComP source, so it is not a clean-room implementation. See [ADR-0005](docs/adr/0005-apache2-clean-room-linux-x86_64.md).
 
+[PROVENANCE.md](PROVENANCE.md) records where the code comes from; update it when that changes. To replace code whose origin is a problem, follow [independent implementation](docs/licensing/independent-implementation.md). Maintainers tick the [release checklist](docs/licensing/release-checklist.md) before a release.
+
 ## Set up
 
 You need Linux `x86_64`, a current stable Rust toolchain, a C compiler and `git`.

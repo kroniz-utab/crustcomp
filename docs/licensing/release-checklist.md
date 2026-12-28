@@ -1,0 +1,10 @@
+# Release checklist
+
+Tick before each release.
+
+- [ ] Download the built artifact and look inside: the official Apache-2.0 `LICENSE`, `NOTICE` and the third-party licence texts are there
+- [ ] The licence gate is green
+- [ ] `PROVENANCE.md` has no open "rewrite planned" row for code that ships
+- [ ] Marketplace catalog digests match the artifacts
+- [ ] The version and the changelog are right
+- [ ] A maintainer approved the release
