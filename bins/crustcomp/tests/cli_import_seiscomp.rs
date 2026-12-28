@@ -68,11 +68,11 @@ outer {
 }
 
 # Multi-line continuation and quoted comma lists
-note = "Hello world. "\
-       "Line two."
-tuples = "1,2", "3,4"
+note = "Amber kite. "\
+       "Seven pebbles."
+tuples = "7,north", "9,south"
 escaped_scalar = foo\,bar
-macro_path = @DATADIR@/autoloc/station.conf
+macro_path = @DATADIR@/synthetic/probe.list
 env_ref = ${HOME}/seiscomp-custom
 "#,
     );
@@ -119,10 +119,10 @@ streams = BHZ,\
     write_file(
         &sc_root.join("etc/key/scautopick/profile_default"),
         br#"
-timeCorr = -0.8
-detecFilter = "RMHP(10)>>ITAPER(30)>>BW(4,0.7,2)>>STALTA(2,80)"
-trigOn = 3
-trigOff = 1.5
+timeCorr = -0.35
+detecFilter = "DEMO_HP(0.37)>>DEMO_GAIN(5,9,13)>>DEMO_END(41)"
+trigOn = 5
+trigOff = 1.25
 "#,
     );
     write_file(
@@ -272,8 +272,11 @@ trigOff = 1.5
     assert_eq!(scautopick_json["core"]["cli"]["color"], true);
     assert_eq!(scautopick_json["outer"]["inner"]["timeout"], 15);
     assert_eq!(scautopick_json["outer"]["inner"]["ratio"], 0.75);
-    assert_eq!(scautopick_json["note"], "Hello world. Line two.");
-    assert_eq!(scautopick_json["tuples"], serde_json::json!(["1,2", "3,4"]));
+    assert_eq!(scautopick_json["note"], "Amber kite. Seven pebbles.");
+    assert_eq!(
+        scautopick_json["tuples"],
+        serde_json::json!(["7,north", "9,south"])
+    );
     assert_eq!(scautopick_json["escaped_scalar"], "foo,bar");
     // Module config values
     assert_eq!(scautopick_json["connection"]["primaryGroup"], "PICK");
@@ -284,13 +287,13 @@ trigOff = 1.5
     assert_eq!(scautopick_json["detecStream"], "BH");
     assert_eq!(scautopick_json["detecLocid"], "00");
     // Module binding profile values
-    assert_eq!(scautopick_json["timeCorr"], -0.8);
+    assert_eq!(scautopick_json["timeCorr"], -0.35);
     assert_eq!(
         scautopick_json["detecFilter"],
-        "RMHP(10)>>ITAPER(30)>>BW(4,0.7,2)>>STALTA(2,80)"
+        "DEMO_HP(0.37)>>DEMO_GAIN(5,9,13)>>DEMO_END(41)"
     );
-    assert_eq!(scautopick_json["trigOn"], 3);
-    assert_eq!(scautopick_json["trigOff"], 1.5);
+    assert_eq!(scautopick_json["trigOn"], 5);
+    assert_eq!(scautopick_json["trigOff"], 1.25);
     // Other plugins' bindings must NOT leak into scautopick
     assert!(scautopick_json.get("sources").is_none());
     assert!(scautopick_json.get("keep").is_none());
