@@ -1,6 +1,6 @@
 # SeisComP Inventory Import, Explicit `shm_dir` Hardening, and `systemd` Unit Escaping
 
-This research note grounds the design for CrustComP Issues [#42](https://github.com/kroniz-utab/crustcomp/issues/42), [#43](https://github.com/kroniz-utab/crustcomp/issues/43), and [#48](https://github.com/kroniz-utab/crustcomp/issues/48) (split from parent audit/hardening issues [#35](https://github.com/kroniz-utab/crustcomp/issues/35) and [#46](https://github.com/kroniz-utab/crustcomp/issues/46)) in CrustComP's current implementation, SeisComP v7 behavioral references (`seiscomp` and `seiscomp-6.9.2`, used strictly as a black-box behavioral oracle per `docs/adr/0005-apache2-clean-room-linux-x86_64.md`), Linux/POSIX system call manuals, and `systemd` specifications.
+This research note grounds the design for CrustComP Issues [#42](https://github.com/kroniz-utab/crustcomp/issues/42), [#43](https://github.com/kroniz-utab/crustcomp/issues/43), and [#48](https://github.com/kroniz-utab/crustcomp/issues/48) (split from parent audit/hardening issues [#35](https://github.com/kroniz-utab/crustcomp/issues/35) and [#46](https://github.com/kroniz-utab/crustcomp/issues/46)) in CrustComP's current implementation, SeisComP v7 behavioral references (`seiscomp` and `seiscomp-6.9.2`), Linux/POSIX system call manuals, and `systemd` specifications. SeisComP (AGPL-3.0) source was read directly; this was not a clean-room or black-box process (see [ADR-0005](../adr/0005-apache2-clean-room-linux-x86_64.md)).
 
 > **Key Finding on Issue #48:** Empirical testing on `systemd 259.5` and inspection of `systemd.service(5)` show that the `#48` issue brief's premise is inverted for `Exec*=` executable paths (`argv[0]`): `systemd` **neither expands `$VAR`/`${VAR}` nor unescapes `$$` in the binary path (`c->path`)** of `ExecStart=`/`ExecReload=`/`ExecStop=`. Escaping `$` as `$$` in the binary path breaks units whose binary path actually contains `$`, causing `203/EXEC` (`No such file or directory`). See [Section 3](#3-issue-48-escaping--in-systemd-unit-exec-lines) before implementing `#48`.
 
@@ -309,7 +309,7 @@ In `bins/crustcomp/src/cmd_systemd.rs`:
   - `bins/crustcomp/src/cmd_supervisor.rs:974-984`
   - `docs/adr/0005-apache2-clean-room-linux-x86_64.md`, `docs/research/shm-tmpfs-and-overrun.md`, `docs/research/seiscomp-architecture.md`
   - GitHub Issues: `#35`, `#42`, `#43`, `#46`, `#48` (`kroniz-utab/crustcomp`)
-- **SeisComP behavioral reference (AGPL oracle only, no source copied):**
+- **SeisComP references consulted (AGPL-3.0):**
   - `seiscomp/doc/base/concepts/inventory.rst:48-74, 129-191`
   - `seiscomp/doc/base/getting-started.rst:417-424`
   - `seiscomp/doc/base/tutorials/addstation.rst:84-108`

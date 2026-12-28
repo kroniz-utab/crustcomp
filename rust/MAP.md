@@ -2,7 +2,7 @@
 
 **Goal:** Build the agnostic, Apache-2.0 **CrustComP** core platform (`crustcomp` CLI, `crustcompd` Supervisor, `crust-config`, `crust-inventory`, `crust-ipc`, `crust-plugin-sdk`) natively for Linux `x86_64`, enabling independent Plugin repositories (`seedcrust`, `crustarc`, `crust-watcher`, etc.) to be installed and run seamlessly.
 
-Reference oracle (kept untouched): `seiscomp`
+Reference tree (AGPL-3.0 source read, not modified): `seiscomp`. See [ADR-0005](../docs/adr/0005-apache2-clean-room-linux-x86_64.md).
 
 ## Index
 

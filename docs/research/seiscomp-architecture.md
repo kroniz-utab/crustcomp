@@ -2,6 +2,8 @@
 
 **Target Reference:** `seiscomp` (`git` tag `7.5.0`, commit `6354706`, branch `v7`, `SEISCOMP_VERSION_MAJOR=7`, `MINOR=5`, `PATCH=0` per `src/system/libs/seiscomp/version.h:27-29`).
 
+**Provenance:** this note draws on SeisComP documentation and source code. SeisComP (AGPL-3.0) source was read directly; this was not a clean-room or black-box process (see [ADR-0005](../adr/0005-apache2-clean-room-linux-x86_64.md)).
+
 ---
 
 ## 1. Repository Layout & Multi-Repository Distribution Model
@@ -84,11 +86,11 @@ The parser (`src/system/libs/seiscomp/config/config.h` and `symboltable.h:37-132
 ### 4.2 Station Bindings & Profiles
 Per `doc/base/concepts/configuration.rst:196-442`:
 - Bindings supply station- and stream-specific overrides (acquisition sources, preferred detection channel `detecStream`/`detecLocid`, picker filters, archiver retention `keep`).
-- Station index files at `etc/key/station_<NET>_<STA>` map a station to module bindings or shared profiles:
+- Station index files at `etc/key/station_<NET>_<STA>` map a station to module bindings or shared profiles (synthetic example):
   ```properties
-  global:BH
-  scautopick:default
-  seedlink:geofon
+  global:demo_broad
+  scautopick:lab_picker
+  seedlink:lab_relay
   slarchive
   ```
 - Referenced parameters live in `etc/key/<module>/profile_<name>` (shared across many stations) or `etc/key/<module>/station_<NET>_<STA>` (station-specific).
@@ -158,4 +160,4 @@ Based on the SeisComP architecture above, the primary sources of memory bloat, d
    - `scmaster` serializes/deserializes XML `Notifier` trees and mediates database writes through external RDBMS network sockets (`MySQL`/`PostgreSQL`), creating latency and memory spikes during seismic swarms.
 4. **Two-World Config Friction (`trunk` vs `standalone`):** Operators must run `seiscomp update-config` (requiring Python + DB connectivity) to translate `etc/key/` files into both SQL rows and legacy `seedlink.ini`/`streams.xml` files before changes take effect.
 5. **Process Supervision Fragmentation:** Relying on shell `nohup` + `cron` polling `seiscomp check` + external C lock binaries (`trylock`, `waitlock`) adds startup latency and weak failure telemetry compared to an integrated async supervisor.
-6. **Licensing:** SeisComP's core framework and `config` library are licensed under **AGPL-3.0** (`README.md:12`, `src/system/libs/seiscomp/config/config.h:6-18`), whereas EarthScope's `libmseed` (`3.1.11`) is **Apache-2.0** (`src/system/libs/3rd-party/libmseed/README.md:20-25`). Implementing CrustComP clean-room in Rust from protocol/format specs and Apache-2.0 libraries keeps licensing clean and permissive if desired.
+6. **Licensing:** SeisComP's core framework and `config` library are licensed under **AGPL-3.0** (`README.md:12`, `src/system/libs/seiscomp/config/config.h:6-18`), whereas EarthScope's `libmseed` (`3.1.11`) is **Apache-2.0** (`src/system/libs/3rd-party/libmseed/README.md:20-25`). Some libmseed files carry their own terms (`gmtime64.c` has an MIT notice). Writing CrustComP in Rust does not by itself settle licensing; see [ADR-0005](../adr/0005-apache2-clean-room-linux-x86_64.md).

@@ -20,9 +20,11 @@ Search the [issues](https://github.com/kroniz-utab/crustcomp/issues) first, then
 
 Remove station credentials, internal host names and addresses from configuration and logs before you post them.
 
-## Clean-room rule
+## Provenance rule
 
-CrustComP is Apache-2.0. SeisComP is AGPL-3.0. **Never copy or translate SeisComP source code into this project**, by hand or with an AI tool. Work from public specifications (FDSN SeedLink, miniSEED, StationXML), from the documented behaviour of a running system, or from code with a compatible licence, and say in the pull request which one you used. See [ADR-0005](docs/adr/0005-apache2-clean-room-linux-x86_64.md).
+CrustComP is Apache-2.0. SeisComP is AGPL-3.0. **Do not copy or translate SeisComP source**, by hand or with an AI tool. Work from public specifications and observed behaviour. For other third-party material, obtain prior approval, check licence compatibility and preserve applicable notices.
+
+In every pull request, list the sources you or your AI tool consulted (including any SeisComP source), their versions, what you adapted and where test fixtures and examples come from. Earlier work on this project read SeisComP source, so it is not a clean-room implementation. See [ADR-0005](docs/adr/0005-apache2-clean-room-linux-x86_64.md).
 
 ## Set up
 
@@ -59,7 +61,7 @@ Choose **`development`** as the base branch and fill in the template. CI runs th
 
 For changes under `bins/` or to `Cargo.toml` and `Cargo.lock`, a maintainer also runs the [compat gate](docs/agents/compat-gate.md), which tests SeedCrust against your change. You do not have to.
 
-AI tools are fine. You are responsible for what you submit: understand it, test it, and keep the clean-room rule.
+AI tools are fine. You are responsible for what you submit: understand it, test it, and keep the provenance rule.
 
 Unless you say otherwise, a contribution you submit is licensed under [Apache-2.0](LICENSE), as section 5 of the licence describes. There is no separate agreement to sign.
 

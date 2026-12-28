@@ -6,7 +6,7 @@ All accepted Architectural Decision Records for CrustComP live in `docs/adr/` (p
 - [ADR-0002](../docs/adr/0002-dual-plane-transport-transparent-ipc.md) — Dual-plane transport-transparent IPC between Plugins (`accepted`)
 - [ADR-0003](../docs/adr/0003-unified-toml-config-and-live-bindings.md) — Unified TOML configuration with native SeisComP metadata support (`accepted`)
 - [ADR-0004](../docs/adr/0004-standalone-core-optional-orchestrator.md) — Standalone single-node core with optional Orchestrator Plugin for clustering (`accepted`)
-- [ADR-0005](../docs/adr/0005-apache2-clean-room-linux-x86_64.md) — Apache-2.0 clean-room implementation targeting Linux `x86_64` (`accepted`)
+- [ADR-0005](../docs/adr/0005-apache2-clean-room-linux-x86_64.md) — Apache-2.0 licensing, source provenance and Linux `x86_64` target (`accepted`)
 - [ADR-0006](../docs/adr/0006-pluggable-inventory-source-and-rkyv-cache.md) — Pluggable Inventory source of truth with compiled `rkyv` read cache (`accepted`)
 - [ADR-0007](../docs/adr/0007-agnostic-core-and-optional-scope-plugin.md) — Agnostic minimal core with optional Scope and Orchestrator Plugins (`accepted`)
 - [ADR-0008](../docs/adr/0008-separate-repositories-for-plugins.md) — Separate repositories for Plugins outside CrustComP core (`superseded by ADR-0009`)
