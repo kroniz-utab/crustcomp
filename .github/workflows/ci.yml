@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: License gate and installer notices
+        run: python3 -I scripts/test_third_party_licenses.py
       - name: Changelog has an entry for this version
         run: scripts/release-notes.sh
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -50,7 +52,13 @@ jobs:
       - name: Build the static binary
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/tmp/cargo -v "$PWD:/src" -w /src \
-            rust:1-alpine cargo build --release --locked --bin crustcomp --target x86_64-unknown-linux-musl
+            rust:1-alpine sh -ec 'cargo build --release --locked --bin crustcomp --target x86_64-unknown-linux-musl
+              cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" target/'
+      - name: Check and bundle third-party licenses
+        run: |
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-musl > target/metadata.json
+          python3 -I scripts/third-party-licenses.py target/metadata.json target/THIRD-PARTY-LICENSES.txt \
+            target/COPYRIGHT-library.html scripts/licenses/musl-COPYRIGHT
       - name: Start it on several distributions
         run: scripts/smoke-distros.sh target/x86_64-unknown-linux-musl/release/crustcomp
       - name: Install it as a system service
@@ -61,7 +69,8 @@ jobs:
         run: |
           name="crustcomp-${VERSION}-x86_64-unknown-linux-musl"
           mkdir -p "dist/${name}"
-          cp target/x86_64-unknown-linux-musl/release/crustcomp LICENSE README.md CHANGELOG.md "dist/${name}/"
+          cp target/x86_64-unknown-linux-musl/release/crustcomp target/THIRD-PARTY-LICENSES.txt \
+            LICENSE README.md CHANGELOG.md "dist/${name}/"
           cd dist
           tar -czf "${name}.tar.gz" "${name}"
           sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
@@ -111,3 +120,4 @@ jobs:
         run: |
           bash install.sh --version "${TAG}" --root "${RUNNER_TEMP}/root" --bin-dir "${RUNNER_TEMP}/bin" --no-modify-path | tee install.log
           grep -q "downloaded prebuilt crustcomp ${TAG}" install.log
+          test -s "${RUNNER_TEMP}/bin/crustcomp.THIRD-PARTY-LICENSES.txt"

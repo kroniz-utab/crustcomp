@@ -217,6 +217,17 @@ install_binary_atomic() {
     cp "${src_bin}" "${tmp_dest}"
     chmod 0755 "${tmp_dest}"
     mv -f "${tmp_dest}" "${dest_bin}"
+
+    notices="${dest_bin}.THIRD-PARTY-LICENSES.txt"
+    if [ -n "${STAGED_NOTICES}" ]; then
+        tmp_dest="$(mktemp "${dest_dir}/.crustcomp.XXXXXX")"
+        cp "${STAGED_NOTICES}" "${tmp_dest}"
+        chmod 0644 "${tmp_dest}"
+        mv -f "${tmp_dest}" "${notices}"
+    else
+        # Source builds and older archives have none; do not keep those of another build.
+        rm -f "${notices}"
+    fi
 }
 
 ensure_cargo() {
@@ -295,10 +306,14 @@ try_install_release() {
     extract_dir="${WORK_DIR}/release"
     mkdir -p "${extract_dir}"
     tar -xzf "${archive_path}" -C "${extract_dir}" || return 1
-    found_bin="$(find "${extract_dir}" -type f -name crustcomp -perm -111 | head -n 1 || true)"
+    found_bin="$(find "${extract_dir}" -type f -name crustcomp -perm -100 | head -n 1 || true)"
     [ -n "${found_bin}" ] || return 1
 
     STAGED_BIN="${found_bin}"
+    # Older or custom archives may omit the notices file.
+    if [ -f "$(dirname "${found_bin}")/THIRD-PARTY-LICENSES.txt" ]; then
+        STAGED_NOTICES="$(dirname "${found_bin}")/THIRD-PARTY-LICENSES.txt"
+    fi
     log "downloaded prebuilt crustcomp ${tag}"
     return 0
 }
@@ -480,6 +495,7 @@ install_system() {
 }
 
 STAGED_BIN=""
+STAGED_NOTICES=""
 if should_try_release && try_install_release; then
     :
 else
