@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -580,6 +581,66 @@ pub fn run_stop(root: &CrustRoot, plugins: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// `crustcomp stop --remove-shm`: remove this root's own `/dev/shm` directory, for uninstall.
+///
+/// A plain stop keeps it, so that a consumer that starts before `seedcrust` still finds a ring.
+pub fn run_remove_shm(root: &CrustRoot) -> Result<(), String> {
+    let live = discover_live_plugins(root);
+    if !live.is_empty() {
+        return Err(format!(
+            "not removing shared memory, still running: {}",
+            live.join(", ")
+        ));
+    }
+    let dir = root.shm_dir();
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    // Only the directory named after this root. A configured one may hold other people's files.
+    let automatic = dir.parent() == Some(Path::new("/dev/shm"))
+        && dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&format!("crustcomp-{uid}-")))
+        && !shm_dir_is_configured(root)?;
+    if !automatic {
+        println!(
+            "No automatic shared memory directory to remove; {} is left as it is.",
+            dir.display()
+        );
+        return Ok(());
+    }
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && meta.uid() == uid => {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| format!("failed to remove {}: {e}", dir.display()))?;
+            println!("Removed {}", dir.display());
+        }
+        Ok(_) => println!("Left {}: not a directory of this user.", dir.display()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot check {}: {e}", dir.display())),
+    }
+    Ok(())
+}
+
+/// Whether `CRUSTCOMP_SHM_DIR` or `[ipc].shm_dir` names the directory.
+fn shm_dir_is_configured(root: &CrustRoot) -> Result<bool, String> {
+    if std::env::var_os("CRUSTCOMP_SHM_DIR").is_some_and(|v| !v.is_empty()) {
+        return Ok(true);
+    }
+    let path = root.etc_dir().join("global.toml");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    Ok(table
+        .get("ipc")
+        .and_then(|ipc| ipc.get("shm_dir"))
+        .is_some())
+}
+
 /// `crustcomp reload [--json] [plugins...]`
 ///
 /// Every target is tried; failures are reported together after the successes are printed.
@@ -821,7 +882,7 @@ fn scan_plugin_sockets(root: &CrustRoot) -> Vec<(String, PathBuf)> {
     sockets
 }
 
-fn discover_live_plugins(root: &CrustRoot) -> Vec<String> {
+pub(crate) fn discover_live_plugins(root: &CrustRoot) -> Vec<String> {
     let mut live = BTreeSet::new();
     let daemon_sock = daemon_sock_path(root);
     if daemon_sock.exists()

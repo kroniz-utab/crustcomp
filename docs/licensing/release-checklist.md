@@ -8,4 +8,5 @@ Tick before each release.
 - [ ] `PROVENANCE.md` has no open "rewrite planned" row for code that ships
 - [ ] Marketplace catalog digests match the artifacts
 - [ ] The version and the changelog are right
+- [ ] The release notes of a Plugin say what a node on an earlier nightly must do ([versioning](../agents/versioning.md#plugins-a-node-on-an-earlier-nightly))
 - [ ] A maintainer approved the release

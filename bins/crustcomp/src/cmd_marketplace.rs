@@ -264,6 +264,18 @@ fn warn_if_unsigned_target(root: &CrustRoot, target: &str, bundle: bool) {
 }
 
 /// Execute a `crustcomp plugin` subcommand against `$CRUSTCOMP_ROOT`.
+/// Replacing the files does not touch a running process: say how to restart it.
+fn note_restart(root: &CrustRoot, name: &str) {
+    if crate::cmd_supervisor::discover_live_plugins(root)
+        .iter()
+        .any(|live| live == name)
+    {
+        println!(
+            "Plugin '{name}' is still running the old version. Restart it with: crustcomp stop {name} && crustcomp start {name}"
+        );
+    }
+}
+
 pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), String> {
     match command {
         PluginCommands::Search { query } => {
@@ -304,6 +316,9 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                     "{verb} plugin '{}' v{}",
                     item.record.name, item.record.version
                 );
+                if item.upgraded {
+                    note_restart(root, &item.record.name);
+                }
             }
         }
         PluginCommands::Upgrade {
@@ -318,6 +333,7 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                 "Upgraded plugin '{}' to v{}",
                 upgraded.record.name, upgraded.record.version
             );
+            note_restart(root, &upgraded.record.name);
         }
         PluginCommands::Remove { name } => {
             remove_plugin(root, &name).map_err(|e| e.to_string())?;
