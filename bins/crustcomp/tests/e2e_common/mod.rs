@@ -754,9 +754,9 @@ pub fn fix_stxml_01() -> &'static str {
   <Network code="GE" startDate="1993-01-01T00:00:00Z" restrictedStatus="open">
     <Description>GEOFON</Description>
     <Station code="APE" startDate="2001-01-01T00:00:00Z" restrictedStatus="partial">
-      <Latitude>37.0689</Latitude>
-      <Longitude>25.5306</Longitude>
-      <Elevation>620.0</Elevation>
+      <Latitude>37.25</Latitude>
+      <Longitude>25.75</Longitude>
+      <Elevation>615.0</Elevation>
       <Site><Name>Apiranthos, Greece</Name></Site>
       <Channel code="HHZ" locationCode="00" startDate="2001-01-01T00:00:00Z">
         <SampleRate>100.0</SampleRate>
@@ -880,9 +880,9 @@ pub fn fix_stxml_01_minimal() -> &'static str {
   <Network code="GE" startDate="1993-01-01T00:00:00Z">
     <Description>GEOFON</Description>
     <Station code="APE" startDate="2001-01-01T00:00:00Z">
-      <Latitude>37.0689</Latitude>
-      <Longitude>25.5306</Longitude>
-      <Elevation>620.0</Elevation>
+      <Latitude>37.25</Latitude>
+      <Longitude>25.75</Longitude>
+      <Elevation>615.0</Elevation>
       <Site><Name>Apiranthos, Greece</Name></Site>
       <Channel code="HHZ" locationCode="00" startDate="2001-01-01T00:00:00Z">
         <SampleRate>100.0</SampleRate>
@@ -1017,9 +1017,9 @@ pub fn fix_sc3ml_01() -> &'static str {
       <station publicID="Sta/SC/APE" code="APE" restricted="true">
         <description>Apiranthos</description>
         <country>Greece</country>
-        <latitude>37.0689</latitude>
-        <longitude>25.5306</longitude>
-        <elevation>620.0</elevation>
+        <latitude>37.25</latitude>
+        <longitude>25.75</longitude>
+        <elevation>615.0</elevation>
         <sensorLocation publicID="Loc/00" code="00">
           <stream code="HHZ" sensor="Sensor/STS2" datalogger="DL/Q330" restricted="false">
             <start>2001-01-01T00:00:00Z</start>
