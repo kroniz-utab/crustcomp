@@ -19,7 +19,6 @@ Relationship is one of: **own work**, **adapted** (includes copied or translated
 | `docs/research` | SeisComP documentation and source; Rust and Linux documentation | AGPL-3.0 and others | reference read | Historical research notes |
 | `CODE_OF_CONDUCT.md` | Contributor Covenant 2.1 | CC BY 4.0 | adapted | Attributed in the file |
 | `scripts/licenses/musl-COPYRIGHT` | musl 1.2.6 | MIT | copied | Shipped in the release licence texts |
-| `scripts/licenses/*-NOTICE.txt` | NOTICE files of the two SDK repositories | Apache-2.0 | copied | Stand in for published crates that carry no notice file |
 
 ## Linked into the binary
 
@@ -27,9 +26,9 @@ Versions are those in `Cargo.lock`. Details are in each SDK's own `PROVENANCE.md
 
 | Area | Source and version | Source licence | Relationship | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `crust-config`: SeisComP importer | SeisComP 7.5.0 documentation and source | AGPL-3.0 | reference read | Not fully established; review planned. The `include` and `del` handling was rewritten in [crustcomp-sdk#21](https://github.com/kroniz-utab/crustcomp-sdk/pull/21), which the locked `crust-config` 0.1.2 does not contain |
+| `crust-config`: SeisComP importer | SeisComP public configuration documentation | n/a | interface facts only | The `.cfg` parser in the locked `crust-config` 0.1.3 was rewritten from a specification by an implementer who did not see the earlier code. SeisComP source had been read for the earlier code |
 | `crust-inventory`, `crust-plugin-sdk`, `crust-auth`, `crust-ipc`, `crust-marketplace`, `crust-logging` | [crustcomp-sdk](https://github.com/kroniz-utab/crustcomp-sdk/blob/development/PROVENANCE.md) | see there | see there | see there |
 | `crust-recordstream` | EarthScope libslink 4.4.0 | Apache-2.0 | adapted (parts) | Attributed in the release licence texts |
 | `crust-slink-proto` | EarthScope libslink 4.4.0 | Apache-2.0; glob matcher public domain | adapted (parts) | Attributed in the release licence texts |
-| `crust-mseed` | EarthScope libmseed 3.1.11, with code from the y2038 project and Amazon aws-checksums | Apache-2.0 and MIT | adapted | Attributed in the release licence texts. One rewrite is planned: see [seedcrust-sdk](https://github.com/kroniz-utab/seedcrust-sdk/blob/development/PROVENANCE.md) |
+| `crust-mseed` | EarthScope libmseed 3.1.11, with code from the y2038 project and Amazon aws-checksums | Apache-2.0 and MIT | adapted | Attributed in the release licence texts. The planned day-of-year rewrite is in the locked 0.1.4: see [seedcrust-sdk](https://github.com/kroniz-utab/seedcrust-sdk/blob/development/PROVENANCE.md) |
 | Other crates | crates.io, per `Cargo.lock` | permissive | unmodified dependencies | Checked and bundled by `scripts/third-party-licenses.py` |

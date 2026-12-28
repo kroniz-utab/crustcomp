@@ -10,6 +10,7 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 
 ### Added
 
+- Plugin archives carry `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES.txt`. `crustcomp plugin pack` now refuses a Plugin without a `LICENSE`: add the file to the Plugin directory or pass `--license <file>`.
 - Release archives include `NOTICE` and third-party license texts. The installer keeps them beside each prebuilt binary as `crustcomp.THIRD-PARTY-LICENSES.txt`.
 - **Supervisor:** starts enabled Plugins in dependency order, checks their health, restarts crashed Plugins with a growing delay, and stops them cleanly.
 - **Plugin contract:** a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health`. A Plugin that never answers keeps running, and `crustcomp status` and its log report it. The contract covers compatibility, not safety.

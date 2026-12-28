@@ -22,6 +22,7 @@ class Gate(unittest.TestCase):
         self.tmp = Path(temp.name)
         self.packages = []
         self.deps = []
+        self.members = {}  # further workspace members: name -> deps
 
     def add(self, name, license="MIT", files=("LICENSE",), kind=None, version="1.0.0", **extra):
         crate = self.tmp / name
@@ -37,9 +38,11 @@ class Gate(unittest.TestCase):
     def run_gate(self, *extra):
         nodes = [{"id": "app", "deps": self.deps}]
         nodes += [{"id": p["id"], "deps": []} for p in self.packages]
-        app = {"id": "app", "name": "app"}
+        nodes += [{"id": name, "deps": deps} for name, deps in self.members.items()]
+        members = [{"id": name, "name": name} for name in ("app", *self.members)]
         meta = self.tmp / "meta.json"
-        meta.write_text(json.dumps({"packages": [app, *self.packages], "workspace_members": ["app"],
+        meta.write_text(json.dumps({"packages": [*members, *self.packages],
+                                    "workspace_members": [m["id"] for m in members],
                                     "resolve": {"nodes": nodes}}))
         self.out = self.tmp / NOTICES
         return subprocess.run([sys.executable, "-I", ROOT / "scripts/third-party-licenses.py",
@@ -63,6 +66,11 @@ class Gate(unittest.TestCase):
         self.assertNotIn("-only", text)
         self.assertNotIn(str(self.tmp), text)
 
+    def test_reads_a_licenses_directory(self):
+        self.add("reuse", files=("LICENSES/MIT.txt",))
+        self.assertEqual(self.run_gate().returncode, 0)
+        self.assertIn("text of reuse/LICENSES/MIT.txt", self.out.read_text())
+
     def test_zstd_uses_bsd_and_retains_other_copying_files(self):
         self.add("zstd-sys", "BSD-3-Clause AND BSD-2-Clause", ("zstd/LICENSE", "zstd/COPYING"))
         self.add("other", files=("COPYING",))
@@ -80,21 +88,31 @@ class Gate(unittest.TestCase):
         self.add("bare", files=())
         self.assert_rejected("bare 1.0.0: no license file")
 
-    def sdk(self, version):
-        self.add("crust-mseed", "Apache-2.0", (), version=version,
-                 repository="https://github.com/kroniz-utab/seedcrust-sdk")
-
-    def test_reviewed_sdk_crate_gets_attribution_and_apache_text(self):
-        self.sdk("0.1.2")
+    def test_apache_and_mit_keeps_the_mit_text(self):
+        self.add("crust-mseed", "Apache-2.0 AND MIT", ("LICENSE", "LICENSE-MIT"))
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stderr)
-        text = self.out.read_text()
-        self.assertIn("Chad Trabant", text)
-        self.assertIn("TERMS AND CONDITIONS", text)
+        self.assertIn("text of crust-mseed/LICENSE-MIT", self.out.read_text())
 
-    def test_unreviewed_sdk_version_is_rejected(self):
-        self.sdk("9.9.9")
-        self.assert_rejected("crust-mseed 9.9.9: no license file")
+    def test_title_and_root_package_can_be_chosen(self):
+        self.add("of-first")
+        self.add("of-second")
+        first, second = self.deps
+        self.deps = [first]
+        self.members = {"second": [second]}
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("in this crustcomp binary", self.out.read_text())
+        self.assertIn("of-second", self.out.read_text())
+
+        result = self.run_gate("--title", "Inside second", "--root", "second")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.out.read_text()
+        self.assertTrue(text.startswith("Inside second\n"), text)
+        self.assertIn("of-second", text)
+        self.assertNotIn("of-first", text)
+        self.out.unlink()
+        self.assert_rejected("no workspace package named 'third'", "--root", "third")
 
     def test_extra_file_is_appended_and_required(self):
         extra = self.tmp / "std.html"
