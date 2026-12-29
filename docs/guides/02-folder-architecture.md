@@ -29,6 +29,7 @@ $CRUSTCOMP_ROOT/                       # Location: see section 1
 ├── etc/
 │   ├── global.toml                    # Node-wide configuration (created by init if absent)
 │   ├── enabled.toml                   # Ordered list of enabled components for crustcompd
+│   ├── marketplaces.toml              # Registered Marketplaces (init adds "official")
 │   ├── plugins/
 │   │   └── <name>.toml                # User configuration overrides per component
 │   ├── inventory/                     # Source FDSN StationXML, SC3ML, and Dataless SEED files
@@ -69,6 +70,7 @@ Contains all operator-authored configuration and station metadata. Nothing outsi
 
 - **`etc/global.toml`** (`Layer 2` in config resolution): Holds node identity (`[node]`), **Inventory** backend settings (`[inventory]`), global log verbosity (`[logging]`), shared-memory override (`[ipc]`), and **Supervisor** shutdown grace defaults (`[supervisor]`). `crustcomp init` creates a minimal `etc/global.toml` only when missing and never overwrites user edits.
 - **`etc/enabled.toml`**: Tracks the list of services started automatically when `crustcomp start` runs without explicit arguments. Managed via `crustcomp enable` and `crustcomp disable`.
+- **`etc/marketplaces.toml`**: The registered Marketplaces and their pinned keys. Managed via `crustcomp marketplace add` and `remove`.
 - **`etc/plugins/<name>.toml`** (`Layer 3`): Holds node-level configuration overrides for a specific component `<name>`. Files here are preserved across upgrades and removals.
 - **`etc/inventory/`**: Stores raw seismological station metadata in any combination of **FDSN StationXML**, **SeisComP SC3ML**, and **Dataless SEED** files.
   - Subdirectories are scanned recursively during `crustcomp inventory sync` and `DirectInventory::load_root`.

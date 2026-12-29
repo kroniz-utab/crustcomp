@@ -18,7 +18,7 @@ CrustComP includes a non-destructive importer (`crustcomp import seiscomp`) that
 
 ### 1. Initialize `$CRUSTCOMP_ROOT` (Optional)
 
-`crustcomp import seiscomp` initializes `$CRUSTCOMP_ROOT` automatically if needed, or you can initialize it explicitly first (`--root` or `CRUSTCOMP_ROOT` chooses it; [lookup order](guides/02-folder-architecture.md#1-resolving-crustcomp_root)):
+`crustcomp import seiscomp` creates `$CRUSTCOMP_ROOT` if needed. Run `crustcomp init` as well, which registers the official Plugin catalog (`--root` or `CRUSTCOMP_ROOT` chooses it; [lookup order](guides/02-folder-architecture.md#1-resolving-crustcomp_root)):
 
 ```bash
 crustcomp init
@@ -84,11 +84,11 @@ The resolution order is:
 
 Each Plugin must meet the Plugin contract (a valid `plugin.toml`, matching API and IPC versions and an answer to `Health`, through `crustcomp-sdk` or in any language), which covers compatibility, not safety: a wrong manifest or version is refused at install, and a Plugin that never answers `Health` keeps running but is reported by `crustcomp status`.
 
-Register your Marketplace catalog, install the required Plugins or Bundle, enable them, and start `crustcompd`:
+Install the required Plugins or Bundle from the official catalog (or [your own](guides/01-installation.md#8-installing-plugins)), enable them, and start `crustcompd`:
 
 ```bash
-crustcomp marketplace add <name> <dir-or-url>
-crustcomp plugin install <plugin>@<marketplace>
+crustcomp plugin search
+crustcomp plugin install --bundle acquisition
 crustcomp enable <plugins...>
 crustcomp start
 crustcomp status

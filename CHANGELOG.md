@@ -6,7 +6,24 @@ Use only the headings an entry needs, in this order: **Breaking**, **Added**, **
 
 ## [0.1.0]
 
-First stable release of the CrustComP core platform: the `crustcomp` CLI and the `crustcompd` Supervisor.
+First stable release of the CrustComP core platform: the `crustcomp` CLI and the `crustcompd` Supervisor. CrustComP runs seismic data services as separate Plugins, which you install from a catalog.
+
+Install, then add Plugins:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
+crustcomp plugin search
+crustcomp plugin install --bundle acquisition
+```
+
+**Coming from a 0.1.x nightly:** run the installer again. A Plugin whose nightly version is higher than, or cannot be compared with, the released one needs this once:
+
+```bash
+crustcomp plugin upgrade <plugin>@<marketplace> --allow-downgrade
+crustcomp stop <plugin> && crustcomp start <plugin>
+```
+
+A node that already has Marketplaces adds the official catalog once: `crustcomp marketplace add official https://raw.githubusercontent.com/kroniz-utab/crustcomp-plugins/main`
 
 ### Added
 
@@ -15,12 +32,14 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 - **Supervisor:** starts enabled Plugins in dependency order, checks their health, restarts crashed Plugins with a growing delay, and stops them cleanly.
 - **Plugin contract:** a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health`. A Plugin that never answers keeps running, and `crustcomp status` and its log report it. The contract covers compatibility, not safety.
 - **Marketplaces:** register a catalog from HTTPS, Git or a local directory, then install, upgrade and remove single Plugins or Bundles.
+- **Official catalog:** `crustcomp init` registers [crustcomp-plugins](https://github.com/kroniz-utab/crustcomp-plugins) as the Marketplace `official`, without network access. `plugin search`, `install` and `upgrade` refresh catalogs first and use the last copy, with a warning, when one cannot be reached.
+- **Short names:** `plugin install <plugin>`, `plugin install --bundle <bundle>` and `plugin upgrade <plugin>` work without `@<marketplace>`.
 - **Configuration:** layered TOML with global, per-Plugin, Binding Profile and Station Binding settings. `crustcomp config show` prints the resolved result, and `crustcomp reload` applies changes without a restart where the Plugin supports it.
 - **Inventory:** reads StationXML, SC3ML and Dataless SEED into one shared cache, with an optional cache for full instrument responses.
 - **SeisComP migration:** `crustcomp import seiscomp` converts configuration, bindings and Inventory without changing the SeisComP installation.
 - **Root directory:** `--root`, `CRUSTCOMP_ROOT`, an existing `~/.crustcomp`, an existing `/var/lib/crustcomp`, else `~/.crustcomp`.
 - **Root owner check:** a command that changes the root is refused unless run by the user who owns it, `root` included; `start --foreground` is exempt.
-- **Deployment:** a static binary for Linux `x86_64`, a one-line installer that installs the latest stable release only after verifying its SHA-256, and `crustcomp systemd generate`.
+- **Deployment:** a static binary for Linux `x86_64`, a one-line installer that installs the binary of the newest release only after verifying its SHA-256, also where `HOME` is not set (cloud-init), and `crustcomp systemd generate`. When a release cannot be downloaded the installer stops and names `--from-source`; it does not start a source build on its own.
 - **System service install:** `install.sh --system` creates the user `crustcomp`, `/var/lib/crustcomp`, `/usr/local/bin/crustcomp` and the systemd unit, and starts nothing. Running it again upgrades and keeps the configuration.
 - **Installer:** refuses a root directory that belongs to another user before it replaces any binary.
 - **Upgrade:** `plugin upgrade` of a running Plugin says that it still runs the old version, and how to restart it.

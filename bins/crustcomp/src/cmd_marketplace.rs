@@ -3,13 +3,187 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use crustcomp_sdk::config::CrustRoot;
 use crustcomp_sdk::marketplace::{
-    InstallOptions, add_marketplace_with, escape_control, install_target_with,
-    list_installed_plugins, list_marketplaces, remove_marketplace, remove_plugin, search_plugins,
-    update_marketplaces_with, upgrade_target_with,
+    InstallOptions, MarketplaceCatalog, MarketplaceKind, RegisteredMarketplace,
+    RegisteredMarketplaces, add_marketplace_with, escape_control, install_target_with,
+    list_installed_plugins, list_marketplaces, marketplaces_registry_path, remove_marketplace,
+    remove_plugin, update_marketplaces_with, upgrade_target_with, validate_identifier,
 };
 
 use crate::cmd_scaffold::{LicenseFiles, ScaffoldOptions, pack_plugin, scaffold_project};
 use crate::cmd_supervisor::RunningPlugin;
+
+const OFFICIAL_NAME: &str = "official";
+const OFFICIAL_SOURCE: &str =
+    "https://raw.githubusercontent.com/kroniz-utab/crustcomp-plugins/main";
+
+/// Register the official catalog in a root that has no Marketplace registry yet, without any
+/// network access. An existing registry, even an empty one, is left alone.
+pub fn register_official(root: &CrustRoot) -> Result<(), String> {
+    let path = marketplaces_registry_path(root);
+    if path.exists() {
+        return Ok(());
+    }
+    let registry = RegisteredMarketplaces {
+        marketplaces: vec![RegisteredMarketplace {
+            name: OFFICIAL_NAME.to_string(),
+            source: OFFICIAL_SOURCE.to_string(),
+            kind: MarketplaceKind::Http,
+            public_key: None,
+            key_pinned: true,
+        }],
+    };
+    let text = toml::to_string_pretty(&registry).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+/// The catalog last synced for `name`; the SDK does not export its reader.
+fn cached_catalog(root: &CrustRoot, name: &str) -> Option<MarketplaceCatalog> {
+    let path = root
+        .var_cache_dir()
+        .join("marketplaces")
+        .join(name)
+        .join("marketplace.toml");
+    let text = std::fs::read_to_string(&path).ok()?;
+    MarketplaceCatalog::from_toml_str(&path, &text).ok()
+}
+
+/// Sync `name` before it is read. A failure is only a warning while a cached catalog is there.
+fn refresh(root: &CrustRoot, name: &str, allow_insecure: bool) -> Result<(), String> {
+    let Err(err) = update_marketplaces_with(root, Some(name), allow_insecure) else {
+        return Ok(());
+    };
+    if cached_catalog(root, name).is_none() {
+        return Err(format!("marketplace '{name}': {err}"));
+    }
+    eprintln!("warning: marketplace '{name}': {err}; using the cached catalog");
+    Ok(())
+}
+
+/// Refresh the Marketplace of a `<name>@<marketplace>` target; the SDK reports unknown ones.
+fn refresh_target(root: &CrustRoot, target: &str, allow_insecure: bool) -> Result<(), String> {
+    let Some((_, name)) = target.split_once('@') else {
+        return Ok(());
+    };
+    let entries = list_marketplaces(root).map_err(|e| e.to_string())?;
+    if entries.iter().any(|m| m.name == name) {
+        refresh(root, name, allow_insecure)?;
+    }
+    Ok(())
+}
+
+/// Same rule as the SDK for what is a local archive.
+fn is_archive_path(target: &str) -> bool {
+    target.ends_with(".tar.zst") || target.contains('/')
+}
+
+/// `<plugin>` (or `<bundle>`) to `<plugin>@<marketplace>`: the only registered Marketplace that
+/// has it. One that cannot be read at all might have it too, so that is refused as well.
+fn resolve_short_name(
+    root: &CrustRoot,
+    target: &str,
+    bundle: bool,
+    allow_insecure: bool,
+) -> Result<String, String> {
+    let kind = if bundle { "bundle" } else { "plugin" };
+    validate_identifier(kind, target).map_err(|e| e.to_string())?;
+    let mut found = Vec::new();
+    let mut unreadable = None;
+    for mkt in list_marketplaces(root).map_err(|e| e.to_string())? {
+        if let Err(err) = refresh(root, &mkt.name, allow_insecure) {
+            unreadable.get_or_insert(err);
+            continue;
+        }
+        let has = cached_catalog(root, &mkt.name).is_some_and(|catalog| {
+            if bundle {
+                catalog.bundles.contains_key(target)
+            } else {
+                catalog.find_plugin(target).is_some()
+            }
+        });
+        if has {
+            found.push(format!("{target}@{}", mkt.name));
+        }
+    }
+    if let Some(err) = unreadable {
+        return Err(format!(
+            "{err}\nname the Marketplace to use: {target}@<marketplace>"
+        ));
+    }
+    match found.as_slice() {
+        [only] => {
+            println!("Using {only}");
+            Ok(only.clone())
+        }
+        [] => Err(format!("no registered Marketplace has {kind} '{target}'")),
+        _ => Err(format!(
+            "several Marketplaces have {kind} '{target}'; choose one of: {}",
+            found.join(", ")
+        )),
+    }
+}
+
+/// `<plugin>` to `<plugin>@<marketplace>` it was installed from.
+fn installed_origin(root: &CrustRoot, name: &str) -> Result<String, String> {
+    let installed = list_installed_plugins(root).map_err(|e| e.to_string())?;
+    let record = installed
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| format!("plugin '{name}' is not installed"))?;
+    let marketplace = record.marketplace.as_ref().ok_or_else(|| {
+        format!(
+            "plugin '{name}' was installed from an archive; upgrade it with the new archive's path"
+        )
+    })?;
+    Ok(format!("{name}@{marketplace}"))
+}
+
+/// List the Plugins of every Marketplace that can be read.
+fn search(root: &CrustRoot, query: Option<&str>) -> Result<(), String> {
+    // Refreshing writes to the root, which only its owner may do.
+    let owner = crate::refuse_wrong_user(root.path());
+    let needle = query.map(str::to_ascii_lowercase);
+    let entries = list_marketplaces(root).map_err(|e| e.to_string())?;
+    let mut readable = entries.is_empty();
+    let mut hits = 0;
+    for mkt in &entries {
+        if owner.is_ok() && let Err(err) = refresh(root, &mkt.name, false) {
+            eprintln!("warning: {err}");
+        }
+        let Some(catalog) = cached_catalog(root, &mkt.name) else {
+            continue;
+        };
+        readable = true;
+        for entry in catalog.plugins {
+            // A hostile catalog must not break (or inject into) the whole search.
+            if validate_identifier("plugin", &entry.name).is_err() {
+                continue;
+            }
+            let description = entry.description.as_deref().unwrap_or("");
+            if let Some(q) = &needle
+                && !entry.name.to_ascii_lowercase().contains(q)
+                && !description.to_ascii_lowercase().contains(q)
+            {
+                continue;
+            }
+            hits += 1;
+            let version = escape_control(&entry.version);
+            if description.is_empty() {
+                println!("{}@{} {}", entry.name, mkt.name, version);
+            } else {
+                let description = escape_control(description);
+                println!("{}@{} {} - {}", entry.name, mkt.name, version, description);
+            }
+        }
+    }
+    if !readable {
+        owner?;
+        return Err("no Marketplace catalog could be read".to_string());
+    }
+    if hits == 0 {
+        println!("No matching plugins found.");
+    }
+    Ok(())
+}
 
 /// `crustcomp marketplace` subcommands for registering and syncing Plugin catalogs.
 #[derive(Debug, Subcommand)]
@@ -70,9 +244,9 @@ pub enum PluginCommands {
         /// Optional case-insensitive substring filter
         query: Option<String>,
     },
-    /// Install a Plugin (<plugin>@<marketplace> or <path.tar.zst>) or Bundle (--bundle <bundle>@<marketplace>)
+    /// Install a Plugin (<plugin>[@<marketplace>] or <path.tar.zst>) or Bundle (--bundle <bundle>[@<marketplace>])
     Install {
-        /// Target specifier (<plugin>@<marketplace>, <bundle>@<marketplace> with --bundle, or <path.tar.zst>)
+        /// <plugin>[@<marketplace>], <bundle>[@<marketplace>] with --bundle, or <path.tar.zst>
         target: String,
         /// Install every Plugin in the named Bundle from the target Marketplace
         #[arg(long)]
@@ -85,9 +259,9 @@ pub enum PluginCommands {
         #[command(flatten)]
         trust: TrustArgs,
     },
-    /// Upgrade an installed Plugin (<name>@<marketplace> or <path.tar.zst>) while preserving overrides
+    /// Upgrade an installed Plugin (<name>[@<marketplace>] or <path.tar.zst>) while preserving overrides
     Upgrade {
-        /// Target specifier (<name>@<marketplace> or <path.tar.zst>)
+        /// <name>[@<marketplace>] or <path.tar.zst>; without @: the Marketplace it came from
         target: String,
         /// Skip platform, API, IPC and dependency checks. Never skips a Marketplace's SHA-256,
         /// signature or catalog-to-manifest checks, and does not replace --allow-downgrade.
@@ -247,8 +421,7 @@ fn warn_unsigned(marketplace: &str) {
 /// Warn before installing from an unsigned Marketplace. Local archives and unknown Marketplaces
 /// stay silent; the SDK reports the latter.
 fn warn_if_unsigned_target(root: &CrustRoot, target: &str, bundle: bool) {
-    // Same rule as the SDK for what is a local archive.
-    if !bundle && (target.ends_with(".tar.zst") || target.contains('/')) {
+    if !bundle && is_archive_path(target) {
         return;
     }
     let Some((_, name)) = target.split_once('@') else {
@@ -264,7 +437,6 @@ fn warn_if_unsigned_target(root: &CrustRoot, target: &str, bundle: bool) {
     }
 }
 
-/// Execute a `crustcomp plugin` subcommand against `$CRUSTCOMP_ROOT`.
 /// Replacing the files does not touch a running process: say how to restart it.
 fn note_restart(root: &CrustRoot, name: &str) {
     match crate::cmd_supervisor::running_plugin(root, name) {
@@ -300,33 +472,24 @@ fn bare_command(root: &CrustRoot) -> String {
     }
 }
 
+/// Execute a `crustcomp plugin` subcommand against `$CRUSTCOMP_ROOT`.
 pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), String> {
     match command {
-        PluginCommands::Search { query } => {
-            let hits = search_plugins(root, query.as_deref()).map_err(|e| e.to_string())?;
-            if hits.is_empty() {
-                println!("No matching plugins found.");
-            } else {
-                for hit in hits {
-                    let desc = escape_control(hit.entry.description.as_deref().unwrap_or(""));
-                    let version = escape_control(&hit.entry.version);
-                    if desc.is_empty() {
-                        println!("{}@{} {}", hit.entry.name, hit.marketplace, version);
-                    } else {
-                        println!(
-                            "{}@{} {} - {}",
-                            hit.entry.name, hit.marketplace, version, desc
-                        );
-                    }
-                }
-            }
-        }
+        PluginCommands::Search { query } => search(root, query.as_deref())?,
         PluginCommands::Install {
             target,
             bundle,
             force,
             trust,
         } => {
+            let target = if is_archive_path(&target) && !bundle {
+                target
+            } else if target.contains('@') {
+                refresh_target(root, &target, trust.allow_insecure)?;
+                target
+            } else {
+                resolve_short_name(root, &target, bundle, trust.allow_insecure)?
+            };
             warn_if_unsigned_target(root, &target, bundle);
             let installed = install_target_with(root, &target, bundle, &trust.options(force))
                 .map_err(|e| e.to_string())?;
@@ -350,6 +513,17 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
             force,
             trust,
         } => {
+            let target = if is_archive_path(&target) {
+                target
+            } else {
+                let target = if target.contains('@') {
+                    target
+                } else {
+                    installed_origin(root, &target)?
+                };
+                refresh_target(root, &target, trust.allow_insecure)?;
+                target
+            };
             warn_if_unsigned_target(root, &target, false);
             let upgraded = upgrade_target_with(root, &target, &trust.options(force))
                 .map_err(|e| e.to_string())?;

@@ -17,13 +17,12 @@ The release binary is statically linked, so it does not depend on the distributi
 
 ### Additional Requirements for Building from Source
 
-If no matching prebuilt release archive is available, or if you pass `--from-source` or `--source-dir`, the host also needs:
+A source build (`--from-source`, `--source-dir`, or a `--branch` other than `stable`) also needs:
 
 - **A C linker (`cc`, `gcc`, or `clang`):**
   - Debian / Ubuntu: `sudo apt-get update && sudo apt-get install -y curl tar build-essential`
   - RHEL / Fedora / Rocky: `sudo dnf install -y curl tar gcc`
 - **Rust toolchain (`cargo` supporting Rust edition `2024`):** If `cargo` is not already installed, [install.sh](../../install.sh) installs a minimal `rustup` toolchain (`--profile minimal`) automatically unless `--no-rustup` is passed.
-- **`git` (optional):** Used by `install.sh` as a fallback if GitHub source archive downloads are unavailable (for example, private access via SSH).
 
 ---
 
@@ -35,14 +34,14 @@ Run the official installer script from the repository:
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
 ```
 
-This installs the latest stable release. To build the `development` branch from source, pass `--branch development`.
+This installs the binary of the newest [GitHub release](https://github.com/kroniz-utab/crustcomp/releases). To build the `development` branch from source, pass `--branch development`.
 
 `install.sh` (with [`--system`](#install-as-a-system-service), steps 3 to 5 differ):
 
-1. On the `stable` branch (the default) or with `--version <tag>` (without `--from-source`), checks GitHub Releases for a prebuilt `crustcomp-<tag>-x86_64-unknown-linux-musl.tar.gz` archive. It installs the archive only after verifying its SHA-256, and stops with nothing installed if `sha256sum` is missing or the `.sha256` file cannot be downloaded.
-2. For non-`stable` branches (`development`, `nightly`) without `--version`, or when no prebuilt release is found, skips `/releases/latest` lookup on non-`stable` branches, downloads source from the selected branch/tag, and compiles `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set appropriately for the channel or tag.
+1. On the `stable` branch (the default) or with `--version <tag>` (without `--from-source`), downloads the `crustcomp-<version>-x86_64-unknown-linux-musl.tar.gz` archive of the newest release (or of `<tag>`). It installs the archive only after verifying its SHA-256. If the release cannot be looked up or downloaded, or `sha256sum` is missing, it stops with nothing installed and names `--from-source`.
+2. Builds from source only with `--from-source` or `--source-dir`, on a `--branch` other than `stable`, or when the repository has no release at all (it says so). It runs `cargo build --release --locked --bin crustcomp` with `CRUSTCOMP_BUILD_VERSION` set for the channel or tag.
 3. Atomically installs the `crustcomp` binary with mode `0755` into both `$CRUSTCOMP_ROOT/bin/crustcomp` and `$BIN_DIR/crustcomp`. It stops before this if `$CRUSTCOMP_ROOT` exists and belongs to another user. When the release archive carries third-party license texts, they are kept beside each copy as `crustcomp.THIRD-PARTY-LICENSES.txt` (mode `0644`); older releases and source builds have no such file.
-4. Runs `crustcomp --root "$CRUSTCOMP_ROOT" init`.
+4. Runs `crustcomp --root "$CRUSTCOMP_ROOT" init`, which also [registers the official catalog](#8-installing-plugins).
 5. Appends `$BIN_DIR` to `~/.profile`, `~/.bashrc`, and `~/.zshrc` when `$BIN_DIR` is not already in `PATH`.
 6. Verifies the installation by running `crustcomp version` and `crustcomp help`.
 
@@ -55,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/instal
 # Build the development branch from source
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch development
 
-# Install a specific release tag (falls back to building that tag from source if no binary asset exists)
+# Install a specific release
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash -s -- --version v0.1.0
 
 # Force building from source instead of checking prebuilt releases
@@ -75,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/instal
 | CLI Flag | Environment Variable | Default | Behavior |
 | :--- | :--- | :--- | :--- |
 | `--branch <name>` | `CRUSTCOMP_BRANCH` | `stable` | Git branch used when building from source (non-`stable` branches skip `/releases/latest` unless `--version` is passed) |
-| `--version <tag>` | `CRUSTCOMP_VERSION` | Latest release (on `stable`) | Specific release tag to download or build from source |
+| `--version <tag>` | `CRUSTCOMP_VERSION` | Latest release (on `stable`) | Release tag to download; with `--from-source`, the tag to build |
 | `--from-source` | _(none)_ | Off (`0`) | Skip release lookup and build `--release --locked` from source |
 | `--source-dir <path>` | `CRUSTCOMP_SRC_DIR` | _(unset)_ | Build and install from an existing local checkout (implies `--from-source`) |
 | `--system` | _(none)_ | Off (`0`) | [Install as a system service](#install-as-a-system-service): as `root` on a systemd host; cannot be combined with `--root` or `--bin-dir`, and their variables are ignored |
@@ -87,8 +86,6 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/instal
 | `-h`, `--help` | _(none)_ | _(none)_ | Print usage help and exit |
 
 You can also export `CRUSTCOMP_BUILD_VERSION` before running `install.sh` (or `cargo build`) to pin an explicit display version string such as `0.1.0-nightly.2`.
-
-If GitHub API rate limits apply or you are pulling from a private mirror, `install.sh` also checks `CRUSTCOMP_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token` (in that order) and attaches an `Authorization: Bearer` header to GitHub requests.
 
 ---
 
@@ -154,6 +151,7 @@ crustcomp --root /srv/crustcomp init
 - Creates missing subdirectories (`bin/`, `plugins/`, `etc/...`, `var/...`).
 - Enforces `0700` permissions on `var/run/`.
 - Writes the default `etc/global.toml` only if it does not already exist; existing `etc/global.toml` files are never overwritten.
+- Registers the official catalog as the Marketplace `official` only if `etc/marketplaces.toml` does not exist yet. This needs no network. After `crustcomp marketplace remove official`, `init` does not add it again.
 
 If you use a non-default root path in daily operations, export `CRUSTCOMP_ROOT` in your shell profile or `systemd` environment so every `crustcomp` command targets that directory automatically:
 
@@ -257,9 +255,9 @@ This needs a running systemd. It takes `--branch`, `--version` and `--from-sourc
 Nothing is enabled or started, and the installer does not change shell profiles. Install and enable at least one Plugin (see [Installing Plugins](#8-installing-plugins)), because `crustcompd` does not start without one, then start the service:
 
 ```bash
-sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp marketplace add <name> <dir-or-url>
-sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp plugin install <plugin>@<name>
-sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp enable <plugin>
+sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp plugin search
+sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp plugin install --bundle acquisition
+sudo -u crustcomp /usr/local/bin/crustcomp --root /var/lib/crustcomp enable seedcrust crustarc crust-watcher
 sudo systemctl enable --now crustcompd.service
 sudo systemctl status crustcompd.service
 ```
@@ -405,12 +403,33 @@ For a per-user install:
 
 Every Plugin must meet the Plugin contract: a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health` on the control socket. `crustcomp-sdk` is the official way to meet it, but any language may be used. A wrong manifest or version is refused at install; a Plugin that never answers `Health` keeps running, but `crustcomp status` reports it. The contract covers compatibility, not safety: a Plugin that meets it can still do harm.
 
-Functional **Plugins** are distributed separately through **Marketplaces** or local `.tar.zst` archives:
+Functional **Plugins** are distributed separately. `crustcomp init` registers the [official catalog](https://github.com/kroniz-utab/crustcomp-plugins) as the Marketplace `official`:
+
+```bash
+crustcomp plugin search
+crustcomp plugin install --bundle acquisition   # seedcrust, crustarc and crust-watcher
+crustcomp plugin install <plugin>               # one Plugin
+crustcomp enable <plugins...>
+crustcomp start
+```
+
+`search`, `install` and `upgrade` refresh the catalog first. When it cannot be reached, they warn and use the copy from the last time; without one they fail and name the Marketplace. The name without `@<marketplace>` works while only one registered Marketplace has it; otherwise the command lists the choices. `plugin upgrade <plugin>` uses the Marketplace the Plugin was installed from.
+
+A node set up before 0.1.0 that already has Marketplaces adds the official one once:
+
+```bash
+crustcomp marketplace add official https://raw.githubusercontent.com/kroniz-utab/crustcomp-plugins/main
+```
+
+You can also use your own catalog, or a local `.tar.zst` archive:
 
 ```bash
 crustcomp marketplace add <name> <dir-or-url>
-crustcomp plugin install <plugin>@<marketplace>
+crustcomp plugin install <plugin>@<name>
+crustcomp plugin install ./<plugin>-<version>.tar.zst
 ```
+
+To list a Plugin in the official catalog, see its [contribution guide](https://github.com/kroniz-utab/crustcomp-plugins/blob/main/CONTRIBUTING.md).
 
 `crustcomp plugin install` (and `plugin upgrade`) checks a Marketplace archive's SHA-256 digest, its Ed25519 signature against the Marketplace's pinned `public_key` when there is one, the match between catalog and `plugin.toml`, and platform, API, IPC and dependency compatibility. A Marketplace without a `public_key` is unsigned: `marketplace add`, `plugin install` and `plugin upgrade` print a warning.
 
