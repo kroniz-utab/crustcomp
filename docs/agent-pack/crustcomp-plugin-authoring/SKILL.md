@@ -167,6 +167,7 @@ Before releasing or installing a Plugin:
    ```
 2. Package and verify installation compatibility gate:
    ```bash
+   cargo build --release
    crustcomp plugin pack <plugin_dir> --out <plugin>-0.1.0.tar.zst
    crustcomp --root /tmp/crust-verify init
    crustcomp --root /tmp/crust-verify plugin install ./<plugin>-0.1.0.tar.zst

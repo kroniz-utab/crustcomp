@@ -38,7 +38,7 @@ Merging a pull request into `stable` publishes. A maintainer does these steps; `
 2. Check that the tag is free: `git ls-remote origin refs/tags/vx.y.z` prints nothing.
 3. **Promotion.** Open a PR from `development` to `nightly` and merge it with a **merge commit** (not squash or rebase, so the branches keep a shared history). Then open a PR from `nightly` to `stable`.
 4. **Merge.** When its CI is green and the [release checklist](../licensing/release-checklist.md) is ticked, merge it with a merge commit.
-5. **CI publishes.** The `ci` run of the push to `stable` tests, builds the static binary, packs it and runs `scripts/publish-release.sh`. That creates the tag, reads it back, creates the release as a **draft**, downloads its assets, checks the checksum, the licence files and the version of the binary, and only then publishes it. The job then installs the published release with `install.sh`. Check that the run is green.
+5. **CI publishes.** The `ci` run of the push to `stable` tests, builds the static binary, packs it and runs `scripts/publish-release.sh`. That creates the tag, reads it back, creates the release as a **draft**, downloads its assets, checks the checksum, the licence files and the version of the binary, and only then publishes it. A separate `install` job then installs the published release with `install.sh`. Check that the run is green.
 
 `stable` accepts only pull requests with green checks, and a `v*` tag can be created but not moved or deleted.
 

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use crustcomp_sdk::config::CrustRoot;
@@ -33,7 +34,92 @@ pub fn register_official(root: &CrustRoot) -> Result<(), String> {
         }],
     };
     let text = toml::to_string_pretty(&registry).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("failed to write {}: {e}", path.display()))
+    let failed = |e: std::io::Error| format!("failed to write {}: {e}", path.display());
+    // Mode 0600 like the SDK's file; whoever creates the file first wins.
+    let mut file = tempfile::NamedTempFile::new_in(root.etc_dir()).map_err(failed)?;
+    file.write_all(text.as_bytes()).map_err(failed)?;
+    file.as_file().sync_all().map_err(failed)?;
+    match file.persist_noclobber(&path) {
+        Err(e) if e.error.kind() != std::io::ErrorKind::AlreadyExists => Err(failed(e.error)),
+        _ => Ok(()),
+    }
+}
+
+/// The path of a source on this host, or `None` for a URL or a Git remote.
+fn local_path(source: &str) -> Option<&str> {
+    let source = source.trim();
+    let rest = source.strip_prefix("git+").unwrap_or(source);
+    if let Some(path) = rest.strip_prefix("file://") {
+        return Some(path);
+    }
+    // `scheme://`, `<helper>::<address>` or `[user@]host:path`.
+    let colon_first = rest
+        .split('/')
+        .next()
+        .is_some_and(|part| part.contains(':'));
+    let remote = rest.contains("://") || rest.contains("::") || colon_first;
+    (!remote).then_some(rest)
+}
+
+/// What `marketplace add` records: a local source as its canonical absolute path, so that a later
+/// refresh from another directory reads the same place.
+fn stored_source(source: &str) -> Result<String, String> {
+    // A directory with a colon in its name looks like a remote, but is there.
+    let path = local_path(source).unwrap_or(source);
+    if path.is_empty() || path.contains("://") || !Path::new(path).exists() {
+        return Ok(source.to_string());
+    }
+    let full = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    let full = full
+        .to_str()
+        .ok_or_else(|| format!("{path}: the path is not UTF-8"))?;
+    let git = if source.trim().starts_with("git+") {
+        "git+"
+    } else {
+        ""
+    };
+    Ok(format!("{git}{full}"))
+}
+
+/// A relative source recorded by an earlier version would be read from the current directory.
+fn refuse_relative_source(mkt: &RegisteredMarketplace) -> Result<(), String> {
+    let path = match mkt.kind {
+        MarketplaceKind::Http => None,
+        MarketplaceKind::Directory => Some(mkt.source.trim().trim_start_matches("file://")),
+        MarketplaceKind::Git => local_path(&mkt.source),
+    };
+    match path {
+        Some(path) if Path::new(path).is_relative() => Err(format!(
+            "marketplace '{0}' was added with the relative path '{path}'; add it again: \
+             crustcomp marketplace remove {0} && crustcomp marketplace add {0} <path>",
+            mkt.name
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The SDK takes `<plugin>@<name>.tar.zst` for a local archive and skips the Marketplace checks.
+const ARCHIVE_SUFFIX: &str = ".tar.zst";
+
+fn refuse_archive_like_target(root: &CrustRoot, target: &str) -> Result<(), String> {
+    let Some((_, name)) = target.split_once('@') else {
+        return Ok(());
+    };
+    if target.contains('/') || !name.ends_with(ARCHIVE_SUFFIX) {
+        return Ok(());
+    }
+    let entries = list_marketplaces(root).map_err(|e| e.to_string())?;
+    if entries.iter().any(|m| m.name == name) {
+        return Err(archive_like_name(name));
+    }
+    Ok(())
+}
+
+fn archive_like_name(name: &str) -> String {
+    format!(
+        "marketplace name '{name}' ends in {ARCHIVE_SUFFIX}, like an archive; \
+         remove it and add it under another name"
+    )
 }
 
 /// The catalog last synced for `name`; the SDK does not export its reader.
@@ -49,6 +135,10 @@ fn cached_catalog(root: &CrustRoot, name: &str) -> Option<MarketplaceCatalog> {
 
 /// Sync `name` before it is read. A failure is only a warning while a cached catalog is there.
 fn refresh(root: &CrustRoot, name: &str, allow_insecure: bool) -> Result<(), String> {
+    let entries = list_marketplaces(root).map_err(|e| e.to_string())?;
+    if let Some(mkt) = entries.iter().find(|m| m.name == name) {
+        refuse_relative_source(mkt)?;
+    }
     let Err(err) = update_marketplaces_with(root, Some(name), allow_insecure) else {
         return Ok(());
     };
@@ -134,6 +224,9 @@ fn installed_origin(root: &CrustRoot, name: &str) -> Result<String, String> {
             "plugin '{name}' was installed from an archive; upgrade it with the new archive's path"
         )
     })?;
+    if marketplace.ends_with(ARCHIVE_SUFFIX) {
+        return Err(archive_like_name(marketplace));
+    }
     Ok(format!("{name}@{marketplace}"))
 }
 
@@ -369,6 +462,10 @@ pub fn run_marketplace(root: &CrustRoot, command: MarketplaceCommands) -> Result
             source,
             allow_insecure,
         } => {
+            if name.ends_with(ARCHIVE_SUFFIX) {
+                return Err(archive_like_name(&name));
+            }
+            let source = stored_source(&source)?;
             let entry = add_marketplace_with(root, &name, &source, allow_insecure)
                 .map_err(|e| e.to_string())?;
             if entry.public_key.is_none() {
@@ -395,6 +492,11 @@ pub fn run_marketplace(root: &CrustRoot, command: MarketplaceCommands) -> Result
             name,
             allow_insecure,
         } => {
+            for mkt in list_marketplaces(root).map_err(|e| e.to_string())? {
+                if name.as_ref().is_none_or(|n| *n == mkt.name) {
+                    refuse_relative_source(&mkt)?;
+                }
+            }
             let updated = update_marketplaces_with(root, name.as_deref(), allow_insecure)
                 .map_err(|e| e.to_string())?;
             if updated.is_empty() {
@@ -492,6 +594,7 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
             } else {
                 resolve_short_name(root, &target, bundle, trust.allow_insecure)?
             };
+            refuse_archive_like_target(root, &target)?;
             warn_if_unsigned_target(root, &target, bundle);
             let installed = install_target_with(root, &target, bundle, &trust.options(force))
                 .map_err(|e| e.to_string())?;
@@ -526,6 +629,7 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                 refresh_target(root, &target, trust.allow_insecure)?;
                 target
             };
+            refuse_archive_like_target(root, &target)?;
             warn_if_unsigned_target(root, &target, false);
             let upgraded = upgrade_target_with(root, &target, &trust.options(force))
                 .map_err(|e| e.to_string())?;

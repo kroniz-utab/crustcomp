@@ -182,4 +182,4 @@ Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 - [Dependency Footprint](docs/dependency-footprint.md) — crates.io SDK dependency source map and crate-level bug ticket routing
 - [Glossary](GLOSSARY.md) — Canonical domain terms (`Plugin`, `Marketplace`, `Bundle`, `Supervisor`, `Inventory`, `Station Binding`, `Binding Profile`, `Orchestrator`, `Assignment`, `Scope`)
 - [Architecture & Roadmap](docs/PLAN.md) — Core workspace design and phased plan
-- [Architectural Decision Records](docs/adr/) — Accepted design decisions (`0001`–`0012`)
+- [Architectural Decision Records](docs/adr/) — Accepted design decisions (`0001`–`0012`), such as the event store contract ([ADR-0011](docs/adr/0011-canonical-event-store-ipc-contract.md))

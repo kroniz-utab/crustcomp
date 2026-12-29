@@ -89,6 +89,7 @@ case "$url" in
     case "$tag" in
       offline) exit 6 ;;
       404) printf '404 ' ;;
+      trailing-slash) printf '302 %s/tag/' "$base" ;;
       "") printf '302 %s' "$base" ;;
       *) printf '302 %s/tag/%s' "$base" "$tag" ;;
     esac
@@ -1002,8 +1003,9 @@ fn assert_release_refused_without_installing(
         "install.sh must abort:\n{}\n{stderr}",
         String::from_utf8_lossy(&out.stdout)
     );
+    let bad_argument = stderr.contains("release tag") || stderr.contains("requires an argument");
     assert!(
-        stderr.contains("--from-source"),
+        bad_argument || stderr.contains("--from-source"),
         "message must name --from-source, got:\n{stderr}"
     );
     assert!(!root_dir.exists(), "nothing may be written to --root");
@@ -1071,6 +1073,14 @@ fn install_script_stops_when_a_release_cannot_be_downloaded() {
 
     // No answer, or an unexpected one, to "which is the newest release".
     for latest in ["offline", "404"] {
+        h.write_latest_tag(latest);
+        assert_release_refused_without_installing(&h, &[], &[]);
+    }
+    // A redirect or an argument that does not name a version is no release tag.
+    for tag in ["", "v1.0", "v1.0.0/x", "v1.0.0;x"] {
+        assert_release_refused_without_installing(&h, &["--version", tag], &[]);
+    }
+    for latest in ["v1.0.0/../x", "nightly", "trailing-slash"] {
         h.write_latest_tag(latest);
         assert_release_refused_without_installing(&h, &[], &[]);
     }

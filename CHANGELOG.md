@@ -27,11 +27,11 @@ A node that already has Marketplaces adds the official catalog once: `crustcomp 
 
 ### Added
 
-- Plugin archives carry `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES.txt`. `crustcomp plugin pack` now refuses a Plugin without a `LICENSE`: add the file to the Plugin directory or pass `--license <file>`.
-- Release archives include `NOTICE` and third-party license texts. The installer keeps them beside each prebuilt binary as `crustcomp.THIRD-PARTY-LICENSES.txt`.
+- Plugin archives carry `LICENSE`, and `NOTICE` and `THIRD-PARTY-LICENSES.txt` when the Plugin has them. `crustcomp plugin pack` now refuses a Plugin without a `LICENSE`: add the file to the Plugin directory or pass `--license <file>`.
+- Release archives include `NOTICE` and third-party license texts. The installer keeps the third-party texts beside each prebuilt binary as `crustcomp.THIRD-PARTY-LICENSES.txt`.
 - **Supervisor:** starts enabled Plugins in dependency order, checks their health, restarts crashed Plugins with a growing delay, and stops them cleanly.
 - **Plugin contract:** a valid `plugin.toml`, matching API and IPC versions, and an answer to `Health`. A Plugin that never answers keeps running, and `crustcomp status` and its log report it. The contract covers compatibility, not safety.
-- **Marketplaces:** register a catalog from HTTPS, Git or a local directory, then install, upgrade and remove single Plugins or Bundles.
+- **Marketplaces:** register a catalog from HTTPS, Git or a local directory, then install, upgrade and remove single Plugins, or install a Bundle of them. A local path is stored as an absolute path, and a Marketplace name cannot end in `.tar.zst`. A node from a nightly that added a relative path adds that Marketplace again.
 - **Official catalog:** `crustcomp init` registers [crustcomp-plugins](https://github.com/kroniz-utab/crustcomp-plugins) as the Marketplace `official`, without network access. `plugin search`, `install` and `upgrade` refresh catalogs first and use the last copy, with a warning, when one cannot be reached.
 - **Short names:** `plugin install <plugin>`, `plugin install --bundle <bundle>` and `plugin upgrade <plugin>` work without `@<marketplace>`.
 - **Configuration:** layered TOML with global, per-Plugin, Binding Profile and Station Binding settings. `crustcomp config show` prints the resolved result, and `crustcomp reload` applies changes without a restart where the Plugin supports it.
@@ -48,10 +48,10 @@ A node that already has Marketplaces adds the official catalog once: `crustcomp 
 ### Security
 
 - The generated system service runs as the unprivileged user `crustcomp` (created by `install.sh --system`), with `NoNewPrivileges` and `ProtectSystem=full`. The `--user` service sets `NoNewPrivileges`. `systemd generate` warns when the binary is writable by anyone but root.
-- Plugin archives are checked against their SHA-256 digest, and against an Ed25519 signature when the Marketplace publishes a key. The key is pinned when the Marketplace is added.
+- Plugin archives from a Marketplace are checked against their SHA-256 digest, and against an Ed25519 signature when the Marketplace publishes a key. The key is pinned when the Marketplace is added.
 - HTTPS downloads never follow a redirect to plain HTTP.
 - Unencrypted sources and archive URLs are refused, except on loopback; `--allow-insecure` accepts them from a signed Marketplace only.
-- `plugin install` and `plugin upgrade` refuse a lower or incomparable Plugin version without `--allow-downgrade`.
+- `plugin install` and `plugin upgrade` from a Marketplace refuse a lower or incomparable Plugin version without `--allow-downgrade`. A local archive has no catalog, so it gets neither this check nor a checksum or signature check.
 - `--force` never skips the SHA-256, signature or catalog checks of a Marketplace.
 - Adding, installing or upgrading from an unsigned Marketplace prints a warning.
 

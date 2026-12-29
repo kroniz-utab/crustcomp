@@ -133,6 +133,10 @@ class CiJob(Stubbed):
         subprocess.run(["tar", "-czf", archive, "-C", directory.parent, NAME], check=True)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         (directory.parent / (NAME + ".tar.gz.sha256")).write_text(f"{digest}  {archive.name}\n")
+        # What an earlier run uploaded; `release create` replaces it.
+        (self.tmp / "assets").mkdir()
+        for asset in ASSETS:
+            shutil.copy(directory.parent / asset, self.tmp / "assets")
 
     def output(self):
         path = self.tmp / "output"
@@ -159,8 +163,17 @@ class CiJob(Stubbed):
         self.assertIn("Delete it by hand", out)
 
     def test_release_exists(self):
-        self.refused(0, tag=SHA, releases=[{"id": 3, "draft": False, "assets": ASSETS}])
+        release = {"id": 3, "draft": False, "assets": ASSETS}
+        self.refused(0, tag=SHA, releases=[release])
+        calls = self.state()["calls"]
         self.assertEqual(self.output(), "published=true\n")
+        for number in range(1, len(calls) + 1):
+            with self.subTest(number=number):
+                self.refused(tag=SHA, releases=[release], fail_at=number)
+                self.assertEqual(self.output(), "")
+        for bad in ({"binary_version": "0.0.9"}, {"releases": [dict(release, assets=ASSETS[:1])]}):
+            self.refused(**{"tag": SHA, "releases": [release], **bad})
+            self.assertEqual(self.output(), "")
 
     def test_tag_exists_elsewhere(self):
         self.refused(0, tag="c" * 40)

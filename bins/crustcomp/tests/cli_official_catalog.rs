@@ -169,6 +169,67 @@ fn catalogs_are_refreshed_before_use_and_the_cache_covers_a_lost_source() {
 }
 
 #[test]
+fn a_local_source_does_not_depend_on_the_current_directory() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    publish(&temp.path().join("mkt"), "alpha", "0.1.0");
+    ok(&root, &["init"]);
+    ok(&root, &["marketplace", "remove", "official"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_crustcomp"))
+        .current_dir(temp.path())
+        .arg("--root")
+        .arg(&root)
+        .args(["marketplace", "add", "local", "./mkt"])
+        .output()
+        .expect("add");
+    assert!(out.status.success());
+    let full = temp.path().join("mkt").canonicalize().expect("canonical");
+    assert!(registered(&root)[0].ends_with(full.to_str().expect("utf8")));
+
+    // A registration from before this rule.
+    let registry = root.join("etc/marketplaces.toml");
+    let text = fs::read_to_string(&registry).expect("registry");
+    let text = text.replace(full.to_str().expect("utf8"), "./mkt");
+    fs::write(&registry, text).expect("write registry");
+    for args in [
+        &["marketplace", "update"][..],
+        &["plugin", "install", "alpha@local"],
+        &["plugin", "install", "alpha"],
+    ] {
+        let error = refused(&root, args);
+        assert!(error.contains("add it again"), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn a_marketplace_name_like_an_archive_is_refused() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let dir = temp.path().join("mkt");
+    publish(&dir, "alpha", "0.1.0");
+    ok(&root, &["init"]);
+    ok(&root, &["marketplace", "remove", "official"]);
+    let dir = dir.to_str().expect("utf8");
+    let error = refused(&root, &["marketplace", "add", "x.tar.zst", dir]);
+    assert!(error.contains("like an archive"), "{error}");
+
+    // Registered by an earlier version.
+    ok(&root, &["marketplace", "add", "x", dir]);
+    let registry = root.join("etc/marketplaces.toml");
+    let text = fs::read_to_string(&registry).expect("registry");
+    fs::write(&registry, text.replace("\"x\"", "\"x.tar.zst\"")).expect("write registry");
+    fs::rename(
+        root.join("var/cache/marketplaces/x"),
+        root.join("var/cache/marketplaces/x.tar.zst"),
+    )
+    .expect("rename cache");
+    for target in ["alpha@x.tar.zst", "alpha"] {
+        let error = refused(&root, &["plugin", "install", target]);
+        assert!(error.contains("like an archive"), "{target}: {error}");
+    }
+}
+
+#[test]
 fn short_names_need_one_marketplace_and_paths_stay_paths() {
     let temp = TempDir::new().expect("tempdir");
     let root = temp.path().join("root");

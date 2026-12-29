@@ -77,7 +77,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --version)
-            [ "$#" -ge 2 ] || die "--version requires an argument"
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die "--version requires an argument"
             VERSION="$2"
             shift 2
             ;;
@@ -128,6 +128,12 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+# A tag goes into URLs and file names.
+valid_tag() {
+    [[ $1 =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+}
+[ -z "${VERSION}" ] || valid_tag "${VERSION}" || die "'${VERSION}' is not a release tag such as v1.2.3"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -189,6 +195,7 @@ curl_https() {
     curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "$@"
 }
 
+# Both files are copied before either is replaced, so a full disk changes nothing.
 install_binary_atomic() {
     src_bin="$1"
     dest_bin="$2"
@@ -197,14 +204,16 @@ install_binary_atomic() {
     tmp_dest="$(mktemp "${dest_dir}/.crustcomp.XXXXXX")"
     cp "${src_bin}" "${tmp_dest}"
     chmod 0755 "${tmp_dest}"
-    mv -f "${tmp_dest}" "${dest_bin}"
-
     notices="${dest_bin}.THIRD-PARTY-LICENSES.txt"
+    tmp_notices=""
     if [ -n "${STAGED_NOTICES}" ]; then
-        tmp_dest="$(mktemp "${dest_dir}/.crustcomp.XXXXXX")"
-        cp "${STAGED_NOTICES}" "${tmp_dest}"
-        chmod 0644 "${tmp_dest}"
-        mv -f "${tmp_dest}" "${notices}"
+        tmp_notices="$(mktemp "${dest_dir}/.crustcomp.XXXXXX")"
+        cp "${STAGED_NOTICES}" "${tmp_notices}"
+        chmod 0644 "${tmp_notices}"
+    fi
+    mv -f "${tmp_dest}" "${dest_bin}"
+    if [ -n "${tmp_notices}" ]; then
+        mv -f "${tmp_notices}" "${notices}"
     else
         # Source builds and older archives have none; do not keep those of another build.
         rm -f "${notices}"
@@ -242,7 +251,11 @@ latest_release_tag() {
     answer="$(curl -sS --proto '=https' --connect-timeout 15 -o /dev/null -w '%{http_code} %{redirect_url}' \
         "${GITHUB_URL}/releases/latest")" || return 1
     case "${answer}" in
-        "302 ${GITHUB_URL}/releases/tag/"*) printf '%s' "${answer##*/}" ;;
+        "302 ${GITHUB_URL}/releases/tag/"*)
+            answer="${answer#"302 ${GITHUB_URL}/releases/tag/"}"
+            valid_tag "${answer}" || return 1
+            printf '%s' "${answer}"
+            ;;
         "302 ${GITHUB_URL}/releases") ;;
         *) return 1 ;;
     esac
