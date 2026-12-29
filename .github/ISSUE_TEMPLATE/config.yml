@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/kroniz-utab/crustcomp/security/advisories/new
+    about: Report it privately. Do not open a public issue.
+  - name: Problem in an SDK crate
+    url: https://github.com/kroniz-utab/crustcomp-sdk/issues
+    about: Configuration, Inventory, IPC, Marketplace and Plugin SDK crates.

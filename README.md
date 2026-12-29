@@ -12,7 +12,7 @@ On Linux `x86_64`, run the public installer:
 curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/install.sh | bash
 ```
 
-This installs the latest [release](https://github.com/kroniz-utab/crustcomp/releases). A release archive is installed only after its SHA-256 was verified, so this needs `sha256sum`. To build the `development` branch, or force a source build:
+This installs the binary of the newest [release](https://github.com/kroniz-utab/crustcomp/releases), only after its SHA-256 was verified (this needs `sha256sum`). If the release cannot be downloaded, the installer stops; it does not build from source on its own. For developers, to build from source:
 
 ```bash
 # Build the development branch from source
@@ -25,8 +25,8 @@ curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/stable/instal
 Supported installer flags (`install.sh --help`):
 
 - `--branch <name>` — Git branch to build from source (default: `stable`)
-- `--version <tag>` — Specific release tag to install
-- `--from-source` — Skip release lookup and build `crustcomp` (`--release --locked`) from source
+- `--version <tag>` — Specific release tag to install (with `--from-source`: build that tag)
+- `--from-source` — Skip the release download and build `crustcomp` (`--release --locked`) from source
 - `--source-dir <path>` — Build and install from an existing local checkout
 - `--system` — Install as a system service (root, systemd); not with `--root` or `--bin-dir`
 - `--root <path>` — Target `$CRUSTCOMP_ROOT` directory (default: `~/.crustcomp`)
@@ -79,17 +79,22 @@ cargo test --workspace
    crustcomp init
    ```
 
-2. **Add a Marketplace and install Plugins or Bundles:**
+2. **Install Plugins or Bundles:**
+
+   ```bash
+   crustcomp plugin search [query]
+   crustcomp plugin install --bundle acquisition
+   crustcomp plugin install <plugin>[@<marketplace>]
+   crustcomp plugin upgrade <plugin>
+   crustcomp plugin list
+   ```
+
+   `crustcomp init` registered the [official catalog](https://github.com/kroniz-utab/crustcomp-plugins) as `official`. To add a Plugin to it, see its [contribution guide](https://github.com/kroniz-utab/crustcomp-plugins/blob/main/CONTRIBUTING.md). You can also use your own catalog:
 
    ```bash
    crustcomp marketplace add <name> <dir-or-url>
    crustcomp marketplace list
    crustcomp marketplace update [name]
-
-   crustcomp plugin search [query]
-   crustcomp plugin install <plugin>@<marketplace>
-   crustcomp plugin install --bundle <bundle>@<marketplace>
-   crustcomp plugin list
    ```
 
    `crustcomp plugin install` (and `plugin upgrade`) checks a Marketplace archive's SHA-256 digest, its Ed25519 signature against the Marketplace's pinned `public_key` when there is one, the match between catalog and `plugin.toml`, and platform, API, IPC and dependency compatibility. A Marketplace without a `public_key` is unsigned: `marketplace add`, `plugin install` and `plugin upgrade` print a warning.
@@ -150,12 +155,24 @@ cargo test --workspace
    crustcomp plugin pack <plugin-dir> [--bin <path>] [--out <archive.tar.zst>]
    ```
 
+   `plugin pack` needs a `LICENSE` in the Plugin directory, or `--license <file>`. It also packs `NOTICE` and `THIRD-PARTY-LICENSES.txt` when they are there.
+
    AI-assisted Plugin authoring documentation and stdio MCP contract tools are also built in:
 
    ```bash
    crustcomp agent-pack show
    crustcomp mcp
    ```
+
+## Contributing
+
+Bug reports, ideas, documentation and code are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md); issues labelled [`good first issue`](https://github.com/kroniz-utab/crustcomp/labels/good%20first%20issue) and [`help wanted`](https://github.com/kroniz-utab/crustcomp/labels/help%20wanted) are open to anyone. This project follows a [Code of Conduct](CODE_OF_CONDUCT.md).
+
+Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[Apache-2.0](LICENSE).
 
 ## Documentation
 
@@ -165,4 +182,4 @@ cargo test --workspace
 - [Dependency Footprint](docs/dependency-footprint.md) — crates.io SDK dependency source map and crate-level bug ticket routing
 - [Glossary](GLOSSARY.md) — Canonical domain terms (`Plugin`, `Marketplace`, `Bundle`, `Supervisor`, `Inventory`, `Station Binding`, `Binding Profile`, `Orchestrator`, `Assignment`, `Scope`)
 - [Architecture & Roadmap](docs/PLAN.md) — Core workspace design and phased plan
-- [Architectural Decision Records](docs/adr/) — Accepted design decisions (`0001`–`0011`)
+- [Architectural Decision Records](docs/adr/) — Accepted design decisions (`0001`–`0012`), such as the event store contract ([ADR-0011](docs/adr/0011-canonical-event-store-ipc-contract.md))

@@ -9,7 +9,9 @@ set -euo pipefail
 
 REPO="kroniz-utab/crustcomp"
 GITHUB_URL="https://github.com/${REPO}"
-GITHUB_API_URL="https://api.github.com/repos/${REPO}"
+
+# cloud-init and similar tools run scripts without HOME; bash then finds ~ in the account database.
+[ -n "${HOME:-}" ] || export HOME="$(unset HOME; echo ~)"
 
 BRANCH="${CRUSTCOMP_BRANCH:-stable}"
 VERSION="${CRUSTCOMP_VERSION:-}"
@@ -42,8 +44,8 @@ Options:
   --system              Install as a system service (root, systemd): user crustcomp, root /var/lib/crustcomp,
                         binary in /usr/local/bin and the unit; starts nothing. Not with --root or --bin-dir
   --branch <name>       Git branch to build from source (default: stable; skips /releases/latest unless stable or --version)
-  --version <tag>       Install a specific release tag (falls back to source tag if unavailable)
-  --from-source         Skip release check and build directly from source (honors CRUSTCOMP_BUILD_VERSION)
+  --version <tag>       Install a specific release tag (with --from-source: build that tag)
+  --from-source         Skip the release download and build directly from source (honors CRUSTCOMP_BUILD_VERSION)
   --source-dir <path>   Build and install from an existing local crustcomp checkout
   --root <path>         Target $CRUSTCOMP_ROOT directory (default: ~/.crustcomp)
   --bin-dir <path>      Target directory for the crustcomp command (default: ~/.local/bin, or /usr/local/bin as root)
@@ -75,7 +77,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --version)
-            [ "$#" -ge 2 ] || die "--version requires an argument"
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die "--version requires an argument"
             VERSION="$2"
             shift 2
             ;;
@@ -126,6 +128,12 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+# A tag goes into URLs and file names.
+valid_tag() {
+    [[ $1 =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+}
+[ -z "${VERSION}" ] || valid_tag "${VERSION}" || die "'${VERSION}' is not a release tag such as v1.2.3"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -187,27 +195,7 @@ curl_https() {
     curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 "$@"
 }
 
-resolve_github_token() {
-    if [ -n "${CRUSTCOMP_GITHUB_TOKEN:-}" ]; then
-        printf '%s' "${CRUSTCOMP_GITHUB_TOKEN}"
-    elif [ -n "${GITHUB_TOKEN:-}" ]; then
-        printf '%s' "${GITHUB_TOKEN}"
-    elif [ -n "${GH_TOKEN:-}" ]; then
-        printf '%s' "${GH_TOKEN}"
-    elif command -v gh >/dev/null 2>&1; then
-        gh auth token 2>/dev/null || true
-    fi
-}
-
-curl_github() {
-    token="$(resolve_github_token)"
-    if [ -n "${token}" ]; then
-        curl_https -H "Authorization: Bearer ${token}" "$@"
-    else
-        curl_https "$@"
-    fi
-}
-
+# Both files are copied before either is replaced, so a full disk changes nothing.
 install_binary_atomic() {
     src_bin="$1"
     dest_bin="$2"
@@ -216,7 +204,20 @@ install_binary_atomic() {
     tmp_dest="$(mktemp "${dest_dir}/.crustcomp.XXXXXX")"
     cp "${src_bin}" "${tmp_dest}"
     chmod 0755 "${tmp_dest}"
+    notices="${dest_bin}.THIRD-PARTY-LICENSES.txt"
+    tmp_notices=""
+    if [ -n "${STAGED_NOTICES}" ]; then
+        tmp_notices="$(mktemp "${dest_dir}/.crustcomp.XXXXXX")"
+        cp "${STAGED_NOTICES}" "${tmp_notices}"
+        chmod 0644 "${tmp_notices}"
+    fi
     mv -f "${tmp_dest}" "${dest_bin}"
+    if [ -n "${tmp_notices}" ]; then
+        mv -f "${tmp_notices}" "${notices}"
+    else
+        # Source builds and older archives have none; do not keep those of another build.
+        rm -f "${notices}"
+    fi
 }
 
 ensure_cargo() {
@@ -244,16 +245,34 @@ ensure_cargo() {
     fi
 }
 
+# The redirect of releases/latest names the newest tag and, unlike api.github.com, is not rate limited.
+# Prints nothing when there is no release; fails when GitHub does not say.
+latest_release_tag() {
+    answer="$(curl -sS --proto '=https' --connect-timeout 15 -o /dev/null -w '%{http_code} %{redirect_url}' \
+        "${GITHUB_URL}/releases/latest")" || return 1
+    case "${answer}" in
+        "302 ${GITHUB_URL}/releases/tag/"*)
+            answer="${answer#"302 ${GITHUB_URL}/releases/tag/"}"
+            valid_tag "${answer}" || return 1
+            printf '%s' "${answer}"
+            ;;
+        "302 ${GITHUB_URL}/releases") ;;
+        *) return 1 ;;
+    esac
+}
+
+# Returns 1 only when there is no release at all; every other failure ends the script.
 try_install_release() {
     tag="${VERSION}"
     if [ -z "${tag}" ]; then
-        release_json="$(curl_github -H 'Accept: application/vnd.github+json' "${GITHUB_API_URL}/releases/latest" 2>/dev/null || true)"
-        if [ -n "${release_json}" ]; then
-            tag="$(printf '%s\n' "${release_json}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-        fi
+        tag="$(latest_release_tag)" \
+            || die "could not look up the newest release at ${GITHUB_URL}/releases/latest; retry, or build from source with --from-source"
     fi
 
-    [ -n "${tag}" ] || return 1
+    if [ -z "${tag}" ]; then
+        log "there is no release yet; building from source"
+        return 1
+    fi
 
     asset_versions=("${tag}")
     stripped_tag="${tag#v}"
@@ -271,7 +290,7 @@ try_install_release() {
         candidate_asset="crustcomp-${asset_ver}-${TARGET_TRIPLE}.tar.gz"
         candidate_url="${GITHUB_URL}/releases/download/${tag}/${candidate_asset}"
         candidate_path="${WORK_DIR}/${candidate_asset}"
-        if curl_github "${candidate_url}" -o "${candidate_path}" 2>/dev/null; then
+        if curl_https "${candidate_url}" -o "${candidate_path}" 2>/dev/null; then
             asset="${candidate_asset}"
             asset_url="${candidate_url}"
             sha_url="${asset_url}.sha256"
@@ -280,11 +299,12 @@ try_install_release() {
             break
         fi
     done
-    [ "${found_asset}" -eq 1 ] || return 1
+    [ "${found_asset}" -eq 1 ] \
+        || die "could not download the ${TARGET_TRIPLE} archive of release ${tag}; check the tag and the network and retry, or build from source with --from-source"
 
     command -v sha256sum >/dev/null 2>&1 \
         || die "sha256sum not found, cannot verify ${asset}; install it, or build from source with --from-source"
-    curl_github "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null \
+    curl_https "${sha_url}" -o "${archive_path}.sha256" 2>/dev/null \
         || die "could not download ${asset}.sha256, cannot verify ${asset}; retry, or build from source with --from-source"
     # Compare here instead of `sha256sum -c`, which checks whatever file the .sha256 names.
     expected_sha="$(awk 'NR == 1 { print $1 }' "${archive_path}.sha256")"
@@ -294,11 +314,17 @@ try_install_release() {
 
     extract_dir="${WORK_DIR}/release"
     mkdir -p "${extract_dir}"
-    tar -xzf "${archive_path}" -C "${extract_dir}" || return 1
-    found_bin="$(find "${extract_dir}" -type f -name crustcomp -perm -111 | head -n 1 || true)"
-    [ -n "${found_bin}" ] || return 1
+    tar -xzf "${archive_path}" -C "${extract_dir}" \
+        || die "could not unpack ${asset}; retry, or build from source with --from-source"
+    found_bin="$(find "${extract_dir}" -type f -name crustcomp -perm -100 | head -n 1 || true)"
+    [ -n "${found_bin}" ] \
+        || die "${asset} holds no crustcomp binary; build from source with --from-source"
 
     STAGED_BIN="${found_bin}"
+    # Older or custom archives may omit the notices file.
+    if [ -f "$(dirname "${found_bin}")/THIRD-PARTY-LICENSES.txt" ]; then
+        STAGED_NOTICES="$(dirname "${found_bin}")/THIRD-PARTY-LICENSES.txt"
+    fi
     log "downloaded prebuilt crustcomp ${tag}"
     return 0
 }
@@ -357,41 +383,19 @@ build_from_source() {
         log "building crustcomp from local source ${src_root}..."
     else
         if [ -n "${VERSION}" ]; then
-            ref="${VERSION}"
             tarball_url="${GITHUB_URL}/archive/refs/tags/${VERSION}.tar.gz"
-            api_tarball_url="${GITHUB_API_URL}/tarball/refs/tags/${VERSION}"
             ref_label="tag ${VERSION}"
         else
-            ref="${BRANCH}"
             tarball_url="${GITHUB_URL}/archive/refs/heads/${BRANCH}.tar.gz"
-            api_tarball_url="${GITHUB_API_URL}/tarball/refs/heads/${BRANCH}"
             ref_label="branch ${BRANCH}"
         fi
         src_tar="${WORK_DIR}/crustcomp-src.tar.gz"
         src_extract="${WORK_DIR}/src"
         mkdir -p "${src_extract}"
         log "downloading source archive (${ref_label}) from ${GITHUB_URL}..."
-        token="$(resolve_github_token)"
-        downloaded=0
-        if [ -n "${token}" ] && curl_github -H 'Accept: application/vnd.github+json' "${api_tarball_url}" -o "${src_tar}" 2>/dev/null; then
-            downloaded=1
-        elif curl_https "${tarball_url}" -o "${src_tar}" 2>/dev/null; then
-            downloaded=1
-        fi
-
-        if [ "${downloaded}" -eq 1 ]; then
-            tar -xzf "${src_tar}" -C "${src_extract}"
-            src_root="$(find "${src_extract}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-        elif command -v git >/dev/null 2>&1; then
-            log "archive download unavailable (private repo?); cloning ${ref_label} via git..."
-            git_dir="${WORK_DIR}/repo"
-            if ! git clone --depth 1 --branch "${ref}" "${GITHUB_URL}.git" "${git_dir}" 2>/dev/null; then
-                git clone --depth 1 --branch "${ref}" "git@github.com:${REPO}.git" "${git_dir}"
-            fi
-            src_root="${git_dir}"
-        else
-            die "failed to download ${tarball_url} (if the repo is private, export GITHUB_TOKEN/GH_TOKEN or install gh/git)"
-        fi
+        curl_https "${tarball_url}" -o "${src_tar}" || die "failed to download ${tarball_url}"
+        tar -xzf "${src_tar}" -C "${src_extract}"
+        src_root="$(find "${src_extract}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
         [ -n "${src_root}" ] && [ -f "${src_root}/Cargo.toml" ] || die "source checkout did not contain Cargo.toml"
         log "building crustcomp (release)..."
     fi
@@ -470,9 +474,9 @@ install_system() {
     run_as="sudo -u ${SERVICE_USER} ${cmd_bin} --root ${SYSTEM_ROOT}"
     log "CrustComP system installation complete. Nothing was enabled or started."
     log "crustcompd does not start without an enabled Plugin. Install and enable one:"
-    log "  ${run_as} marketplace add <name> <dir-or-url>"
-    log "  ${run_as} plugin install <plugin>@<name>"
-    log "  ${run_as} enable <plugin>"
+    log "  ${run_as} plugin search"
+    log "  ${run_as} plugin install <plugin>    (or: plugin install --bundle <bundle>)"
+    log "  ${run_as} enable <plugin>..."
     log "Then start the service:"
     log "  sudo systemctl enable --now crustcompd"
     log "After an upgrade, restart it instead:"
@@ -480,6 +484,7 @@ install_system() {
 }
 
 STAGED_BIN=""
+STAGED_NOTICES=""
 if should_try_release && try_install_release; then
     :
 else

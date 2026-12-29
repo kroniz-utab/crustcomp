@@ -2,9 +2,9 @@
 
 ## 1. Vision & Scope of This Repository
 
-**CrustComP** is a clean-room, Apache-2.0, ultra-lightweight modular seismological platform written in Rust for Linux `x86_64` (see [ADR-0001](file:///home/utabdev/seis-project/crustcomp/docs/adr/0001-out-of-process-static-plugins.md) through [ADR-0011](file:///home/utabdev/seis-project/crustcomp/docs/adr/0011-canonical-event-store-ipc-contract.md)).
+**CrustComP** is an Apache-2.0 licensed, ultra-lightweight modular seismological platform written in Rust for Linux `x86_64` (see [ADR-0001](adr/0001-out-of-process-static-plugins.md) through [ADR-0011](adr/0011-canonical-event-store-ipc-contract.md)). It was not developed clean-room; see [ADR-0005](adr/0005-apache2-clean-room-linux-x86_64.md) for source inspection and provenance.
 
-Per **ADR-0009**, **this repository (`kroniz-utab/crustcomp`) contains strictly the agnostic CrustComP core platform and Plugin SDK**. Functional Plugins (`seedcrust`, `crustarc`, `crust-watcher`, `crust-bus`, `crust-coord`, `crust-scope`, processing Plugins) are published through **Marketplaces** (single-plugin or multi-plugin repositories with `marketplace.toml`) and selectively installed into `$CRUSTCOMP_ROOT/plugins/<name>/` via `crustcomp marketplace add` and `crustcomp plugin install <plugin>@<marketplace>`.
+Per **ADR-0009**, **this repository (`kroniz-utab/crustcomp`) contains strictly the agnostic CrustComP core platform** (the Plugin SDK crates are in [`kroniz-utab/crustcomp-sdk`](https://github.com/kroniz-utab/crustcomp-sdk)). Functional Plugins (`seedcrust`, `crustarc`, `crust-watcher`, `crust-bus`, `crust-coord`, `crust-scope`, processing Plugins) are published through **Marketplaces** (single-plugin or multi-plugin repositories with `marketplace.toml`) and selectively installed into `$CRUSTCOMP_ROOT/plugins/<name>/` via `crustcomp marketplace add` and `crustcomp plugin install <plugin>@<marketplace>`.
 
 ---
 
@@ -21,11 +21,6 @@ crustcomp/
 │   ├── agents/                      # Issue tracker, triage labels, domain doc rules
 │   └── research/                    # Primary-source SeisComP, SeedLink, & IPC notes
 ├── rust/                            # rust-anything tracking artifacts (MAP.md, DECISIONS.md)
-├── crates/
-│   ├── crust-config/                # Layered TOML config, Station Bindings, Binding Profiles, SeisComP importer
-│   ├── crust-inventory/             # Native StationXML / SC3ML / Dataless SEED reader + pluggable source + `inventory.rkyv` & opt-in `inventory-responses.rkyv` caches
-│   ├── crust-ipc/                   # Dual-plane IPC (UDS, mmap shm:// ring contract, TLS framing, versioned handshake)
-│   └── crust-plugin-sdk/            # plugin.toml schema, live reload/assign-stations RPC, Scope hook, `open_response_inventory()`, `"event-store"` IPC (`TOPIC_EVENT`)
 └── bins/
     └── crustcomp/                   # Core CLI, plugin installer/compat gate, template scaffolder, & crustcompd Supervisor
 ```
@@ -56,6 +51,8 @@ crustcomp/
 
 ## 4. Phased Implementation Roadmap (CrustComP Core)
 
+The waves below are the original plan; C1 to C4 shipped in 0.1.0. The `crates/` they name now live in `crustcomp-sdk`.
+
 All development happens on the `development` branch, promoting to `nightly` (beta) and `stable` (release).
 
 ### Wave C1 — Workspace & `crates/crust-config`
@@ -79,7 +76,7 @@ All development happens on the `development` branch, promoting to `nightly` (bet
 - `crustcomp marketplace add | list | update | remove` — registers and syncs Marketplace catalogs (`marketplace.toml` from Git repos, HTTP indexes, or local directories; each Marketplace can publish one or many Plugins and Bundles).
 - `crustcomp plugin search | install | list | upgrade | remove` — selectively installs individual Plugins (`seedcrust@official`) or Bundles (`--bundle acquisition@official`) as `.tar.zst` archives with SHA-256/Ed25519 verification, local offline tarball support, and strict pre-install compatibility gating (`--force` for dev only).
 - `crustcomp plugin new <name>` — scaffolds a ready-to-build standalone Plugin or multi-plugin Marketplace repository (`marketplace.toml`, `Cargo.toml`, `plugin.toml`, `defaults.toml`, `crust-plugin-sdk` entrypoint, healthcheck, test harness).
-- `crustcompd` Supervisor — dependency-ordered startup, crash restart with exponential backoff, `start / stop / restart / reload / status / logs`, and `crustcomp systemd generate`.
+- `crustcompd` Supervisor — dependency-ordered startup, crash restart with exponential backoff, `start / stop / reload / status / logs`, and `crustcomp systemd generate`.
 - `crustcomp inventory sync [--with-responses]` & `list [--with-responses]` — validates `etc/inventory/` and atomically rebuilds `var/cache/inventory.rkyv` (plus opt-in `var/cache/inventory-responses.rkyv` when `--with-responses` or `[inventory].sync_responses = true`), notifying running Plugins to remap.
 
 ### Wave C5 — Verification, Benchmark & AI Agent Plugin Pack
@@ -91,7 +88,7 @@ All development happens on the `development` branch, promoting to `nightly` (bet
 
 ## 5. Subsequent Separate Plugin Repositories (After Core Complete)
 
-1. **`seedcrust`** — SeedLink v3.1 & v4.0 acquisition server (moved to [seedcrust/HANDOFF.md](file:///home/utabdev/seis-project/seedcrust/HANDOFF.md)).
+1. **`seedcrust`** — SeedLink v3.1 & v4.0 acquisition server (moved to [seedcrust/HANDOFF.md](https://github.com/kroniz-utab/seedcrust/blob/HEAD/HANDOFF.md)).
 2. **`crustarc`** — SDS/BUD waveform archiver (replaces `slarchive`).
 3. **`crust-watcher`** — Real-time latency & QC monitor (replaces `slmon`).
 4. **`crust-bus`** — Optional pub-sub messaging broker & SQLite/Postgres event store (replaces `scmaster`).

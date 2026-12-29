@@ -102,11 +102,11 @@ fn sc3ml_fixture() -> &'static str {
         <description>Apiranthos, Naxos, Greece</description>
         <latitude>37.0727</latitude>
         <longitude>25.523</longitude>
-        <elevation>620.0</elevation>
+        <elevation>615.0</elevation>
         <sensorLocation publicID="SensorLocation/GE/APE/00" code="00">
           <latitude>37.0727</latitude>
           <longitude>25.523</longitude>
-          <elevation>620.0</elevation>
+          <elevation>615.0</elevation>
           <stream code="HHZ" datalogger="Datalogger/Q330" sensor="Sensor/STS-2">
             <start>2001-01-01T00:00:00Z</start>
             <depth>0.0</depth>

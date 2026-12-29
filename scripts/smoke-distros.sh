@@ -21,6 +21,7 @@ arch = "x86_64"
 EOF
         printf "#!/bin/sh\nexec sleep 600\n" > /tmp/smoke/smoke
         chmod +x /tmp/smoke/smoke
+        echo "smoke test, not distributed" > /tmp/smoke/LICENSE
         crustcomp version
         crustcomp init >/dev/null
         crustcomp plugin pack /tmp/smoke --bin /tmp/smoke/smoke --out /tmp/smoke.tar.zst >/dev/null

@@ -28,7 +28,7 @@ struct InstallHarness {
     stub_bin_dir: PathBuf,
     curl_log: PathBuf,
     cargo_log: PathBuf,
-    latest_json: PathBuf,
+    latest_tag: PathBuf,
     releases_dir: PathBuf,
     archives_dir: PathBuf,
 }
@@ -41,7 +41,7 @@ impl InstallHarness {
         let stub_bin_dir = root.join("stub-bin");
         let curl_log = root.join("curl.log");
         let cargo_log = root.join("cargo.log");
-        let latest_json = root.join("latest.json");
+        let latest_tag = root.join("latest-tag");
         let releases_dir = root.join("releases");
         let archives_dir = root.join("archives");
 
@@ -65,7 +65,7 @@ while [ "$#" -gt 0 ]; do
       out_path="$2"
       shift 2
       ;;
-    -H|--proto|--proto-redir|--connect-timeout)
+    -H|-w|--proto|--proto-redir|--connect-timeout)
       shift 2
       ;;
     -*)
@@ -82,15 +82,17 @@ printf '%s\n' "$url" >> "{curl_log}"
 
 case "$url" in
   */releases/latest)
-    if [ -f "{latest_json}" ]; then
-      if [ -n "$out_path" ]; then
-        cp "{latest_json}" "$out_path"
-      else
-        cat "{latest_json}"
-      fi
-      exit 0
-    fi
-    exit 22
+    # The test file holds the newest tag; "offline" and "404" stand for a failed lookup.
+    base="${{url%/latest}}"
+    tag=""
+    if [ -f "{latest_tag}" ]; then tag="$(cat "{latest_tag}")"; fi
+    case "$tag" in
+      offline) exit 6 ;;
+      404) printf '404 ' ;;
+      trailing-slash) printf '302 %s/tag/' "$base" ;;
+      "") printf '302 %s' "$base" ;;
+      *) printf '302 %s/tag/%s' "$base" "$tag" ;;
+    esac
     ;;
   */releases/download/*)
     fname="${{url##*/}}"
@@ -124,7 +126,7 @@ case "$url" in
 esac
 "#,
             curl_log = curl_log.display(),
-            latest_json = latest_json.display(),
+            latest_tag = latest_tag.display(),
             releases_dir = releases_dir.display(),
             archives_dir = archives_dir.display(),
         );
@@ -206,7 +208,7 @@ chmod 0755 "${{out_dir}}/crustcomp"
             stub_bin_dir,
             curl_log,
             cargo_log,
-            latest_json,
+            latest_tag,
             releases_dir,
             archives_dir,
         }
@@ -218,8 +220,7 @@ chmod 0755 "${{out_dir}}/crustcomp"
     }
 
     fn write_latest_tag(&self, tag: &str) {
-        fs::write(&self.latest_json, format!(r#"{{"tag_name": "{tag}"}}"#))
-            .expect("write latest.json");
+        fs::write(&self.latest_tag, tag).expect("write latest tag");
     }
 
     fn create_release_musl_tarball(&self, tag: &str, version_output: &str) {
@@ -982,25 +983,19 @@ fn path_without_sha256sum(h: &InstallHarness) -> String {
 
 fn assert_release_refused_without_installing(
     h: &InstallHarness,
+    release_args: &[&str],
     extra_envs: &[(&str, Option<&str>)],
 ) {
     let run_dir = TempDir::new().expect("run dir");
     let root_dir = run_dir.path().join("root");
     let bin_dir = run_dir.path().join("bin");
 
-    let out = h.run_install(
-        &[
-            "--version",
-            "0.1.0",
-            "--root",
-            root_dir.to_str().expect("root utf8"),
-            "--bin-dir",
-            bin_dir.to_str().expect("bin utf8"),
-            "--no-modify-path",
-            "--no-rustup",
-        ],
-        extra_envs,
-    );
+    let root_arg = root_dir.to_str().expect("root utf8");
+    let bin_arg = bin_dir.to_str().expect("bin utf8");
+    let mut args = release_args.to_vec();
+    args.extend(["--root", root_arg, "--bin-dir", bin_arg]);
+    args.extend(["--no-modify-path", "--no-rustup"]);
+    let out = h.run_install(&args, extra_envs);
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1008,8 +1003,9 @@ fn assert_release_refused_without_installing(
         "install.sh must abort:\n{}\n{stderr}",
         String::from_utf8_lossy(&out.stdout)
     );
+    let bad_argument = stderr.contains("release tag") || stderr.contains("requires an argument");
     assert!(
-        stderr.contains("--from-source"),
+        bad_argument || stderr.contains("--from-source"),
         "message must name --from-source, got:\n{stderr}"
     );
     assert!(!root_dir.exists(), "nothing may be written to --root");
@@ -1031,7 +1027,7 @@ fn install_script_refuses_a_release_without_its_sha256_file() {
     )
     .expect("remove sha256");
 
-    assert_release_refused_without_installing(&h, &[]);
+    assert_release_refused_without_installing(&h, &["--version", "0.1.0"], &[]);
 }
 
 #[test]
@@ -1040,7 +1036,11 @@ fn install_script_needs_sha256sum_for_a_release_but_not_for_a_source_build() {
     h.create_release_musl_tarball("0.1.0", "0.1.0");
     let path = path_without_sha256sum(&h);
 
-    assert_release_refused_without_installing(&h, &[("PATH", Some(&path))]);
+    assert_release_refused_without_installing(
+        &h,
+        &["--version", "0.1.0"],
+        &[("PATH", Some(&path))],
+    );
 
     let src_dir = h.create_source_dir("src-no-sha256sum", "0.1.0");
     let run_dir = TempDir::new().expect("run dir");
@@ -1064,6 +1064,30 @@ fn install_script_needs_sha256sum_for_a_release_but_not_for_a_source_build() {
         "--from-source must not need sha256sum:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn install_script_stops_when_a_release_cannot_be_downloaded() {
+    let h = InstallHarness::new();
+    h.create_branch_archive("stable", "0.1.0");
+
+    // No answer, or an unexpected one, to "which is the newest release".
+    for latest in ["offline", "404"] {
+        h.write_latest_tag(latest);
+        assert_release_refused_without_installing(&h, &[], &[]);
+    }
+    // A redirect or an argument that does not name a version is no release tag.
+    for tag in ["", "v1.0", "v1.0.0/x", "v1.0.0;x"] {
+        assert_release_refused_without_installing(&h, &["--version", tag], &[]);
+    }
+    for latest in ["v1.0.0/../x", "nightly", "trailing-slash"] {
+        h.write_latest_tag(latest);
+        assert_release_refused_without_installing(&h, &[], &[]);
+    }
+    // The newest release, or the one asked for, has no archive to download.
+    h.write_latest_tag("v0.1.0");
+    assert_release_refused_without_installing(&h, &[], &[]);
+    assert_release_refused_without_installing(&h, &["--version", "v0.1.0"], &[]);
 }
 
 #[test]
@@ -1097,6 +1121,12 @@ fn install_script_defaults_to_the_stable_channel() {
             out.status.success(),
             "install.sh failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.contains("there is no release yet; building from source"),
+            !release,
+            "got:\n{stdout}"
         );
         let curl_log = h.read_curl_log();
         assert!(curl_log.contains("/releases/latest"), "got:\n{curl_log}");

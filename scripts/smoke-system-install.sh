@@ -16,7 +16,8 @@ check='
     printf "#!/bin/sh\necho \"\$@\" >> /tmp/systemctl.log\n" > /tmp/stubs/systemctl
     chmod 0755 /tmp/stubs/*
     export PATH="/tmp/stubs:$PATH"
-    install_system() { bash /mnt/install.sh --system --source-dir /tmp/src --no-rustup > /tmp/install.log 2>&1; }
+    # Without HOME, as cloud-init runs it.
+    install_system() { env -u HOME bash /mnt/install.sh --system --source-dir /tmp/src --no-rustup > /tmp/install.log 2>&1; }
     untouched() {
         ! id crustcomp >/dev/null 2>&1 || fail "$1: user was created"
         for path in /var/lib/crustcomp /usr/local/bin/crustcomp /etc/systemd/system/crustcompd.service; do

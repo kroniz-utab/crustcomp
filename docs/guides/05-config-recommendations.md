@@ -8,7 +8,7 @@ This guide outlines naming conventions, directory layouts, TOML hygiene, and cha
 
 - `crustcomp inventory sync` traverses `etc/inventory/` recursively.
 - Entries starting with `.` (dot-files and dot-directories such as `.git`, `.DS_Store`, or `.tmp`) are ignored.
-- **Every non-dot regular file inside `etc/inventory/` is parsed.** Leaving `README.md`, `.txt`, `.bak`, `.old`, or archive files in `etc/inventory/` causes `crustcomp inventory sync` to fail with `UnknownFormat`.
+- **Every non-dot regular file inside `etc/inventory/` is parsed.** Leaving `README.md`, `.txt`, `.bak`, `.old`, or archive files in `etc/inventory/` causes `crustcomp inventory sync` to fail with `unrecognized inventory format`.
 - Format detection checks XML root tags (`<FDSNStationXML>`, `<seiscomp>`, `<Inventory>`) and SEED volume headers first, then falls back to filename suffixes (`.sc3ml`, `.dataless`, `.seed`, `.dlsv`).
 - Duplicate `(network, station, start)` entries across files are merged; when looking up a single station, `find_station` prefers open-ended epochs (`end = None`), then the latest `start` and `end`.
 

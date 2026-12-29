@@ -2,7 +2,7 @@
 
 This research note grounds the design for CrustComP Issues [#37](https://github.com/kroniz-utab/crustcomp/issues/37), [#38](https://github.com/kroniz-utab/crustcomp/issues/38), [#39](https://github.com/kroniz-utab/crustcomp/issues/39), and [#50](https://github.com/kroniz-utab/crustcomp/issues/50) (arising from the `bcc4141` audit [#35](https://github.com/kroniz-utab/crustcomp/issues/35)) in:
 1. Exact verified behavior in this repository (`bins/crustcomp/src/cmd_supervisor.rs`, `crates/crust-marketplace/src/store.rs`, `crates/crust-marketplace/src/manifest.rs`, `crates/crust-ipc/src/transport.rs`).
-2. Behavioral comparison against SeisComP (`/home/utabdev/seis-project/seiscomp` and `/home/utabdev/seiscomp_work/seiscomp-6.9.2` used strictly as a black-box behavioral oracle per ADR [0005](../adr/0005-apache2-clean-room-linux-x86_64.md); no AGPL code is reproduced).
+2. Behavioral comparison against SeisComP (`seiscomp` and `seiscomp-6.9.2`). SeisComP (AGPL-3.0) source was read directly; this was not a clean-room or black-box process (see [ADR-0005](../adr/0005-apache2-clean-room-linux-x86_64.md)).
 3. Primary Linux kernel/man-page semantics (`prctl(2)`, `PR_SET_PDEATHSIG(2const)`, `signal-safety(7)`), Rust `std::os::unix::process::CommandExt::pre_exec` safety contracts (`rustc 1.100.0`), and non-blocking stop state machines in `systemd`, `s6`, and `runit`.
 
 ---
@@ -16,7 +16,7 @@ This research note grounds the design for CrustComP Issues [#37](https://github.
 - **Global startup failure on missing enabled or depended-on plugins:** `run_start` (`bins/crustcomp/src/cmd_supervisor.rs:261-303`) and `run_daemon` (`cmd_supervisor.rs:994-996`) resolve target plugins via `resolve_target_plugins` (`cmd_supervisor.rs:1002-1010`), which loads `etc/enabled.toml` when no explicit names are passed, and pass them to `topo_sort_plugins` -> `topo_sort_plugins_with_running` (`cmd_supervisor.rs:1012-1054`). Because `topo_sort_plugins_with_running` fails with `"plugin '{name}' is not installed"` (`cmd_supervisor.rs:1035-1037`) or `"cannot start '{name}': required dependency '{dep}' is not installed"` (`cmd_supervisor.rs:1040-1044`) before launching *any* plugin, a single stale entry in `enabled.toml` or a removed dependency prevents `crustcomp start` from starting anything.
 - **Note on `run_disable` contrast:** `run_disable` (`cmd_supervisor.rs:247-258`) removes names from `etc/enabled.toml` without checking whether other *enabled* plugins depend on them (which causes `topo_sort_plugins_with_running` to fail later at line `1049-1051` with `"required dependency '{dep}' is not enabled"`). That is separate from #37's scope, which targets `plugin remove`.
 
-### 1.2 SeisComP Behavioral Oracle
+### 1.2 SeisComP Reference
 
 SeisComP (`src/system/apps/seiscomp/seiscomp-control.py`, `src/system/libs/python/seiscomp/kernel.py`) handles enablement and module sets differently:
 - **Marker files instead of a central manifest:** `Environment.enableModule`, `disableModule`, and `isModuleEnabled` (`kernel.py:132-162`) manage per-module zero-byte marker files at `$SEISCOMP_ROOT/etc/init/<name>.auto`.
@@ -65,7 +65,7 @@ SeisComP (`src/system/apps/seiscomp/seiscomp-control.py`, `src/system/libs/pytho
   - Supervisor-owned files under `var/run/` and `var/log/` (`cmd_supervisor.rs:188-206`) are `var/run/crustcompd.pid`, `var/run/crustcompd.lock`, `var/run/crustcompd.sock`, and `var/log/crustcompd.log`.
   - `validate_identifier` (`crates/crust-marketplace/src/manifest.rs:9-25`) only checks empty, `.`, `..`, `/`, `\`, `\0`, `@`, and whitespace. A plugin named `crustcompd` passes install, `enable`, `start`, and reaches `spawn_plugin` (`cmd_supervisor.rs:1441`), where `fs::remove_file(&sock)` deletes `var/run/crustcompd.sock`—the supervisor's own listening control socket—and appends plugin stdout/stderr to `var/log/crustcompd.log`.
 
-### 2.2 SeisComP Behavioral Oracle
+### 2.2 SeisComP Reference
 
 - **Intentional detachment, not parent-death:** SeisComP has no persistent supervisor daemon. `Environment.start` (`kernel.py:184-188, 311-323`) launches modules via `os.system("nohup <binary> -D -l var/run/<mod>.pid > var/log/<mod>.log 2>&1 &")`, intentionally detaching them from the short-lived `seiscomp` CLI process.
 - **Liveness and duplicate prevention via `fcntl` advisory locks:** Before starting a module, `Module.start` (`kernel.py:328-334`) calls `self.isRunning()`, which invokes `trylock var/run/<mod>.pid` (`kernel.py:193-195, 325-326`). `trylock.c:29-55` opens the `.pid` file `O_WRONLY` (treating `ENOENT` as unlocked / not running) and attempts a non-blocking `fcntl(fd, F_SETLK, &lock)` with `F_WRLCK`. The launched daemon itself acquires the same `F_WRLCK` via `acquire_lock` (`lockutil.c:16-61`). Because the kernel releases `fcntl` locks when all file descriptors referring to the inode close on process death (including `SIGKILL`), stale `.pid` files do not cause false positives, and live orphans block duplicate launches even if a previous CLI invocation crashed.
@@ -127,7 +127,7 @@ SeisComP (`src/system/apps/seiscomp/seiscomp-control.py`, `src/system/libs/pytho
   - The `?` operator aborts `run_reload` on the first failing plugin, leaving all remaining targets un-reloaded.
   - By contrast, `notify_live_plugins_reload` (`cmd_supervisor.rs:591-611`) and `update_marketplaces` (`crates/crust-marketplace/src/store.rs:145-166`) iterate every target and accumulate failures/warnings instead of aborting.
 
-### 3.2 SeisComP Behavioral Oracle
+### 3.2 SeisComP Reference
 
 - **`seiscomp stop` (`seiscomp-control.py:250-285, 498-520`, `kernel.py:190-229`, `waitlock.c:18-77`):**
   - Because SeisComP has no persistent daemon, `seiscomp stop` stops modules sequentially in reverse `mods` order (`seiscomp-control.py:501-515`), then `CoreModule`s last.
@@ -207,7 +207,7 @@ Inspecting `bins/crustcomp/src/cmd_supervisor.rs` shows **three places where set
   - `run_stop` calls `send_daemon_request_with_timeout` (`497`), which maps `DaemonRpcError::Unreachable` identically to `DaemonRpcError::Other` (`1138-1145`), returning `"failed to connect to crustcompd at .../crustcompd.sock: Connection refused"`.
 - By contrast, `run_start` (`272-296`) already calls `try_send_daemon_request_with_timeout` (`1147-1180`), which maps `ErrorKind::NotFound | ErrorKind::ConnectionRefused` on `connect_uds` (`1154-1164`) to `DaemonRpcError::Unreachable`, while timeouts, resets after connect, and protocol errors map to `DaemonRpcError::Other`.
 
-### 4.2 SeisComP Behavioral Oracle
+### 4.2 SeisComP Reference
 
 - In SeisComP, liveness never trusts the mere existence of a `.pid` or `.run` file. `Module.isRunning` (`kernel.py:325-326`) runs `trylock var/run/<mod>.pid` (`trylock.c:29-55`): if the lock file is missing (`ENOENT`) OR exists but no live process holds `F_WRLCK`, `trylock` returns `0` (`isRunning() == False`), and `Module.stop` (`kernel.py:337-339`) reports `"<name> is not running"` rather than failing on the stale file.
 
@@ -253,23 +253,23 @@ Inspecting `bins/crustcomp/src/cmd_supervisor.rs` shows **three places where set
   - `prctl(2)` / `PR_SET_PDEATHSIG(2const)` (`PR_SET_PDEATHSIG` semantics, parent-thread-exit caveat, `fork` + setuid/setgid/capabilities reset, already-dead-parent race)
   - `signal-safety(7)` (async-signal-safe functions permitted between `fork()` and `execve()`, including `getppid(2)` and `_exit(2)`)
 - **Rust standard library (`rustc 1.100.0`):**
-  - `/home/utabdev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/share/doc/rust/html/src/std/os/unix/process.rs.html:36-130` (`std::os::unix::process::CommandExt::pre_exec` async-signal-safety, allocator/mutex restrictions, `Error::new` vs `last_os_error`, panic abort caveat)
+  - `~/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/share/doc/rust/html/src/std/os/unix/process.rs.html:36-130` (`std::os::unix::process::CommandExt::pre_exec` async-signal-safety, allocator/mutex restrictions, `Error::new` vs `last_os_error`, panic abort caveat)
 - **External supervisor references:**
   - `systemd.kill(5)` & `systemd.service(5)` (systemd `259.5` local man pages: `KillSignal=`, `TimeoutStopSec=`, `SendSIGKILL=`, `FinalKillSignal=`)
   - skarnet `s6`: <https://skarnet.org/software/s6/s6-supervise.html>, <https://skarnet.org/software/s6/s6-svc.html>
   - `runit`: <https://smarden.org/runit/runsv.8.html>, <https://smarden.org/runit/sv.8.html>
-- **SeisComP behavioral oracle (AGPL-3.0, cited by path:line only):**
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/seiscomp/seiscomp-control.py:166-167, 236-300, 411-587, 784-788, 1147-1299, 1601-1623`
-  - `/home/utabdev/seis-project/seiscomp/src/system/libs/python/seiscomp/kernel.py:132-229, 295-387`
-  - `/home/utabdev/seis-project/seiscomp/src/system/apps/utils/trylock.c:17-56`, `waitlock.c:18-77`, `run_with_lock.c:38-118`, `lockutil.c:16-67`
+- **SeisComP source files consulted (AGPL-3.0, cited by path:line):**
+  - `seiscomp/src/system/apps/seiscomp/seiscomp-control.py:166-167, 236-300, 411-587, 784-788, 1147-1299, 1601-1623`
+  - `seiscomp/src/system/libs/python/seiscomp/kernel.py:132-229, 295-387`
+  - `seiscomp/src/system/apps/utils/trylock.c:17-56`, `waitlock.c:18-77`, `run_with_lock.c:38-118`, `lockutil.c:16-67`
 - **CrustComP repository files:**
-  - `/home/utabdev/seis-project/crustcomp/bins/crustcomp/src/cmd_supervisor.rs:118-258, 261-329, 421-611, 714-800, 987-1180, 1182-1922, 2687-2729, 2822-2928, 3063-3098`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-marketplace/src/store.rs:75-95, 145-166, 317-362, 383-440, 719-812`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-marketplace/src/manifest.rs:9-25, 267-306`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-marketplace/src/archive.rs:98, 368`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-marketplace/src/error.rs:7-248`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-ipc/src/transport.rs:335-463`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-plugin-sdk/src/lib.rs:657-730`
-  - `/home/utabdev/seis-project/crustcomp/crates/crust-plugin-sdk/src/event.rs:650, 774-785`
-  - `/home/utabdev/seis-project/crustcomp/bins/crustcomp/src/cmd_scaffold.rs:51-52, 107-108`
-  - `/home/utabdev/seis-project/crustcomp/bins/crustcomp/tests/cli_supervisor_ipc.rs:106-143, 289-348`
+  - `bins/crustcomp/src/cmd_supervisor.rs:118-258, 261-329, 421-611, 714-800, 987-1180, 1182-1922, 2687-2729, 2822-2928, 3063-3098`
+  - `crates/crust-marketplace/src/store.rs:75-95, 145-166, 317-362, 383-440, 719-812`
+  - `crates/crust-marketplace/src/manifest.rs:9-25, 267-306`
+  - `crates/crust-marketplace/src/archive.rs:98, 368`
+  - `crates/crust-marketplace/src/error.rs:7-248`
+  - `crates/crust-ipc/src/transport.rs:335-463`
+  - `crates/crust-plugin-sdk/src/lib.rs:657-730`
+  - `crates/crust-plugin-sdk/src/event.rs:650, 774-785`
+  - `bins/crustcomp/src/cmd_scaffold.rs:51-52, 107-108`
+  - `bins/crustcomp/tests/cli_supervisor_ipc.rs:106-143, 289-348`
