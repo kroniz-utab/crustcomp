@@ -11,6 +11,9 @@ REPO="kroniz-utab/crustcomp"
 GITHUB_URL="https://github.com/${REPO}"
 GITHUB_API_URL="https://api.github.com/repos/${REPO}"
 
+# cloud-init and similar tools run scripts without HOME; bash then finds ~ in the account database.
+[ -n "${HOME:-}" ] || export HOME="$(unset HOME; echo ~)"
+
 BRANCH="${CRUSTCOMP_BRANCH:-stable}"
 VERSION="${CRUSTCOMP_VERSION:-}"
 CRUSTCOMP_ROOT_DIR="${CRUSTCOMP_ROOT:-${HOME}/.crustcomp}"
