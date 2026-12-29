@@ -28,6 +28,8 @@ jobs:
           persist-credentials: false
       - name: License gate and installer notices
         run: python3 -I scripts/test_third_party_licenses.py
+      - name: Release scripts against stubs
+        run: python3 -I scripts/test_release.py
       - name: Changelog has an entry for this version
         run: scripts/release-notes.sh
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

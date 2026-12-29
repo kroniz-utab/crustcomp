@@ -38,37 +38,29 @@ A maintainer does these steps. `vx.y.z` is the version in `Cargo.toml`.
 2. Check that the tag is free: `git ls-remote origin refs/tags/vx.y.z` prints nothing.
 3. Open a PR from `development` to `nightly` and merge it with a **merge commit** (not squash or rebase, so the branches keep a shared history).
 4. Open a PR from `nightly` to `stable` and wait for its CI to pass. Do not merge it by hand.
-5. Run the block below as one script (`bash release.sh <number of that PR>`). It **disables the rulesets `phase0-freeze-stable` and `phase0-freeze-release-tags`**, which otherwise refuse the merge and the new tag, merges, waits for the release and **restores both, also when something fails**. It needs `gh` with admin rights on the repository.
+5. In a clean checkout whose `origin` is `kroniz-utab/crustcomp`, with `gh` signed in with admin rights:
 
    ```bash
-   set -euo pipefail
-   repo=kroniz-utab/crustcomp
-   pr="$1"
-   rulesets() { # active | disabled
-       local name id
-       for name in phase0-freeze-stable phase0-freeze-release-tags; do
-           id="$(gh api "repos/$repo/rulesets" --jq ".[] | select(.name == \"$name\") | .id")"
-           gh api -X PUT "repos/$repo/rulesets/$id" -f enforcement="$1" --jq '.name + " " + .enforcement'
-       done
-   }
-   trap 'rulesets active' EXIT
-   rulesets disabled
-   gh pr merge "$pr" -R "$repo" --merge
-   sha="$(gh pr view "$pr" -R "$repo" --json mergeCommit --jq .mergeCommit.oid)"
-   run=""
-   until [ -n "$run" ]; do
-       sleep 5
-       run="$(gh run list -R "$repo" --workflow ci --branch stable --commit "$sha" --json databaseId --jq '.[0].databaseId // ""')"
-   done
-   gh run watch "$run" -R "$repo" --exit-status
-   gh release view "vx.y.z" -R "$repo" --json isDraft,assets --jq '.isDraft, .assets[].name'   # false and both files
+   scripts/release.sh <number of that PR> x.y.z
    ```
 
-   Replace `vx.y.z` with the new tag. If the script was killed before it could restore them, run the `rulesets` function with `active` by hand. Check with `gh api repos/kroniz-utab/crustcomp/rulesets --jq '.[] | .name + " " + .enforcement'`.
+   The script:
 
-The push to `stable` runs the `ci` workflow: it tests, builds the static binary and runs `scripts/publish-release.sh`. That creates the release as a **draft**, downloads its assets back, checks the checksum, the licence files and the version of the binary, and only then publishes it, which creates the tag `vx.y.z`. It then installs the published release with `install.sh`.
+   - changes nothing until `origin` is right, the rulesets `phase0-freeze-stable` and `phase0-freeze-release-tags` are both `active`, no release or draft exists for the tag and the checks of the PR are green;
+   - disables both (the stable one only for the merge), merges, and waits for the CI run of the merge commit;
+   - requires the tag on that commit, `isDraft=false` and exactly the archive and its `.sha256`;
+   - **restores both rulesets when it ends, also after a failure**. If it prints `NOT RESTORED`, run the command it shows. If it got no chance to run (power loss, `kill -9`), check with `gh api repos/kroniz-utab/crustcomp/rulesets --jq '.[] | .name + " " + .enforcement'`.
 
-**After a failure** the job is red and, when a check failed, a draft is left, which nobody else sees. Fix the cause. For a passing fault, lift the rulesets again as above and `gh run rerun <run> --failed`: the draft is replaced. A fix in the code needs a new PR to `development` and the same promotion.
+The push to `stable` runs the `ci` workflow: it tests, builds the static binary and runs `scripts/publish-release.sh`. That creates the tag `vx.y.z`, reads it back, creates the release as a **draft**, downloads its assets, checks the checksum, the licence files and the version of the binary, and only then publishes it. It then installs the published release with `install.sh`.
+
+**After a failure** the job is red. A draft may be left: it is not public, but everyone with write access sees it. Nothing is deleted automatically. Look at it, then delete it by hand:
+
+```bash
+gh api repos/kroniz-utab/crustcomp/releases --jq '.[] | select(.draft)'
+gh api -X DELETE repos/kroniz-utab/crustcomp/releases/<id>
+```
+
+Fix the cause. For a passing fault, run `scripts/release.sh` again with the same arguments: it re-runs the failed jobs, provided the `test` and `package` jobs were green. A fix in the code needs a new PR to `development` and the same promotion; if the tag was already created, a maintainer has to decide about it first.
 
 If the tag already exists on another commit, the workflow publishes nothing and leaves a warning. A re-run for the same commit publishes nothing either, but checks the installation again. Nothing is published from `development` or `nightly`.
 

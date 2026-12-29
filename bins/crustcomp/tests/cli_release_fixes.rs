@@ -136,6 +136,25 @@ fn upgrade_of_a_hand_started_plugin_says_to_restart_it_by_hand() {
     fake.join().expect("fake plugin");
     assert!(running.contains("Restart it by hand"), "{running}");
     assert!(!running.contains("still running"), "{running}");
+
+    // A daemon socket that does not answer: whether crustcompd runs the Plugin is unknown.
+    fs::write(root.join("var/run/crustcompd.sock"), "").expect("dead daemon socket");
+    let stop = Arc::new(AtomicBool::new(false));
+    let fake = fake_running_plugin(&root.join("var/run/demo2.sock"), Arc::clone(&stop));
+    fs::rename(
+        root.join("var/run/demo2.sock"),
+        root.join("var/run/demo.sock"),
+    )
+    .expect("rename");
+    let v4 = pack(temp.path(), "0.4.0");
+    let unknown = ok(run_cli(&root, &["plugin", "upgrade", utf8(&v4)]));
+    stop.store(true, Ordering::Relaxed);
+    fake.join().expect("fake plugin");
+    assert!(
+        unknown.contains("Restart it so that the new version runs"),
+        "{unknown}"
+    );
+    assert!(!unknown.contains("by hand"), "{unknown}");
 }
 
 /// Stops crustcompd even when an assertion fails.

@@ -277,6 +277,9 @@ fn note_restart(root: &CrustRoot, name: &str) {
         Some(RunningPlugin::Unmanaged) => println!(
             "Plugin '{name}' answers on its control socket, but crustcompd does not run it. Restart it by hand to use the new version."
         ),
+        Some(RunningPlugin::Unknown) => {
+            println!("Plugin '{name}' is running. Restart it so that the new version runs.")
+        }
         None => {}
     }
 }
