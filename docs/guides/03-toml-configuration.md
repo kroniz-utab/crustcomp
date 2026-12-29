@@ -62,7 +62,7 @@ level = "info"
 | Key | Type | Default | Allowed / Description |
 | :--- | :--- | :--- | :--- |
 | `source` | String | `"files"` | Authoritative **Inventory** source: `"files"` (local `etc/inventory/`), `"orchestrator"`, `"sqlite"`, or `"postgres"`. Note: `crustcomp inventory sync` requires `source = "files"`. |
-| `read_mode` | String | `"rkyv"` | Local read path: `"rkyv"` (zero-copy `mmap` cache at `var/cache/inventory.rkyv`) or `"sql"` (direct SQL query path for `sqlite` / `postgres` sources). |
+| `read_mode` | String | `"rkyv"` | Local read path: `"rkyv"` (zero-copy `mmap` cache at `var/cache/inventory.rkyv`) or `"sql"`. `"sql"` is reserved: nothing queries a database yet, and `inventory list` reads the files in `etc/inventory/` directly. |
 | `endpoint` | String | _(none)_ | Optional endpoint URL when `source = "orchestrator"`. |
 | `dsn` | String | _(none)_ | Optional SQLite path or PostgreSQL DSN when `source = "sqlite"` or `"postgres"`. |
 | `sync_responses` | Boolean | `false` | When `true`, `crustcomp inventory sync` also compiles the opt-in Tier 2 response cache at `var/cache/inventory-responses.rkyv` (full response cascades and `restrictedStatus`). Leave `false` for lightweight `inventory.rkyv`-only acquisition nodes, or pass `--with-responses` per run. |

@@ -69,6 +69,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          test "$(target/x86_64-unknown-linux-musl/release/crustcomp version)" = "crustcomp ${VERSION}"
           name="crustcomp-${VERSION}-x86_64-unknown-linux-musl"
           mkdir -p "dist/${name}"
           cp target/x86_64-unknown-linux-musl/release/crustcomp target/THIRD-PARTY-LICENSES.txt \
@@ -89,8 +90,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     env:
-      GH_TOKEN: ${{ github.token }}
       TAG: v${{ needs.package.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -102,9 +104,25 @@ jobs:
           path: dist
       - name: Draft, check and publish, unless this version is already released
         id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/publish-release.sh
+
+  # Installs what users get, with no write access.
+  install:
+    needs: [package, release]
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TAG: v${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install the published release
-        if: steps.publish.outputs.published == 'true'
         # bash with pipefail, so a failed install is not hidden by tee.
         shell: bash
         run: |

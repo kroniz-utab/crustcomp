@@ -11,6 +11,7 @@ By taking part you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Report se
 | The `crustcomp` CLI, the Supervisor, `install.sh`, these guides | this one |
 | Configuration, Inventory, IPC, Marketplace or Plugin SDK crates | [`crustcomp-sdk`](https://github.com/kroniz-utab/crustcomp-sdk) |
 | A Plugin | the repository of that Plugin |
+| Its entry in the official catalog | [`crustcomp-plugins`](https://github.com/kroniz-utab/crustcomp-plugins) |
 
 [docs/dependency-footprint.md](docs/dependency-footprint.md) lists every SDK crate. To write your own Plugin you do not need to change this repository: run `crustcomp plugin new <name>`.
 

@@ -3,7 +3,7 @@
 > **Superseded for ordering by [unified-fix-roadmap.md](unified-fix-roadmap.md)** (2026-12-06), which merges this roadmap with the seedcrust one and resolves their conflicts. Keep this file for the brief corrections and research links.
 
 Last updated 2026-12-06. This roadmap covers two kinds of work:
-- **Soak findings.** These decide whether CrustComP + seedcrust actually beat SeisComP. The analysis is in `crustcomp-bench/docs/research/soak-gap-priorities.md`.
+- **Soak findings.** These decide whether CrustComP + seedcrust actually beat SeisComP.
 - **Audit issues for this repo** (#36–#50). They are about security and correctness, and the research found that none of them changes the soak numbers.
 
 Goal: be better than SeisComP on **every** soak metric. Today CrustComP wins clearly on RAM, CPU, swap, memory leaks and median HELLO latency. It loses badly on **archive completeness**, and it is worse on disk writes and disk wait time. Losing data is the system failing at its job, so completeness comes first, and nothing below may make it worse.
@@ -115,8 +115,6 @@ The seedcrust roadmap is `seedcrust/docs/research/2026-12-06-audit-fix-roadmap.m
 
 | Note | Covers |
 |---|---|
-| `crustcomp-bench/docs/research/soak-gap-priorities.md` | Soak scorecard, root causes, the do and avoid lists |
-| `crustcomp-bench/docs/research/postdeploy-*.md` | The 4 Dec data loss, disk I/O, RAM and CPU, HELLO latency |
 | [marketplace-target-and-output-hardening.md](marketplace-target-and-output-hardening.md) | #36, #41, #49 |
 | [supervisor-lifecycle-hardening.md](supervisor-lifecycle-hardening.md) | #37, #38, #39, #50 |
 | [import-config-and-systemd-hardening.md](import-config-and-systemd-hardening.md) | #42, #43, #48 |

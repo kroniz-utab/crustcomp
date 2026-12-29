@@ -241,6 +241,7 @@ pub fn plugin_contract_json() -> serde_json::Value {
             "cargo clippy --all-targets -- -D warnings",
             "cargo test",
             "crustcomp inventory sync --with-responses",
+            "cargo build --release",
             "crustcomp plugin pack <plugin_dir>",
             "crustcomp plugin install <archive.tar.zst>"
         ]

@@ -48,14 +48,37 @@ if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
     echo "::warning::$tag already exists, nothing published. Raise the version in Cargo.toml to release."
     exit 0
 fi
+# The assets of the release, downloaded back: checksum, licence files and the binary.
+check_assets() {
+    check="$(mktemp -d)"
+    trap 'rm -rf "$check"' EXIT
+    gh release download "$tag" -R "$repo" --dir "$check"
+    (cd "$check" && sha256sum -c "$name.tar.gz.sha256")
+    tar -xzf "$check/$name.tar.gz" -C "$check"
+    for file in LICENSE NOTICE THIRD-PARTY-LICENSES.txt crustcomp; do
+        test -s "$check/$name/$file" || die "$file is missing or empty in the archive"
+    done
+    # The binary is not started here, next to a write token: the package job checks its version.
+}
+
+check_published() { # release id
+    local back
+    back="$(gh api "repos/$repo/releases/$1" --jq '.draft, ([.assets[].name] | sort | .[])')"
+    [ "$back" = $'false\n'"$name.tar.gz"$'\n'"$name.tar.gz.sha256" ] || die "release $1 reads back as: $back"
+    echo "published=true" >>"$GITHUB_OUTPUT"
+}
+
 found="$(releases)"
 case "$found" in
     "") ;;
     *true*) die "a draft for $tag exists; nothing was deleted. Look: gh api repos/$repo/releases --jq '.[] | select(.draft)'. Delete it by hand: gh api -X DELETE repos/$repo/releases/<id>, then re-run this job." ;;
     *)
         [ "$tagged" = "$GITHUB_SHA" ] || die "$tag has a release but no tag"
-        # A re-run of the release: check the install again, or a failed check would turn green.
-        echo "published=true" >>"$GITHUB_OUTPUT"
+        # A re-run of the release: check it all again, or a failed check would turn green.
+        IFS=$'\t' read -r id draft <<<"$found"
+        [[ $id =~ ^[0-9]+$ && $draft = false && $found != *$'\n'* ]] || die "expected one release for $tag"
+        check_assets
+        check_published "$id"
         exit 0
         ;;
 esac
@@ -73,18 +96,6 @@ line="$(releases)"
 IFS=$'\t' read -r id draft <<<"$line"
 [[ $id =~ ^[0-9]+$ && $draft = true && $line != *$'\n'* ]] || die "expected one draft for $tag"
 
-check="$(mktemp -d)"
-trap 'rm -rf "$check"' EXIT
-gh release download "$tag" -R "$repo" --dir "$check"
-(cd "$check" && sha256sum -c "$name.tar.gz.sha256")
-tar -xzf "$check/$name.tar.gz" -C "$check"
-for file in LICENSE NOTICE THIRD-PARTY-LICENSES.txt; do
-    test -s "$check/$name/$file" || die "$file is missing or empty in the archive"
-done
-back="$("$check/$name/crustcomp" version)"
-[ "$back" = "crustcomp $version" ] || die "the binary says '$back', not 'crustcomp $version'"
-
+check_assets
 gh api -X PATCH "repos/$repo/releases/$id" -F draft=false >/dev/null
-back="$(gh api "repos/$repo/releases/$id" --jq '.draft, ([.assets[].name] | sort | .[])')"
-[ "$back" = $'false\n'"$name.tar.gz"$'\n'"$name.tar.gz.sha256" ] || die "release $id reads back as: $back"
-echo "published=true" >>"$GITHUB_OUTPUT"
+check_published "$id"

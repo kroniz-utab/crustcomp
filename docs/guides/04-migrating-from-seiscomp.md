@@ -34,7 +34,7 @@ Before running the importer:
 
 ## 3. Step 1: Initialize Target `$CRUSTCOMP_ROOT` (Optional)
 
-`crustcomp import seiscomp` calls `init_root` automatically if the target directory is uninitialized. If you want to inspect the clean starter layout first:
+`crustcomp import seiscomp` creates the directory layout if the target is uninitialized. Run `crustcomp init` as well: only `init` registers the [official Plugin catalog](01-installation.md#8-installing-plugins).
 
 ```bash
 crustcomp --root /srv/crustcomp init
@@ -42,7 +42,7 @@ crustcomp --root /srv/crustcomp init
 
 Existing keys in `etc/global.toml` are preserved and merged when `import seiscomp` runs.
 
-Re-running `import seiscomp` never overwrites existing plugin overrides, binding profiles or station bindings (each is reported as a warning); pass `--force` to overwrite them.
+Re-running `import seiscomp` never overwrites existing plugin overrides, binding profiles, station bindings or inventory files (each is reported as a warning); pass `--force` to overwrite them.
 
 ---
 

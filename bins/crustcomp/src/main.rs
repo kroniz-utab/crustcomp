@@ -262,6 +262,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Init => {
             let report = init_root(&root).map_err(|e| e.to_string())?;
             cmd_agent_pack::ensure_default_agent_pack(&root)?;
+            cmd_marketplace::register_official(&root)?;
             if report.global_config_created {
                 println!(
                     "Initialized CrustComP root at {} (created etc/global.toml)",

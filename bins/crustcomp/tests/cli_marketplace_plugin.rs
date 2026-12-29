@@ -34,6 +34,9 @@ fn init_root(root: &Path) {
         "crustcomp init failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // The official catalog is on the network; see cli_official_catalog.rs.
+    let out = run_cli(root, &["marketplace", "remove", "official"]);
+    assert!(out.status.success(), "remove official");
 }
 
 struct BuiltArchive {

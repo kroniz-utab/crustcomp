@@ -94,6 +94,10 @@ dependencies = []
 default = ["my-plugin"]
 ```
 
+### How users install it
+
+`crustcomp init` registers the [official catalog](https://github.com/kroniz-utab/crustcomp-plugins) as `official`, so users run `crustcomp plugin search` and `crustcomp plugin install <plugin>` (or `--bundle <bundle>`). To list a Plugin there, follow its [CONTRIBUTING.md](https://github.com/kroniz-utab/crustcomp-plugins/blob/main/CONTRIBUTING.md). Your own catalog needs `crustcomp marketplace add <name> <url>` first.
+
 ## 3. `crustcomp_sdk::plugin` Runtime Contract
 
 All production Rust code MUST forbid panics in non-test builds:
@@ -163,6 +167,7 @@ Before releasing or installing a Plugin:
    ```
 2. Package and verify installation compatibility gate:
    ```bash
+   cargo build --release
    crustcomp plugin pack <plugin_dir> --out <plugin>-0.1.0.tar.zst
    crustcomp --root /tmp/crust-verify init
    crustcomp --root /tmp/crust-verify plugin install ./<plugin>-0.1.0.tar.zst
