@@ -48,19 +48,17 @@ if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
     echo "::warning::$tag already exists, nothing published. Raise the version in Cargo.toml to release."
     exit 0
 fi
-# The assets of the release, downloaded back: checksum, licence files and the binary's version.
+# The assets of the release, downloaded back: checksum, licence files and the binary.
 check_assets() {
     check="$(mktemp -d)"
     trap 'rm -rf "$check"' EXIT
     gh release download "$tag" -R "$repo" --dir "$check"
     (cd "$check" && sha256sum -c "$name.tar.gz.sha256")
     tar -xzf "$check/$name.tar.gz" -C "$check"
-    for file in LICENSE NOTICE THIRD-PARTY-LICENSES.txt; do
+    for file in LICENSE NOTICE THIRD-PARTY-LICENSES.txt crustcomp; do
         test -s "$check/$name/$file" || die "$file is missing or empty in the archive"
     done
-    # Downloaded code does not get the token.
-    back="$(env -u GH_TOKEN -u GITHUB_TOKEN "$check/$name/crustcomp" version)"
-    [ "$back" = "crustcomp $version" ] || die "the binary says '$back', not 'crustcomp $version'"
+    # The binary is not started here, next to a write token: the package job checks its version.
 }
 
 check_published() { # release id

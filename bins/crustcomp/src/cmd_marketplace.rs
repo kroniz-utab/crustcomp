@@ -64,11 +64,9 @@ fn local_path(source: &str) -> Option<&str> {
 /// What `marketplace add` records: a local source as its canonical absolute path, so that a later
 /// refresh from another directory reads the same place.
 fn stored_source(source: &str) -> Result<String, String> {
-    // A directory with a colon in its name looks like a remote, but is there.
-    let path = local_path(source).unwrap_or(source);
-    if path.is_empty() || path.contains("://") || !Path::new(path).exists() {
+    let Some(path) = local_path(source).filter(|path| Path::new(path).exists()) else {
         return Ok(source.to_string());
-    }
+    };
     let full = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
     let full = full
         .to_str()
@@ -734,4 +732,29 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unambiguous_local_path_is_made_absolute() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().canonicalize().expect("canonicalize");
+        std::fs::create_dir(real.join("host:repo.git")).expect("dir");
+        let dotted = format!("{}/./host:repo.git", real.display());
+        assert_eq!(
+            stored_source(&dotted).expect("local"),
+            format!("{}/host:repo.git", real.display())
+        );
+        for remote in [
+            "host:repo.git",
+            "git@host:repo.git",
+            "https://example.org/x",
+        ] {
+            assert_eq!(stored_source(remote).expect("remote"), remote);
+            assert!(local_path(remote).is_none());
+        }
+    }
 }

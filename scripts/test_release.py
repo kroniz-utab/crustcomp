@@ -85,9 +85,9 @@ class Stubbed(unittest.TestCase):
                  "releases": []}
         state.update(changes)
         (self.tmp / "state.json").write_text(json.dumps(state))
-        self.pack(state.get("binary_version", "0.1.0"))
+        self.pack(state.get("binary", "x"))
 
-    def pack(self, binary_version):
+    def pack(self, binary):
         pass
 
     def state(self):
@@ -122,12 +122,12 @@ class Stubbed(unittest.TestCase):
 class CiJob(Stubbed):
     script = "publish-release.sh"
 
-    def pack(self, binary_version):
+    def pack(self, binary):
         directory = self.tmp / "repo/dist" / NAME
         directory.mkdir(parents=True)
         for file in ("LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt"):
             (directory / file).write_text("text\n")
-        (directory / "crustcomp").write_text(f"#!/bin/sh\necho crustcomp {binary_version}\n")
+        (directory / "crustcomp").write_text(binary)
         (directory / "crustcomp").chmod(0o755)
         archive = directory.parent / (NAME + ".tar.gz")
         subprocess.run(["tar", "-czf", archive, "-C", directory.parent, NAME], check=True)
@@ -171,7 +171,7 @@ class CiJob(Stubbed):
             with self.subTest(number=number):
                 self.refused(tag=SHA, releases=[release], fail_at=number)
                 self.assertEqual(self.output(), "")
-        for bad in ({"binary_version": "0.0.9"}, {"releases": [dict(release, assets=ASSETS[:1])]}):
+        for bad in ({"binary": ""}, {"releases": [dict(release, assets=ASSETS[:1])]}):
             self.refused(**{"tag": SHA, "releases": [release], **bad})
             self.assertEqual(self.output(), "")
 
@@ -187,8 +187,8 @@ class CiJob(Stubbed):
         self.refused(fetch_url="https://github.com/someone/crustcomp")
         self.refused(push_url="https://github.com/someone/crustcomp")
 
-    def test_wrong_binary_stays_a_draft(self):
-        _, _, state = self.run_case(1, binary_version="0.0.9")
+    def test_empty_binary_stays_a_draft(self):
+        _, _, state = self.run_case(1, binary="")
         self.assertTrue(state["releases"][0]["draft"])
 
 

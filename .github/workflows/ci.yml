@@ -69,6 +69,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          test "$(target/x86_64-unknown-linux-musl/release/crustcomp version)" = "crustcomp ${VERSION}"
           name="crustcomp-${VERSION}-x86_64-unknown-linux-musl"
           mkdir -p "dist/${name}"
           cp target/x86_64-unknown-linux-musl/release/crustcomp target/THIRD-PARTY-LICENSES.txt \
