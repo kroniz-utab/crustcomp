@@ -146,7 +146,9 @@ fn search(root: &CrustRoot, query: Option<&str>) -> Result<(), String> {
     let mut readable = entries.is_empty();
     let mut hits = 0;
     for mkt in &entries {
-        if owner.is_ok() && let Err(err) = refresh(root, &mkt.name, false) {
+        if owner.is_ok()
+            && let Err(err) = refresh(root, &mkt.name, false)
+        {
             eprintln!("warning: {err}");
         }
         let Some(catalog) = cached_catalog(root, &mkt.name) else {
