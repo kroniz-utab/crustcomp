@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crustcomp_sdk::ipc::{IPC_PROTO_MAJOR, IPC_PROTO_MINOR};
@@ -178,8 +179,8 @@ pub fn pack_plugin(
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    crustcomp_sdk::config::write_file_atomic(&archive_path, &archive_bytes)
-        .map_err(|e| e.to_string())?;
+    write_archive(&archive_path, &archive_bytes)
+        .map_err(|e| format!("failed to write {}: {e}", archive_path.display()))?;
 
     Ok(PackReport {
         plugin_name: manifest.name,
@@ -189,6 +190,23 @@ pub fn pack_plugin(
         size_bytes: archive_bytes.len(),
         missing_third_party,
     })
+}
+
+/// Atomic write with the mode of an ordinary new file: other users (the `crustcomp` service user)
+/// read archives from a local Marketplace.
+fn write_archive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // The umask applies to the requested mode; the tempfile default would be 0600.
+    let mut tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 /// Read the file named on the command line, else `plugin_dir/name` if it exists.

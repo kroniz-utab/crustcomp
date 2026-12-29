@@ -32,8 +32,43 @@ The earlier letter suffix (`0.1.4b-nightly`) is not valid SemVer and cannot be c
 
 ## Publishing a Release
 
-1. Check that `Cargo.toml` holds the new version and that its changelog entry is complete.
-2. Promote `development` to `nightly`, then open a PR from `nightly` to `stable`.
-3. Merge it. The `ci` workflow then tests, builds the static binary, creates the tag `vx.y.z` and publishes the GitHub release with the archive and its `.sha256`. It finishes by installing that release with `install.sh`.
+A maintainer does these steps. `vx.y.z` is the version in `Cargo.toml`.
+
+1. In a PR to `development`, check that `Cargo.toml` holds the new version (`x.y.z`, no suffix), that its changelog entry is complete (`scripts/release-notes.sh` prints it) and that the [release checklist](../licensing/release-checklist.md) is ticked. Run the [compat gate](compat-gate.md).
+2. Check that the tag is free: `git ls-remote origin refs/tags/vx.y.z` prints nothing.
+3. Open a PR from `development` to `nightly` and merge it with a **merge commit** (not squash or rebase, so the branches keep a shared history).
+4. Open a PR from `nightly` to `stable` and wait for its CI to pass. Do not merge it by hand.
+5. In a clean checkout whose `origin` is `kroniz-utab/crustcomp`, with `gh` signed in with admin rights:
+
+   ```bash
+   scripts/release.sh <number of that PR> x.y.z
+   ```
+
+   The script:
+
+   - changes nothing until `origin` is right, the rulesets `phase0-freeze-stable` and `phase0-freeze-release-tags` are both `active`, no release or draft exists for the tag and the checks of the PR are green;
+   - disables both (the stable one only for the merge), merges, and waits for the CI run of the merge commit;
+   - requires the tag on that commit, `isDraft=false` and exactly the archive and its `.sha256`;
+   - **restores both rulesets when it ends, also after a failure**. If it prints `NOT RESTORED`, run the command it shows. If it got no chance to run (power loss, `kill -9`), check with `gh api repos/kroniz-utab/crustcomp/rulesets --jq '.[] | .name + " " + .enforcement'`.
+
+The push to `stable` runs the `ci` workflow: it tests, builds the static binary and runs `scripts/publish-release.sh`. That creates the tag `vx.y.z`, reads it back, creates the release as a **draft**, downloads its assets, checks the checksum, the licence files and the version of the binary, and only then publishes it. It then installs the published release with `install.sh`.
+
+**After a failure** the job is red. A draft may be left: it is not public, but everyone with write access sees it. Nothing is deleted automatically. Look at it, then delete it by hand:
+
+```bash
+gh api repos/kroniz-utab/crustcomp/releases --jq '.[] | select(.draft)'
+gh api -X DELETE repos/kroniz-utab/crustcomp/releases/<id>
+```
+
+Fix the cause. For a passing fault, run `scripts/release.sh` again with the same arguments: it re-runs the failed jobs, provided the `test` and `package` jobs were green. A fix in the code needs a new PR to `development` and the same promotion; if the tag was already created, a maintainer has to decide about it first.
 
 If the tag already exists on another commit, the workflow publishes nothing and leaves a warning. A re-run for the same commit publishes nothing either, but checks the installation again. Nothing is published from `development` or `nightly`.
+
+## Plugins: a node on an earlier nightly
+
+A Plugin release `x.y.z` is not an upgrade for a node that runs a higher or incomparable nightly, such as `0.1.4b-nightly` or another `0.1.x` nightly over `0.1.0`: `plugin upgrade` refuses it. Say this in the Plugin's release notes. The operator does this once for each such Plugin:
+
+```bash
+crustcomp plugin upgrade <plugin>@<marketplace> --allow-downgrade
+crustcomp stop <plugin> && crustcomp start <plugin>
+```

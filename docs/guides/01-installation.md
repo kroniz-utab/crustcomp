@@ -361,6 +361,14 @@ For a per-user install:
 
 ### Uninstalling
 
+The shared memory directory of a root, `/dev/shm/crustcomp-<uid>-<hash>`, is not removed by these steps: it stays, with the waveforms in it, until the next reboot. To remove it sooner, note its path while `seedcrust` still runs (`<pid>` is the `seedcrust` pid in `crustcomp status`; run this as the user that owns the root):
+
+```bash
+grep -o '/dev/shm/crustcomp-[^/]*' /proc/<pid>/maps | sort -u
+```
+
+After everything is stopped, delete that one directory. Do not delete by pattern: other roots of the same user have their own `crustcomp-*` directory.
+
 For a system install (back up `/var/lib/crustcomp/etc/` first if you want to keep it):
 
 ```bash

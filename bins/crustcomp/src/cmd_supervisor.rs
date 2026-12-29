@@ -858,6 +858,45 @@ fn is_unreachable_socket_error(err: &PluginSdkError) -> bool {
     }
 }
 
+/// How a Plugin that is alive right now was started.
+pub(crate) enum RunningPlugin {
+    /// crustcompd reports it as running.
+    Supervised,
+    /// It answers on its control socket, but crustcompd does not run it.
+    Unmanaged,
+    /// It answers, but crustcompd could not be asked whether it runs it.
+    Unknown,
+}
+
+pub(crate) fn running_plugin(root: &CrustRoot, name: &str) -> Option<RunningPlugin> {
+    let daemon_sock = daemon_sock_path(root);
+    let mut answer = RunningPlugin::Unmanaged;
+    if daemon_sock.exists() {
+        match send_daemon_request(&daemon_sock, &DaemonRequest::Status)
+            .ok()
+            .and_then(|resp| resp.status)
+        {
+            Some(status) => {
+                if let Some(plugin) = status.plugins.iter().find(|p| p.name == name)
+                    && plugin.pid.is_some()
+                {
+                    // `backoff` has no process and `stopping` is on its way out: nothing to restart.
+                    return (plugin.state == "running").then_some(RunningPlugin::Supervised);
+                }
+            }
+            None => answer = RunningPlugin::Unknown,
+        }
+    }
+    scan_plugin_sockets(root)
+        .iter()
+        .any(|(found, sock)| {
+            found == name
+                && send_control_request(sock, "crustcomp-cli", &ControlRequest::Ping)
+                    .is_ok_and(|r| r.ok)
+        })
+        .then_some(answer)
+}
+
 /// `crustcomp status [--json]`
 pub fn run_status(root: &CrustRoot, json: bool) -> Result<(), String> {
     let sock_path = daemon_sock_path(root);

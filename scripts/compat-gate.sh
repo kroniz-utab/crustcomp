@@ -22,11 +22,13 @@ export CRUSTCOMP_BIN="${CARGO_TARGET_DIR:-$REPO/target}/debug/crustcomp"
 # binaries valid across runs.
 tmp="$REPO/target/compat-gate-work"
 rm -rf "$tmp"
-mkdir -p "$tmp/seedcrust" "$tmp/tmp"
-trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/seedcrust"
 # /tmp is a small tmpfs on some hosts; seedcrust e2e copies multiple 130MB stub
-# binaries into TempDir, so keep test scratch space on the main filesystem.
-export TMPDIR="$tmp/tmp"
+# binaries into TempDir, so keep test scratch space in /var/tmp. It must also be a short
+# path: tests bind Unix sockets under it, and those paths are limited to 107 bytes.
+TMPDIR=$(mktemp -d /var/tmp/ccg.XXXXXX) || { echo "compat-gate: cannot create a directory in /var/tmp"; exit 2; }
+export TMPDIR
+trap 'rm -rf "$tmp" "$TMPDIR"' EXIT
 tar -C "$SC" --exclude=./target -cf - . | tar -C "$tmp/seedcrust" -xf -
 python3 - "$tmp/seedcrust" <<'PY'
 import re

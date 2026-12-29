@@ -9,6 +9,7 @@ use crustcomp_sdk::marketplace::{
 };
 
 use crate::cmd_scaffold::{LicenseFiles, ScaffoldOptions, pack_plugin, scaffold_project};
+use crate::cmd_supervisor::RunningPlugin;
 
 /// `crustcomp marketplace` subcommands for registering and syncing Plugin catalogs.
 #[derive(Debug, Subcommand)]
@@ -264,6 +265,41 @@ fn warn_if_unsigned_target(root: &CrustRoot, target: &str, bundle: bool) {
 }
 
 /// Execute a `crustcomp plugin` subcommand against `$CRUSTCOMP_ROOT`.
+/// Replacing the files does not touch a running process: say how to restart it.
+fn note_restart(root: &CrustRoot, name: &str) {
+    match crate::cmd_supervisor::running_plugin(root, name) {
+        Some(RunningPlugin::Supervised) => {
+            let cli = bare_command(root);
+            println!(
+                "Plugin '{name}' is still running the old version. Restart it with: {cli} stop {name} && {cli} start {name}"
+            );
+        }
+        Some(RunningPlugin::Unmanaged) => println!(
+            "Plugin '{name}' answers on its control socket, but crustcompd does not run it. Restart it by hand to use the new version."
+        ),
+        Some(RunningPlugin::Unknown) => {
+            println!("Plugin '{name}' is running. Restart it so that the new version runs.")
+        }
+        None => {}
+    }
+}
+
+/// `crustcomp`, with `--root` when a bare command would use another root.
+fn bare_command(root: &CrustRoot) -> String {
+    if CrustRoot::resolve(None).is_ok_and(|default| default.path() == root.path()) {
+        return "crustcomp".to_string();
+    }
+    let path = root.path().display().to_string();
+    let plain = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    if plain {
+        format!("crustcomp --root {path}")
+    } else {
+        format!("crustcomp --root '{}'", path.replace('\'', r"'\''"))
+    }
+}
+
 pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), String> {
     match command {
         PluginCommands::Search { query } => {
@@ -304,6 +340,9 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                     "{verb} plugin '{}' v{}",
                     item.record.name, item.record.version
                 );
+                if item.upgraded {
+                    note_restart(root, &item.record.name);
+                }
             }
         }
         PluginCommands::Upgrade {
@@ -318,6 +357,7 @@ pub fn run_plugin(root: &CrustRoot, command: PluginCommands) -> Result<(), Strin
                 "Upgraded plugin '{}' to v{}",
                 upgraded.record.name, upgraded.record.version
             );
+            note_restart(root, &upgraded.record.name);
         }
         PluginCommands::Remove { name } => {
             remove_plugin(root, &name).map_err(|e| e.to_string())?;

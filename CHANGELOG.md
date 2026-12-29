@@ -23,7 +23,8 @@ First stable release of the CrustComP core platform: the `crustcomp` CLI and the
 - **Deployment:** a static binary for Linux `x86_64`, a one-line installer that installs the latest stable release only after verifying its SHA-256, and `crustcomp systemd generate`.
 - **System service install:** `install.sh --system` creates the user `crustcomp`, `/var/lib/crustcomp`, `/usr/local/bin/crustcomp` and the systemd unit, and starts nothing. Running it again upgrades and keeps the configuration.
 - **Installer:** refuses a root directory that belongs to another user before it replaces any binary.
-- **Plugin authoring:** `crustcomp plugin new` and `plugin pack`, the `crustcomp-sdk` crate on crates.io, and a built-in MCP server with the Plugin contract. `plugin pack` refuses a version that is not SemVer.
+- **Upgrade:** `plugin upgrade` of a running Plugin says that it still runs the old version, and how to restart it.
+- **Plugin authoring:** `crustcomp plugin new` and `plugin pack`, the `crustcomp-sdk` crate on crates.io, and a built-in MCP server with the Plugin contract. `plugin pack` refuses a version that is not SemVer, and writes archives with the usual file mode (the umask applies), so that the service user can read a local Marketplace.
 
 ### Security
 
